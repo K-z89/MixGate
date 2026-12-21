@@ -105,10 +105,11 @@ from aiogram.types import (
 )
 import unicodedata
 from config import (
+    MIXGATE_URL, MIXGATE_API_KEY, is_mixgate_configured,
     BOT_TOKEN, ADMIN_ID, LOG_BOT_TOKEN, LOG_CHANNEL_ID, SUPPORT_USERNAME,
     BANK_CARD_NUMBER, BANK_CARD_HOLDER, BANK_NAME, BANK_CARD_HOLDER_EN, BANK_NAME_EN,
-    SENAI_PANEL_URL, SENAI_PANEL_USERNAME, SENAI_PANEL_PASSWORD, SENAI_SUB_URL,
-    SENAI_PANEL_ENABLED, is_senai_panel_enabled,
+       
+     
     GEMINI_API_KEY, GEMINI_ENABLED, GEMINI_MODEL, GEMINI_TEMPERATURE, GEMINI_MAX_TOKENS, GEMINI_DAILY_LIMIT,
     AUTO_AI_RESPONSE,
     START_REACTION_EMOJI,
@@ -118,8 +119,8 @@ register_sensitive_values(
     BOT_TOKEN,
     LOG_BOT_TOKEN,
     GEMINI_API_KEY,
-    SENAI_PANEL_PASSWORD,
-    getattr(app_config, "WG_PANEL_API_KEY", None),
+    MIXGATE_API_KEY,
+    getattr(app_config, "MIXGATE_API_KEY", None),
 )
 from daily_usage_system import (
     gregorian_to_jalali,
@@ -322,7 +323,6 @@ from routers import (
     admin_packages_router,
     admin_tools_router,
     admin_tasks_router,
-    admin_updater_router,
     ai_purchase_advisor_router,
     admin_ai_router,
     ai_assistant_router,
@@ -579,7 +579,6 @@ dp.include_router(admin_orders_router)
 dp.include_router(user_account_router)
 dp.include_router(support_router)
 dp.include_router(admin_tasks_router)
-dp.include_router(admin_updater_router)
 dp.include_router(fallback_router)
 
 class CustomLogger:
@@ -3449,73 +3448,44 @@ def delete_config(config_id: int) -> bool:
 
 # [Phase 1.4] Panel API (sessions, login, inbounds, sub settings) moved to services.panel_api
 from services.panel_api import (
-    LOGIN_TIMEOUT,
-    API_TIMEOUT,
-    COOKIE_TTL,
-    CSRF_TTL,
     INBOUND_CACHE_TTL,
-    LOGIN_LOCK,
     INBOUND_LOCK,
-    HTTP_SESSION,
-    CONNECTOR,
-    SENAI_COOKIE,
-    COOKIE_TIME,
-    SENAI_CSRF,
-    CSRF_TIME,
     INBOUND_CACHE,
-    PANEL_SUB_PATH,
-    PANEL_SUB_URI,
-    PANEL_COMPUTED_SUB_BASE_URL,
     panel_semaphore,
-    PanelRateLimiter,
-    panel_rate_limiter,
-    _is_auto_sub_url,
     get_sub_base_url,
     ensure_sub_base_url,
-    _get_base_url,
     _ensure_session,
     init_http_session,
     close_http_session,
-    _get_cookie_from_session,
-    _do_login,
-    xui_login,
-    xui_get_csrf_token,
-    _api_request,
-    xui_sync_sub_settings,
-    xui_get_inbounds,
+    panel_get_inbounds,
+    panel_get_groups,
     get_user_inbound,
     filter_valid_inbounds,
     reset_panel_rate_limits,
-    xui_create_client_with_inbound,
-    xui_get_client_info,
-    xui_delete_client,
+    panel_create_client,
+    panel_get_client_info,
+    panel_delete_client,
     extract_email_from_sub_link,
     build_sub_link_from_client,
     get_order_client_email,
     find_email_by_sub_id,
-    xui_get_client_traffic,
+    panel_get_client_traffic,
+    panel_get_client_export,
+    panel_renew_client,
+    panel_set_client_enabled,
     get_client_inbounds,
-    xui_detach_inbounds,
-    xui_attach_inbounds,
-    xui_reset_client_traffic,
+    panel_detach_inbounds,
+    panel_attach_inbounds,
+    panel_reset_client_traffic,
     test_panel_connection,
     get_panel_status,
-    resolve_panel_server_info,
-    xui_get_client_links,
-    _panel_success,
-    _panel_generate_uuid,
-    _panel_generate_wireguard_keypair,
-    _subscription_id_from_link,
-    _as_allowed_ips,
-    _build_panel_client_update_payload,
-    _fetch_panel_client,
-    _decode_inbound_settings,
-    _rotate_panel_client_identity,
+    panel_get_client_links,
 )
+CONNECTOR = None
 
 # [Phase 3.1] check_shop_status_and_notify moved to routers.shop and imported from routers
 
-# [Phase 1.4] xui_create_client_with_inbound, get_user_inbound, filter_valid_inbounds, xui_get_client_info, sub link helpers, and xui_get_client_traffic moved to services.panel_api
+# [Phase 1.4] panel_create_client, get_user_inbound, filter_valid_inbounds, panel_get_client_info, sub link helpers, and panel_get_client_traffic moved to services.panel_api
 
 def generate_qr_code(data: str, order_id: int):
     return _generate_qr_code(data, order_id, logger)
@@ -3808,7 +3778,7 @@ from routers.admin_test import get_test_service
 
 
 
-# [Phase 1.4] get_client_inbounds, xui_detach_inbounds, xui_attach_inbounds, xui_reset_client_traffic moved to services.panel_api
+# [Phase 1.4] get_client_inbounds, panel_detach_inbounds, panel_attach_inbounds, panel_reset_client_traffic moved to services.panel_api
 
 # [Phase 3.2] extend_service and extend_service_start moved to routers/orders.py
 
@@ -3823,7 +3793,7 @@ async def emergency_backup_from_panel():
     
     logger.info('🚨 emergency panel backup started (keeping existing users)...')
     
-    if not is_senai_panel_enabled():
+    if not is_mixgate_configured():
         logger.error('❌ Panel is disabled')
         return {"success": False, "error": "پنل غیرفعال است"}
     
@@ -3851,7 +3821,7 @@ async def emergency_backup_from_panel():
         
         logger.info('📡 Fetching information from the panel...')
         
-        inbounds = await xui_get_inbounds()
+        inbounds = await panel_get_inbounds()
         if not inbounds:
             logger.error('❌ No inbounds found')
             return {"success": False, "error": "هیچ اینباندی یافت نشد"}
@@ -4512,8 +4482,8 @@ def get_feedback_keyboard(order_id: int, lang: str = "fa") -> InlineKeyboardMark
 
 
 def get_admin_keyboard(lang: str = "fa") -> InlineKeyboardMarkup:
-    from services.github_updater import has_available_update_cached
-    update_available = has_available_update_cached()
+    pass
+    update_available = False
     if lang == "en":
         update_btn_text = "🆕 Bot Update (New Version!)" if update_available else "🔍 Check for Update"
     else:
@@ -4726,18 +4696,14 @@ async def _redeem_package_gift_code(
 
         sub_link = None
         config_id = None
-        from services.wg_panel_service import (
-            get_category_wg_config_file,
-            is_wg_panel_category,
-            wg_create_order_peer,
-        )
-        from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
-        is_wg_gift = is_wg_panel_category(live_cat) or (gift.get('panel_type') == 'wg_panel')
+        pass
+        pass
+        is_wg_gift = False or (gift.get('panel_type') == 'mixgate_wg')
         wg_gift_meta = {}
         wg_gift_cfg = gift.get('wg_config_file') or (get_category_wg_config_file(live_cat) if is_wg_gift else None)
 
         if is_wg_gift:
-            if _wg_is_enabled():
+            if False:
                 try:
                     ok_wg, sub_link, wg_err = await wg_create_order_peer(
                         None,
@@ -4756,16 +4722,16 @@ async def _redeem_package_gift_code(
                 except Exception as e:
                     logger.error("❌ [package_gift] Error creating WG peer for user %s: %s", user_id, e)
                     sub_link = None
-        elif is_senai_panel_enabled():
+        elif is_mixgate_configured():
             if not inbound_ids:
                 try:
-                    panel_inbounds = await xui_get_inbounds()
+                    panel_inbounds = await panel_get_inbounds()
                     inbound_ids = [i.get('id') for i in panel_inbounds if i.get('enable', True)]
                 except Exception:
                     inbound_ids = []
             try:
                 if inbound_ids:
-                    sub_link = await xui_create_client_with_inbound(
+                    sub_link = await panel_create_client(
                         email, vol, days, user_name, user_id, inbound_ids, ip_limit=ip_limit
                     )
                 else:
@@ -4811,7 +4777,7 @@ async def _redeem_package_gift_code(
             package_id=pkg_id,
             payment_method='gift_code',
             payment_label='🎁 کد هدیه ویژه',
-            panel_type='wg_panel' if is_wg_gift else 'xui',
+            panel_type='mixgate_wg' if is_wg_gift else 'mixgate',
             wg_config_file=wg_gift_meta.get('wg_config_file') if is_wg_gift else None,
             wg_peer_name=wg_gift_meta.get('wg_peer_name') if is_wg_gift else None,
             wg_peer_ip=wg_gift_meta.get('wg_peer_ip') if is_wg_gift else None,
@@ -5528,7 +5494,7 @@ async def catch_admin_messages(message: Message):
     logger.info(f"🔴 auto-approval of order #{order_id} - client creation in panel...")
     update_order(order_id, status='approved', approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
     await check_referral_bonus(user_id)
-    if is_senai_panel_enabled():
+    if is_mixgate_configured():
         await message.reply(t('i18n_client_creation_started', lang, fa_parts=lambda: (order_id,), en_parts=lambda: (order_id,)))
         
         timestamp = int(datetime.now().timestamp())
@@ -5661,7 +5627,7 @@ async def back_to_main(callback: CallbackQuery):
 
 # [Phase 5] show_subscription_qr moved to routers.configs_view
 
-# [Phase 1.4] xui_get_client_links, _panel_* and _rotate_panel_client_identity moved to services.panel_api
+# [Phase 1.4] panel_get_client_links, _panel_* and _rotate_panel_client_identity moved to services.panel_api
 
 async def _build_rotated_subscription_keyboard(
     chat_id: int, order_id: int, show_qr: bool, lang: str
@@ -5725,8 +5691,8 @@ async def change_subscription_link_start(callback: CallbackQuery):
         await callback.answer(t('this_config_cannot_be_change_259aec4351', lang), show_alert=True)
         return
 
-    from services.wg_panel_service import is_wg_panel_order
-    is_wg_order = is_wg_panel_order(order)
+    pass
+    is_wg_order = False
     if is_wg_order:
         prompt = (
             "🔑 <b>تغییر کلید و آی‌پی سرویس وایرگارد</b>\n\n"
@@ -5818,13 +5784,9 @@ async def change_subscription_link_confirm(callback: CallbackQuery):
     lock = LINK_ROTATION_LOCKS.setdefault(email, asyncio.Lock())
     await callback.answer(t('checking_the_panel_9b33556a27', lang))
     try:
-        from services.wg_panel_service import (
-            is_wg_panel_order,
-            wg_deliver_config,
-            wg_rotate_order_peer,
-        )
+        pass
         _rot_order = orders.get(str(order_id))
-        _is_wg_rot = is_wg_panel_order(_rot_order)
+        _is_wg_rot = False
         await callback.message.edit_text(
             ("🔑 در حال ساخت کلید جدید وایرگارد و انتقال اعتبار..." if lang == "fa" else "🔑 Rotating WireGuard peer key & IP...")
             if _is_wg_rot
@@ -5871,7 +5833,7 @@ async def change_subscription_link_confirm(callback: CallbackQuery):
         logger.warning(f"Error deleting the link-change confirmation message: {e}")
     try:
         _rot_order_after = orders.get(str(order_id))
-        if is_wg_panel_order(_rot_order_after):
+        if False:
             await wg_deliver_config(
                 bot,
                 callback.message.chat.id,
@@ -5910,9 +5872,9 @@ async def handle_daily_usage_button(callback: CallbackQuery):
     from_view = int(parts[3]) if len(parts) > 3 else 0
     lang = get_user(callback.from_user.id).get('lang', 'fa')
 
-    from services.wg_panel_service import is_wg_panel_order, wg_fetch_order_models
+    pass
     _du_order = orders.get(str(order_id))
-    if _du_order and is_wg_panel_order(_du_order):
+    if _du_order and False:
         _wg_du_cache = {}
 
         async def _get_wg_models():
@@ -5945,9 +5907,9 @@ async def handle_daily_usage_button(callback: CallbackQuery):
         order_id=order_id,
         from_view=from_view,
         get_order_func=lambda oid: orders.get(str(oid)),
-        get_inbounds_func=xui_get_inbounds,
-        get_client_traffic_func=xui_get_client_traffic,
-        get_client_info_func=xui_get_client_info,
+        get_inbounds_func=panel_get_inbounds,
+        get_client_traffic_func=panel_get_client_traffic,
+        get_client_info_func=panel_get_client_info,
         lang=lang
     )
 
@@ -7207,12 +7169,8 @@ async def admin_view_config_detail(callback: CallbackQuery):
     if not order:
         await callback.answer(t('i18n_order_not_found', get_user(callback.from_user.id).get('lang', 'fa')), show_alert=True)
         return
-    from services.wg_panel_service import (
-        get_order_wg_config_file,
-        is_wg_panel_order,
-        wg_fetch_order_models,
-    )
-    _is_wg_detail_order = is_wg_panel_order(order)
+    pass
+    _is_wg_detail_order = False
     if _is_wg_detail_order:
         ip_display_line = "🔒 سرویس اختصاصی وایرگارد (WireGuard)\n"
     else:
@@ -7257,12 +7215,12 @@ async def admin_view_config_detail(callback: CallbackQuery):
             text += f"📊 مصرف: {used:.2f} GB\n"
             text += f"⬇️ باقی‌مانده: {remaining:.2f} GB\n"
             text += f"⏳ زمان باقی‌مانده: {days_left}\n"
-    elif is_senai_panel_enabled():
-        from services.panel_api import xui_get_client_online_status, get_order_admin_ip_cap
-        client = await xui_get_client_info(email)
+    elif is_mixgate_configured():
+        from services.panel_api import panel_get_client_online_status, get_order_admin_ip_cap
+        client = await panel_get_client_info(email)
         if client:
-            traffic = await xui_get_client_traffic(email)
-            online_status = await xui_get_client_online_status(email, traffic)
+            traffic = await panel_get_client_traffic(email)
+            online_status = await panel_get_client_online_status(email, traffic)
             total_bytes = client.get('totalGB', 0) or 0
             total = total_bytes / (1024**3)
             up = (traffic.get('up', 0) if traffic else 0) / (1024**3)
@@ -7340,7 +7298,7 @@ async def admin_set_order_category_prompt(callback: CallbackQuery):
         match_order_category_by_inbounds,
         normalize_inbound_ids,
     )
-    from services.wg_panel_service import is_wg_panel_order
+    pass
 
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     raw_id = callback.data.replace("admin_set_order_cat_", "")
@@ -7359,7 +7317,7 @@ async def admin_set_order_category_prompt(callback: CallbackQuery):
 
     # دریافت اینباندهای واقعی از پنل در صورت اتصال (در غیر این صورت از اطلاعات ذخیره شده روی سفارش)
     panel_inbounds = None
-    if not is_wg_panel_order(order) and is_senai_panel_enabled() and order.get('email'):
+    if not False and is_mixgate_configured() and order.get('email'):
         try:
             live_ids = normalize_inbound_ids(await get_client_inbounds(order['email']))
             if live_ids:
@@ -8074,9 +8032,9 @@ async def admin_stats(callback: CallbackQuery):
 
     panel_clients = {}
     traffic_by_email = {}
-    if is_senai_panel_enabled():
+    if is_mixgate_configured():
         try:
-            inbounds = await xui_get_inbounds(include_disabled=True)
+            inbounds = await panel_get_inbounds(include_disabled=True)
             for inbound in inbounds:
                 settings = inbound.get('settings', {})
                 if isinstance(settings, str):
@@ -8135,19 +8093,14 @@ async def admin_stats(callback: CallbackQuery):
             logger.error(f"Error retrieving panel statistics: {e}", exc_info=True)
             panel_stats_available = False
 
-    from services.wg_panel_api import wg_get_all_peers, wg_is_enabled as _wg_is_enabled_st
-    from services.wg_panel_service import (
-        get_order_wg_config_file as _wg_cfg_st,
-        get_order_wg_peer_name as _wg_pname_st,
-        is_wg_panel_order as _is_wg_st,
-        wg_peer_to_xui_models as _wg_models_st,
-    )
-    if _wg_is_enabled_st():
+    pass
+    pass
+    if False:
         try:
             wg_cfgs_st = set()
             wg_pnames_st = set()
             for _wo_st in valid_orders.values():
-                if isinstance(_wo_st, dict) and _wo_st.get('status') == 'approved' and _is_wg_st(_wo_st):
+                if isinstance(_wo_st, dict) and _wo_st.get('status') == 'approved' and False:
                     _pn = _wg_pname_st(_wo_st)
                     if _pn:
                         wg_cfgs_st.add(_wg_cfg_st(_wo_st))
@@ -8210,7 +8163,7 @@ async def admin_reset_db_confirm(callback: CallbackQuery):
     """تایید ریستارت دیتابیس - با دو گزینه"""
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     active_configs_count = 0
-    if is_senai_panel_enabled():
+    if is_mixgate_configured():
         valid_orders = get_valid_orders()
         approved_orders = [o for o in valid_orders.values() 
                           if o.get('status') == 'approved' and o.get('config_link')]
@@ -8290,7 +8243,7 @@ async def confirm_reset_db_only(callback: CallbackQuery):
         await callback.message.edit_text(t('i18n_taking_backup_ellipsis', lang))
         backup_database()
         active_configs_before = []
-        if is_senai_panel_enabled():
+        if is_mixgate_configured():
             valid_orders = get_valid_orders()
             approved_orders = [o for o in valid_orders.values() 
                               if o.get('status') == 'approved' and o.get('config_link')]
@@ -8436,8 +8389,8 @@ async def confirm_full_reset_keep_personal(callback: CallbackQuery):
         client_list = []
         unique_emails = set()  # ✅ برای جلوگیری از تکراری
         
-        if is_senai_panel_enabled():
-            inbounds = await xui_get_inbounds()
+        if is_mixgate_configured():
+            inbounds = await panel_get_inbounds()
             if inbounds:
                 total_bot_clients = 0
                 total_personal_clients = 0
@@ -8504,7 +8457,7 @@ async def confirm_full_reset_keep_personal(callback: CallbackQuery):
                 )
                 for i, email in enumerate(client_list):
                     try:
-                        success = await xui_delete_client(email)
+                        success = await panel_delete_client(email)
                         if success:
                             deleted_clients += 1
                             logger.info(f"🗑 Bot client deleted: {email}")
@@ -8530,12 +8483,12 @@ async def confirm_full_reset_keep_personal(callback: CallbackQuery):
                 logger.info('📭 No inbounds found in the panel')
         else:
             logger.info('📴 Panel is inactive - configurations were not deleted')
-        from services.wg_panel_api import wg_is_enabled as _wg_is_enabled_reset
-        from services.wg_panel_service import is_wg_panel_order as _is_wg_reset, wg_delete_order_peer as _wg_del_reset
-        if _wg_is_enabled_reset():
+        pass
+        pass
+        if False:
             for _wo_reset in [
                 _o for _o in list(orders.values())
-                if isinstance(_o, dict) and _is_wg_reset(_o)
+                if isinstance(_o, dict) and False
             ]:
                 try:
                     if await _wg_del_reset(_wo_reset):
@@ -8721,31 +8674,31 @@ async def confirm_delete_user(callback: CallbackQuery):
     await callback.message.edit_text("⏳ در حال حذف کاربر...")
     
     deleted_configs = 0
-    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
-    from services.wg_panel_service import is_wg_panel_order, wg_delete_order_peer
+    pass
+    pass
     _del_user_orders_all = [
         o for o in get_valid_orders().values()
         if o.get('user_id') == target_id and o.get('status') == 'approved' and o.get('config_link')
     ]
-    if _wg_is_enabled():
+    if False:
         for _wo in _del_user_orders_all:
-            if is_wg_panel_order(_wo):
+            if False:
                 if await wg_delete_order_peer(_wo):
                     deleted_configs += 1
                     logger.info(f"🗑 WG peer {_wo.get('wg_peer_name')} deleted from WG panel")
 
-    if is_senai_panel_enabled():
+    if is_mixgate_configured():
         valid_orders = get_valid_orders()
         user_orders = [o for o in valid_orders.values() 
                       if o.get('user_id') == target_id 
                       and o.get('status') == 'approved' 
                       and o.get('config_link')
-                      and not is_wg_panel_order(o)]
+                      and not False]
         
         for o in user_orders:
             email = extract_email_from_sub_link(o.get('config_link', ''))
             if email:
-                success = await xui_delete_client(email)
+                success = await panel_delete_client(email)
                 if success:
                     deleted_configs += 1
                     logger.info(f"🗑 Config {email} deleted from the panel")
@@ -8796,7 +8749,7 @@ async def admin_panel_status(callback: CallbackQuery):
     """نمایش وضعیت سرور"""
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     
-    if not is_senai_panel_enabled():
+    if not is_mixgate_configured():
         await callback.answer(t('i18n_admin_panel_disconnected', lang), show_alert=True)
         return
     
@@ -8928,10 +8881,10 @@ async def admin_ping_test(callback: CallbackQuery):
     results = {}
     connector = aiohttp.TCPConnector(ssl=False)
     async with aiohttp.ClientSession(connector=connector) as session:
-        if is_senai_panel_enabled():
+        if is_mixgate_configured():
             try:
                 start = time.time()
-                async with session.get(SENAI_PANEL_URL, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                async with session.get(MIXGATE_URL, timeout=aiohttp.ClientTimeout(total=5)) as resp:
                     elapsed = (time.time() - start) * 1000
                     logger.info(f"🔍 Panel HTTP: {resp.status} in {elapsed:.0f}ms")
                     results['🟢 پنل'] = f'{elapsed:.0f}ms'
@@ -9257,8 +9210,11 @@ async def shutdown(dispatcher: Dispatcher, bot: Bot):
                 logger.warning(f"⚠️ Error closing {name}: {e}")
 
         await close_resource("HTTP session", close_http_session)
-        from services.wg_panel_api import wg_close_session
-        await close_resource("WG Panel HTTP session", wg_close_session)
+        try:
+            app_config.write_bot_status(running=False, mixgate_connected=False)
+        except Exception:
+            pass
+        pass
         from services.ai_service import close_gemini_http_session
         await close_resource("Gemini HTTP session", close_gemini_http_session)
 

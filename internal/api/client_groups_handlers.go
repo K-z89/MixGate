@@ -203,7 +203,7 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 			if err != nil {
 				continue
 			}
-			if admin.Role != models.RoleSuperAdmin && cl.AdminID != admin.ID {
+			if admin.Role != models.RoleSuperAdmin && !s.canAccessClient(ctx, admin, cl) {
 				continue
 			}
 			targets = append(targets, *cl)
@@ -218,7 +218,15 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusInternalServerError, "failed to load group clients")
 			return
 		}
-		targets = list
+		if admin.Role != models.RoleSuperAdmin {
+			for i := range list {
+				if s.canAccessClient(ctx, admin, &list[i]) {
+					targets = append(targets, list[i])
+				}
+			}
+		} else {
+			targets = list
+		}
 	}
 
 	if len(targets) == 0 {

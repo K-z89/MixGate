@@ -14,6 +14,7 @@ import (
 
 	"mixgate/internal/agenthub"
 	"mixgate/internal/auth"
+	"mixgate/internal/botlauncher"
 	"mixgate/internal/config"
 	"mixgate/internal/database"
 	"mixgate/internal/events"
@@ -40,6 +41,7 @@ type Server struct {
 	tgBot     *telegrambot.Service
 	tlsMgr    *tlsmgr.Manager
 	pubAPI    *publicapi.Handler
+	botMgr    *botlauncher.Manager
 	startedAt            time.Time
 	restartFn            func()
 	migCache             *migrationPreviewCache
@@ -66,6 +68,7 @@ func NewServer(cfg *config.Config, store *database.Store, authMgr *auth.Manager,
 		events:    bus,
 		tgBot:     tg,
 		tlsMgr:    tm,
+		botMgr:    botlauncher.NewManager(botlauncher.Options{}),
 		startedAt: time.Now().UTC(),
 		migCache:  newMigrationPreviewCache(),
 		relCache:  newReleaseCacheState(),
@@ -92,7 +95,8 @@ func NewServer(cfg *config.Config, store *database.Store, authMgr *auth.Manager,
 				_ = srv.hub.PushSyncState(ctx, nodeID)
 			}
 		},
-		BindRemote: srv.bindRemoteClientForPublicAPI,
+		EnrichOnline: srv.enrichClientOnlineState,
+		BindRemote:   srv.bindRemoteClientForPublicAPI,
 	})
 	return srv
 }
@@ -233,6 +237,12 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/migration/preview", superOnly(s.handleMigrationPreview))
 	mux.Handle("POST /api/migration/execute", superOnly(s.handleMigrationExecute))
 
+	mux.Handle("GET /api/bot/status", superOnly(s.handleBotStatus))
+	mux.Handle("POST /api/bot/install", superOnly(s.handleBotInstall))
+	mux.Handle("PUT /api/bot/config", superOnly(s.handleBotUpdateConfig))
+	mux.Handle("POST /api/bot/action", superOnly(s.handleBotAction))
+	mux.Handle("GET /api/bot/logs", superOnly(s.handleBotLogs))
+
 	mux.Handle("GET /api/api-keys", superOnly(s.handleListAPIKeys))
 	mux.Handle("POST /api/api-keys", superOnly(s.handleCreateAPIKey))
 	mux.Handle("PATCH /api/api-keys/{id}", superOnly(s.handleUpdateAPIKey))
@@ -254,14 +264,14 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/nodes", withPerm(func(p models.AdminPermissions) bool {
 		return p.CanManageNodes || p.CanViewStats || p.CanManageInbounds || p.CanManageOutbounds || p.CanManageRouting || p.CanCreateClient || len(p.AllowedNodes) > 0
 	}, s.handleListNodes))
-	mux.Handle("POST /api/nodes/enroll-token", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleCreateEnrollToken))
-	mux.Handle("POST /api/nodes/update-all", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleUpdateAllNodes))
+	mux.Handle("POST /api/nodes/enroll-token", superOnly(s.handleCreateEnrollToken))
+	mux.Handle("POST /api/nodes/update-all", superOnly(s.handleUpdateAllNodes))
 	mux.Handle("POST /api/nodes/xray-version-all", superOnly(s.handleSetAllNodesXrayVersion))
 	mux.Handle("POST /api/nodes/{id}/update", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleUpdateNode))
 	mux.Handle("POST /api/nodes/{id}/xray-version", superOnly(s.handleSetNodeXrayVersion))
 	mux.Handle("POST /api/nodes/{id}/engines/install", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleInstallNodeEngine))
 	mux.Handle("POST /api/nodes/{id}/restart-engine", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleRestartNodeEngine))
-	mux.Handle("DELETE /api/nodes/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes }, s.handleDeleteNode))
+	mux.Handle("DELETE /api/nodes/{id}", superOnly(s.handleDeleteNode))
 
 	mux.Handle("GET /api/inbounds", withPerm(func(p models.AdminPermissions) bool {
 		return p.CanManageInbounds || p.CanManageHosts || p.CanManageRouting || p.CanCreateClient || p.CanEditClient || len(p.AllowedInbounds) > 0
@@ -333,21 +343,21 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/autoconfig/analyze", withPerm(func(p models.AdminPermissions) bool { return p.CanManageInbounds }, s.handleAutoConfigAnalyze))
 	mux.Handle("POST /api/autoconfig/apply", withPerm(func(p models.AdminPermissions) bool { return p.CanManageInbounds }, s.handleAutoConfigApply))
 
-	mux.Handle("GET /api/node-panels", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanViewStats }, s.handleListNodePanels))
+	mux.Handle("GET /api/node-panels", superOnly(s.handleListNodePanels))
 	mux.Handle("POST /api/node-panels", superOnly(s.handleCreateNodePanel))
 	mux.Handle("PATCH /api/node-panels/{id}", superOnly(s.handleUpdateNodePanel))
 	mux.Handle("PUT /api/node-panels/{id}", superOnly(s.handleUpdateNodePanel))
 	mux.Handle("DELETE /api/node-panels/{id}", superOnly(s.handleDeleteNodePanel))
 	mux.Handle("POST /api/node-panels/test", superOnly(s.handleTestNodePanelDraft))
 	mux.Handle("POST /api/node-panels/{id}/test", superOnly(s.handleTestNodePanelByID))
-	mux.Handle("GET /api/node-panels/{id}/inbounds", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanManageInbounds }, s.handleNodePanelListInbounds))
+	mux.Handle("GET /api/node-panels/{id}/inbounds", superOnly(s.handleNodePanelListInbounds))
 	mux.Handle("POST /api/node-panels/{id}/inbounds", superOnly(s.handleNodePanelCreateInbound))
-	mux.Handle("GET /api/node-panels/{id}/clients", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanCreateClient || p.CanViewStats }, s.handleNodePanelListClients))
-	mux.Handle("POST /api/node-panels/{id}/clients", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanCreateClient }, s.handleNodePanelCreateClient))
-	mux.Handle("POST /api/node-panels/{id}/clients/{clientKey}/toggle", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanEditClient }, s.handleNodePanelToggleClient))
-	mux.Handle("POST /api/node-panels/{id}/clients/{clientKey}/reset-traffic", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanEditClient }, s.handleNodePanelResetClientTraffic))
-	mux.Handle("DELETE /api/node-panels/{id}/clients/{clientKey}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanDeleteClient }, s.handleNodePanelDeleteClient))
-	mux.Handle("GET /api/node-panels/{id}/clients/{clientKey}/export", withPerm(func(p models.AdminPermissions) bool { return p.CanManageNodes || p.CanCreateClient || p.CanEditClient || p.CanViewStats }, s.handleNodePanelExportClient))
+	mux.Handle("GET /api/node-panels/{id}/clients", superOnly(s.handleNodePanelListClients))
+	mux.Handle("POST /api/node-panels/{id}/clients", superOnly(s.handleNodePanelCreateClient))
+	mux.Handle("POST /api/node-panels/{id}/clients/{clientKey}/toggle", superOnly(s.handleNodePanelToggleClient))
+	mux.Handle("POST /api/node-panels/{id}/clients/{clientKey}/reset-traffic", superOnly(s.handleNodePanelResetClientTraffic))
+	mux.Handle("DELETE /api/node-panels/{id}/clients/{clientKey}", superOnly(s.handleNodePanelDeleteClient))
+	mux.Handle("GET /api/node-panels/{id}/clients/{clientKey}/export", superOnly(s.handleNodePanelExportClient))
 
 	mux.Handle("GET /api/federation-keys", superOnly(s.handleListFederationKeys))
 	mux.Handle("POST /api/federation-keys", superOnly(s.handleCreateFederationKey))

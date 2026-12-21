@@ -3,6 +3,7 @@ package telegrambot
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -130,32 +131,31 @@ func ParseTimezone(raw string) (*time.Location, error) {
 	return resolveTimezoneLocation(raw)
 }
 
+var strictOffsetTZRe = regexp.MustCompile(`^(?:UTC)?([+-])(0[0-9]|1[0-4]):([0-5][0-9])$`)
+
 func parseOffsetTimezone(raw string) (*time.Location, error) {
 	v := strings.TrimSpace(raw)
-	sign := 1
-	switch v[0] {
-	case '+':
-		v = v[1:]
-	case '-':
-		sign = -1
-		v = v[1:]
-	default:
-		return nil, fmt.Errorf("timezone must be UTC, an IANA name, or an offset like +03:30")
+	m := strictOffsetTZRe.FindStringSubmatch(v)
+	if m == nil {
+		return nil, fmt.Errorf("timezone must be UTC, an IANA name, or an exact offset like +03:30 or UTC+03:30")
 	}
-	parts := strings.Split(v, ":")
-	hours, err := strconv.Atoi(parts[0])
-	if err != nil || hours < 0 || hours > 14 {
+	sign := 1
+	if m[1] == "-" {
+		sign = -1
+	}
+	hours, err := strconv.Atoi(m[2])
+	if err != nil {
 		return nil, fmt.Errorf("invalid timezone offset hours")
 	}
-	minutes := 0
-	if len(parts) > 1 {
-		minutes, err = strconv.Atoi(parts[1])
-		if err != nil || minutes < 0 || minutes > 59 {
-			return nil, fmt.Errorf("invalid timezone offset minutes")
-		}
+	minutes, err := strconv.Atoi(m[3])
+	if err != nil {
+		return nil, fmt.Errorf("invalid timezone offset minutes")
 	}
-	seconds := sign * (hours*3600 + minutes*60)
-	return time.FixedZone(raw, seconds), nil
+	totalMinutes := sign * (hours*60 + minutes)
+	if totalMinutes < -12*60 || totalMinutes > 14*60 {
+		return nil, fmt.Errorf("timezone offset %q is out of valid range (-12:00 to +14:00)", raw)
+	}
+	return time.FixedZone(v, totalMinutes*60), nil
 }
 
 func ParseClock(raw string) (int, int, error) {

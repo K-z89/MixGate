@@ -104,7 +104,8 @@ func (s *Store) UpdateAdmin(ctx context.Context, admin *models.Admin) error {
 	res, err := s.exec(ctx, `
 		UPDATE admins
 		SET username = ?, custom_path = ?, permissions_json = ?,
-			traffic_limit_bytes = ?, max_clients = ?, expires_at = ?, enabled = ?
+			traffic_limit_bytes = ?, max_clients = ?, expires_at = ?, enabled = ?,
+			token_version = CASE WHEN enabled != ? OR username != ? OR custom_path != ? THEN token_version + 1 ELSE token_version END
 		WHERE id = ?
 	`,
 		admin.Username,
@@ -114,6 +115,9 @@ func (s *Store) UpdateAdmin(ctx context.Context, admin *models.Admin) error {
 		admin.MaxClients,
 		expiresVal,
 		boolToInt(admin.Enabled),
+		boolToInt(admin.Enabled),
+		admin.Username,
+		admin.CustomPath,
 		admin.ID,
 	)
 	if err != nil {
@@ -130,9 +134,24 @@ func (s *Store) UpdateAdmin(ctx context.Context, admin *models.Admin) error {
 }
 
 func (s *Store) UpdateAdminPassword(ctx context.Context, id int64, passwordHash string) error {
-	res, err := s.exec(ctx, "UPDATE admins SET password_hash = ? WHERE id = ?", passwordHash, id)
+	res, err := s.exec(ctx, "UPDATE admins SET password_hash = ?, token_version = token_version + 1 WHERE id = ?", passwordHash, id)
 	if err != nil {
 		return fmt.Errorf("update admin password: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) BumpAdminTokenVersion(ctx context.Context, id int64) error {
+	res, err := s.exec(ctx, "UPDATE admins SET token_version = token_version + 1 WHERE id = ?", id)
+	if err != nil {
+		return fmt.Errorf("bump admin token version: %w", err)
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
@@ -180,7 +199,7 @@ const adminSelectQuery = `
 		a.id, a.username, a.password_hash, a.role, a.custom_path,
 		a.totp_secret_enc, a.totp_enabled, a.permissions_json,
 		a.traffic_limit_bytes, a.traffic_used_bytes, a.max_clients,
-		a.expires_at, a.enabled, a.created_at,
+		a.expires_at, a.enabled, a.token_version, a.created_at,
 		(SELECT COUNT(1) FROM clients c WHERE c.admin_id = a.id AND c.deleted_at IS NULL) AS client_count
 	FROM admins a
 `
@@ -200,7 +219,7 @@ func scanAdmin(scanner rowScanner) (*models.Admin, error) {
 		&a.ID, &a.Username, &a.PasswordHash, &a.Role, &a.CustomPath,
 		&a.TOTPSecretEnc, &totpEnabled, &a.PermissionsJSON,
 		&a.TrafficLimitBytes, &a.TrafficUsedBytes, &a.MaxClients,
-		&expiresRaw, &enabled, &createdRaw, &a.ClientCount,
+		&expiresRaw, &enabled, &a.TokenVersion, &createdRaw, &a.ClientCount,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

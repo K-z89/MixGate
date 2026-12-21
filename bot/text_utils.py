@@ -361,7 +361,7 @@ def format_traffic_info(
         down_b = max(0, traffic_src.get("down", 0) or 0)
         used_bytes = up_b + down_b
         # Normalized WG/daily_usage payloads set total=used alongside limit_bytes,
-        # whereas 3X-UI traffic objects use total for quota limit (totalGB), not usage.
+        # whereas MixGate traffic objects use total for quota limit (totalGB), not usage.
         if (
             used_bytes <= 0
             and "limit_bytes" in traffic_src

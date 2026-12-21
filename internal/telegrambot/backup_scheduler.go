@@ -66,8 +66,12 @@ func resolveTimezoneLocation(raw string) (*time.Location, error) {
 	if v == "" || strings.EqualFold(v, "utc") || strings.EqualFold(v, "z") {
 		return time.UTC, nil
 	}
-	if v[0] == '+' || v[0] == '-' {
+	upper := strings.ToUpper(v)
+	if v[0] == '+' || v[0] == '-' || strings.HasPrefix(upper, "UTC+") || strings.HasPrefix(upper, "UTC-") {
 		return parseOffsetTimezone(v)
+	}
+	if strings.EqualFold(v, "local") {
+		return nil, fmt.Errorf("timezone %q is not allowed: use an IANA name like Asia/Tehran, UTC, or an offset like +03:30", raw)
 	}
 	if loc, err := time.LoadLocation(v); err == nil && loc != nil {
 		return loc, nil

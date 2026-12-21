@@ -1082,10 +1082,10 @@ async def pay_shortage_card(callback: CallbackQuery):
                 if not isinstance(inbound_ids, list):
                     inbound_ids = [inbound_ids] if inbound_ids else []
                 ip_limit = current_state.get('ip_limit', found_pkg.get('ip_limit', found_cat.get('ip_limit', 0)))
-                from services.wg_panel_service import get_category_panel_type, get_category_wg_config_file
+                pass
                 panel_type = current_state.get('panel_type') or get_category_panel_type(found_cat)
                 wg_config_file = current_state.get('wg_config_file') or (
-                    get_category_wg_config_file(found_cat) if panel_type == 'wg_panel' else None
+                    get_category_wg_config_file(found_cat) if panel_type == 'mixgate_wg' else None
                 )
             else:
                 vol = user.get('volume', 1)
@@ -1989,7 +1989,7 @@ async def _complete_auto_purchase_intent(
                         'coupon_discount': (_main.COUPONS.get(cand_code) or {}).get('discount', 0),
                     }
 
-            panel_type = intent.get('panel_type', 'xui')
+            panel_type = intent.get('panel_type', 'mixgate')
             wg_config_file = intent.get('wg_config_file')
             inbound_ids = intent.get('inbound_ids', [])
             cat_name = intent.get('category_name') or ''
@@ -2028,9 +2028,9 @@ async def _complete_auto_purchase_intent(
                     inbound_ids = found_cat.get('inbound_id') or []
                 ip_limit = int(intent.get('ip_limit') or found_pkg.get('ip_limit', found_cat.get('ip_limit', 0)) or 0)
                 try:
-                    from services.wg_panel_service import get_category_panel_type, get_category_wg_config_file
+                    pass
                     panel_type = get_category_panel_type(found_cat)
-                    if panel_type == 'wg_panel':
+                    if panel_type == 'mixgate_wg':
                         wg_config_file = get_category_wg_config_file(found_cat)
                 except Exception:
                     pass
@@ -2080,7 +2080,7 @@ async def _complete_auto_purchase_intent(
                 user_id, vol, days, live_price, order_type, ip_limit=ip_limit
             )
             order_updates = {
-                'inbound_id': None if panel_type == 'wg_panel' else inbound_ids,
+                'inbound_id': None if panel_type == 'mixgate_wg' else inbound_ids,
                 'ip_limit': ip_limit,
                 'original_price': orig_price,
                 'discount_percent': disc_pct,

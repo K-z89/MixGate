@@ -90,6 +90,15 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load clients")
 		return
 	}
+	if admin.Role != models.RoleSuperAdmin {
+		filtered := make([]models.Client, 0, len(clients))
+		for i := range clients {
+			if s.canAccessClient(r.Context(), admin, &clients[i]) {
+				filtered = append(filtered, clients[i])
+			}
+		}
+		clients = filtered
+	}
 	if s.hub != nil {
 		for i := range clients {
 			s.enrichClientOnlineState(&clients[i])
@@ -137,7 +146,7 @@ func (s *Server) handleGetClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load client")
 		return
 	}
-	if admin.Role != models.RoleSuperAdmin && client.AdminID != admin.ID {
+	if admin.Role != models.RoleSuperAdmin && !s.canAccessClient(r.Context(), admin, client) {
 		writeError(w, http.StatusForbidden, "access denied")
 		return
 	}
@@ -281,8 +290,12 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 		Enabled:           enabled,
 	}
 
-	id, err := s.store.CreateClient(r.Context(), client)
+	id, err := s.store.CreateClientWithQuotaCheck(r.Context(), admin.ID, admin.Role != models.RoleSuperAdmin, client)
 	if err != nil {
+		if errors.Is(err, database.ErrQuotaExceeded) {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to create client: "+err.Error())
 		return
 	}
@@ -343,7 +356,7 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if admin.Role != models.RoleSuperAdmin {
-		if existing.AdminID != admin.ID || !admin.Permissions.CanEditClient {
+		if !admin.Permissions.CanEditClient || !s.canAccessClient(r.Context(), admin, existing) {
 			writeError(w, http.StatusForbidden, "permission denied")
 			return
 		}
@@ -525,7 +538,7 @@ func (s *Server) handleResetClientTraffic(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "failed to load client")
 		return
 	}
-	if admin.Role != models.RoleSuperAdmin && (existing.AdminID != admin.ID || !admin.Permissions.CanEditClient) {
+	if admin.Role != models.RoleSuperAdmin && (!admin.Permissions.CanEditClient || !s.canAccessClient(r.Context(), admin, existing)) {
 		writeError(w, http.StatusForbidden, "permission denied")
 		return
 	}
@@ -559,7 +572,7 @@ func (s *Server) handleToggleClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load client")
 		return
 	}
-	if admin.Role != models.RoleSuperAdmin && (existing.AdminID != admin.ID || !admin.Permissions.CanEditClient) {
+	if admin.Role != models.RoleSuperAdmin && (!admin.Permissions.CanEditClient || !s.canAccessClient(r.Context(), admin, existing)) {
 		writeError(w, http.StatusForbidden, "permission denied")
 		return
 	}
@@ -600,7 +613,7 @@ func (s *Server) handleDeleteClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load client")
 		return
 	}
-	if admin.Role != models.RoleSuperAdmin && (existing.AdminID != admin.ID || !admin.Permissions.CanDeleteClient) {
+	if admin.Role != models.RoleSuperAdmin && (!admin.Permissions.CanDeleteClient || !s.canAccessClient(r.Context(), admin, existing)) {
 		writeError(w, http.StatusForbidden, "permission denied")
 		return
 	}
@@ -754,7 +767,7 @@ func (s *Server) handleExportClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load client")
 		return
 	}
-	if admin.Role != models.RoleSuperAdmin && client.AdminID != admin.ID {
+	if admin.Role != models.RoleSuperAdmin && !s.canAccessClient(r.Context(), admin, client) {
 		writeError(w, http.StatusForbidden, "permission denied")
 		return
 	}

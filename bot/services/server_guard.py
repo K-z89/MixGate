@@ -178,8 +178,8 @@ def _is_external_ip(ip_str: str) -> bool:
 def _resolve_panel_host_ips() -> set[str]:
     ips: set[str] = set()
     try:
-        from config import SENAI_PANEL_URL
-        host = urlparse(SENAI_PANEL_URL).hostname
+        from config import MIXGATE_URL
+        host = urlparse(MIXGATE_URL).hostname
         if host:
             for info in socket.getaddrinfo(host, None):
                 if info and info[4]:
@@ -355,9 +355,9 @@ def collect_server_metrics_sync() -> Dict[str, Any]:
 
 async def _check_panel_health() -> Dict[str, Any]:
     """Probe panel HTTP endpoint & session using shared HTTP_SESSION."""
-    from config import SENAI_PANEL_URL, is_senai_panel_enabled
+    from config import MIXGATE_URL, is_mixgate_configured
 
-    if not is_senai_panel_enabled():
+    if not is_mixgate_configured():
         return {"enabled": False, "ok": True, "latency_ms": None, "error": None}
 
     start = time.monotonic()
@@ -366,7 +366,7 @@ async def _check_panel_health() -> Dict[str, Any]:
         from services.panel_api import _ensure_session
         session = await _ensure_session()
         async with session.get(
-            SENAI_PANEL_URL,
+            MIXGATE_URL,
             timeout=aiohttp.ClientTimeout(total=6),
         ) as resp:
             latency_ms = int((time.monotonic() - start) * 1000)
@@ -660,7 +660,7 @@ async def run_server_guard_check(bot: Any = None, force_summary: bool = False) -
             current_issue_keys.add("panel")
             issues.append((
                 "panel",
-                "🔴 3X-UI Panel Connection Failure",
+                "🔴 MixGate Panel Connection Failure",
                 f"• <b>Error:</b> <code>{html.escape(str(panel_res.get('error') or 'Unknown'))}</code>\n"
                 f"• <b>Consecutive Failures:</b> {_PANEL_FAIL_STREAK}",
             ))

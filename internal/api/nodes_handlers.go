@@ -57,13 +57,22 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
-	if s.hub == nil {
-		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	if !canAccessNode(admin, id) {
+		writeError(w, http.StatusForbidden, "node is outside your allowed scope")
+		return
+	}
+	if s.hub == nil {
+		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
 		return
 	}
 	var req struct {
@@ -96,13 +105,22 @@ func (s *Server) handleUpdateAllNodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRestartNodeEngine(w http.ResponseWriter, r *http.Request) {
-	if s.hub == nil {
-		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	if !canAccessNode(admin, id) {
+		writeError(w, http.StatusForbidden, "node is outside your allowed scope")
+		return
+	}
+	if s.hub == nil {
+		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
 		return
 	}
 	var req struct {
@@ -120,13 +138,22 @@ func (s *Server) handleRestartNodeEngine(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleInstallNodeEngine(w http.ResponseWriter, r *http.Request) {
-	if s.hub == nil {
-		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	if !canAccessNode(admin, id) {
+		writeError(w, http.StatusForbidden, "node is outside your allowed scope")
+		return
+	}
+	if s.hub == nil {
+		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
 		return
 	}
 	var req struct {
@@ -284,9 +311,18 @@ func (s *Server) handleEnrollAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid node id")
+		return
+	}
+	if !canAccessNode(admin, id) {
+		writeError(w, http.StatusForbidden, "node is outside your allowed scope")
 		return
 	}
 
@@ -356,17 +392,22 @@ func (s *Server) handleDashboardInfo(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		tunnels = []models.Tunnel{}
 	}
+	if admin.Role != models.RoleSuperAdmin {
+		tunnels = filterTunnelsForAdmin(admin, tunnels)
+	}
 	for i := range tunnels {
 		normalizeLoadedTunnelConfig(&tunnels[i])
 	}
 
-	nodePanels, err := s.store.ListNodePanels(r.Context())
-	if err != nil {
-		nodePanels = []models.NodePanel{}
-	}
-	for _, np := range nodePanels {
-		if np.Enabled && np.Status == models.PanelStatusOnline {
-			onlineUsers += int64(np.OnlineClients)
+	nodePanels := []models.NodePanel{}
+	if admin.Role == models.RoleSuperAdmin {
+		if loadedPanels, pErr := s.store.ListNodePanels(r.Context()); pErr == nil {
+			nodePanels = loadedPanels
+		}
+		for _, np := range nodePanels {
+			if np.Enabled && np.Status == models.PanelStatusOnline {
+				onlineUsers += int64(np.OnlineClients)
+			}
 		}
 	}
 
@@ -381,12 +422,15 @@ func (s *Server) handleDashboardInfo(w http.ResponseWriter, r *http.Request) {
 
 	tcpConns, udpConns := 0, 0
 	liveMetrics := []models.TrafficPoint{}
-	if s.hub != nil {
+	if s.hub != nil && admin.Role == models.RoleSuperAdmin {
 		tcpConns, udpConns = s.hub.ClusterConnections()
 		liveMetrics = s.hub.MetricsTimeline(30)
 	}
-	if len(liveMetrics) == 0 && len(timeline) > 0 {
+	if len(liveMetrics) == 0 && len(timeline) > 0 && admin.Role == models.RoleSuperAdmin {
 		liveMetrics = timeline
+	}
+	if admin.Role != models.RoleSuperAdmin {
+		timeline = []models.TrafficPoint{}
 	}
 
 	writeJSON(w, http.StatusOK, models.DashboardInfo{

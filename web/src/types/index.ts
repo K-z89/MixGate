@@ -925,3 +925,42 @@ export interface OpenAPISpec {
     securitySchemes?: Record<string, Record<string, unknown>>;
   };
 }
+
+export interface BotConfigSummary {
+  bot_token_set: boolean;
+  admin_ids: string;
+  api_key_prefix: string;
+  mixgate_url: string;
+  gemini_configured: boolean;
+  log_channel_id: string;
+  bot_lang: 'fa' | 'en' | string;
+}
+
+export interface BotLauncherStatus {
+  state: 'not_installed' | 'installing' | 'active' | 'inactive' | 'failed' | string;
+  installed: boolean;
+  systemd_available: boolean;
+  systemd_notice?: string;
+  pid: number;
+  uptime_sec: number;
+  python_version: string;
+  installed_bundle_hash: string;
+  latest_bundle_hash: string;
+  update_available: boolean;
+  config: BotConfigSummary;
+  bot_username: string;
+  mixgate_connected: boolean;
+  last_error: string;
+  status_updated_at?: string;
+  job_running: boolean;
+  job_action?: string;
+  job_step?: string;
+  job_error?: string;
+  install_logs: string[];
+}
+
+export interface BotLogsResponse {
+  lines: string[];
+  systemd_available: boolean;
+  notice?: string;
+}

@@ -31,6 +31,7 @@ from aiogram.enums import ParseMode, ChatAction
 
 import config as app_config
 from config import (
+    MIXGATE_URL, MIXGATE_API_KEY, is_mixgate_configured,
     ADMIN_ID,
     GEMINI_API_KEY,
     GEMINI_ENABLED,

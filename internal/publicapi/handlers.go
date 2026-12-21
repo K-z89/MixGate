@@ -33,6 +33,7 @@ type Deps struct {
 	GenerateClientConfig func(inb *models.Inbound, name string, maxDevices int, existing []models.Client) (string, error)
 	Export               func(ctx context.Context, client *models.Client) (*ExportResult, error)
 	PushSync             func(ctx context.Context, nodeID int64)
+	EnrichOnline         func(c *models.Client)
 	BindRemote           func(ctx context.Context, admin *models.Admin, localClientID int64, panelID int64, remoteInboundID string, email string, trafficLimit int64, expiry *time.Time, maxDevices int) error
 }
 
@@ -55,6 +56,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/info", h.authenticate(ScopeInfoRead, h.handleInfo))
 	mux.HandleFunc("GET /api/v1/nodes", h.authenticate(ScopeNodesRead, h.handleNodes))
 	mux.HandleFunc("GET /api/v1/inbounds", h.authenticate(ScopeInboundsRead, h.handleInbounds))
+	mux.HandleFunc("GET /api/v1/groups", h.authenticate(ScopeClientsRead, h.handleGroups))
 	mux.HandleFunc("GET /api/v1/tunnels", h.authenticate(ScopeTunnelsRead, h.handleTunnels))
 
 	mux.HandleFunc("GET /api/v1/clients", h.authenticate(ScopeClientsRead, h.handleListClients))
@@ -63,6 +65,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/clients/{id}", h.authenticate(ScopeClientsRead, h.handleGetClient))
 	mux.HandleFunc("GET /api/v1/clients/{id}/{action}", h.authenticate(ScopeClientsRead, h.handleClientAction))
 	mux.HandleFunc("PATCH /api/v1/clients/{id}", h.authenticate(ScopeClientsWrite, h.handleUpdateClient))
+	mux.HandleFunc("POST /api/v1/clients/{id}/renew", h.authenticate(ScopeClientsWrite, h.handleRenewClient))
 	mux.HandleFunc("POST /api/v1/clients/{id}/reset-traffic", h.authenticate(ScopeClientsWrite, h.handleResetTraffic))
 	mux.HandleFunc("POST /api/v1/clients/{id}/toggle", h.authenticate(ScopeClientsWrite, h.handleToggleClient))
 	mux.HandleFunc("DELETE /api/v1/clients/{id}", h.authenticate(ScopeClientsWrite, h.handleDeleteClient))
@@ -83,17 +86,25 @@ type clientView struct {
 	Name              string     `json:"name"`
 	AdminID           int64      `json:"admin_id"`
 	InboundID         int64      `json:"inbound_id"`
+	InboundIDs        []int64    `json:"inbound_ids,omitempty"`
 	InboundTag        string     `json:"inbound_tag"`
 	Protocol          string     `json:"protocol"`
 	NodeID            int64      `json:"node_id"`
 	NodeName          string     `json:"node_name"`
+	GroupID           *int64     `json:"group_id,omitempty"`
+	Note              string     `json:"note,omitempty"`
 	SubToken          string     `json:"sub_token"`
 	SubURL            string     `json:"sub_url"`
 	Status            string     `json:"status"`
 	Enabled           bool       `json:"enabled"`
 	Online            bool       `json:"online"`
+	OnlineDeviceCount int        `json:"online_device_count"`
+	OnlineIPs         []string   `json:"online_ips,omitempty"`
+	LastOnlineAt      *time.Time `json:"last_online_at,omitempty"`
 	TrafficLimitBytes int64      `json:"traffic_limit_bytes"`
 	TrafficUsedBytes  int64      `json:"traffic_used_bytes"`
+	UploadBytes       int64      `json:"upload_bytes"`
+	DownloadBytes     int64      `json:"download_bytes"`
 	RemainingBytes    int64      `json:"remaining_bytes"`
 	ExpiryTime        *time.Time `json:"expiry_time"`
 	RemainingDays     int64      `json:"remaining_days"`
@@ -105,22 +116,48 @@ type clientView struct {
 
 func (h *Handler) toClientView(ctx context.Context, c *models.Client) clientView {
 	now := time.Now().UTC()
+	if h.deps.EnrichOnline != nil {
+		h.deps.EnrichOnline(c)
+	}
+	inbIDs := c.InboundIDs
+	if len(inbIDs) == 0 && c.ID > 0 {
+		if attached, err := h.deps.Store.ListClientInboundsByClient(ctx, c.ID); err == nil && len(attached) > 0 {
+			inbIDs = make([]int64, 0, len(attached))
+			for _, ci := range attached {
+				inbIDs = append(inbIDs, ci.InboundID)
+			}
+		} else if c.InboundID > 0 {
+			inbIDs = []int64{c.InboundID}
+		}
+	}
+	onlineIPs := c.OnlineIPs
+	if onlineIPs == nil {
+		onlineIPs = []string{}
+	}
 	return clientView{
 		ID:                c.ID,
 		Name:              c.EmailOrName,
 		AdminID:           c.AdminID,
 		InboundID:         c.InboundID,
+		InboundIDs:        inbIDs,
 		InboundTag:        c.InboundTag,
 		Protocol:          c.InboundProtocol,
 		NodeID:            c.NodeID,
 		NodeName:          c.NodeName,
+		GroupID:           c.GroupID,
+		Note:              c.Note,
 		SubToken:          c.SubToken,
 		SubURL:            subserver.SubLink(ctx, h.deps.Store, h.deps.Config, c.SubToken),
 		Status:            c.Status(now),
 		Enabled:           c.Enabled,
 		Online:            c.Online,
+		OnlineDeviceCount: c.OnlineDeviceCount,
+		OnlineIPs:         onlineIPs,
+		LastOnlineAt:      c.LastOnlineAt,
 		TrafficLimitBytes: c.TrafficLimitBytes,
 		TrafficUsedBytes:  c.TrafficUsedBytes,
+		UploadBytes:       c.UploadBytes,
+		DownloadBytes:     c.DownloadBytes,
 		RemainingBytes:    c.RemainingBytes(),
 		ExpiryTime:        c.ExpiryTime,
 		RemainingDays:     c.RemainingDays(now),
@@ -185,7 +222,7 @@ func (h *Handler) handleInfo(w http.ResponseWriter, r *http.Request, p *principa
 	}
 	up, degraded, down := 0, 0, 0
 	for _, t := range tunnels {
-		if !p.allowsNode(t.IranNodeID) && !p.allowsNode(t.ForeignNodeID) {
+		if !p.allowsNode(t.IranNodeID) || !p.allowsNode(t.ForeignNodeID) {
 			continue
 		}
 		switch t.Status {
@@ -254,26 +291,62 @@ func (h *Handler) handleInbounds(w http.ResponseWriter, r *http.Request, p *prin
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load inbounds")
 		return
 	}
+	onlyEnabled := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("enabled")), "true")
 	out := make([]map[string]any, 0, len(list))
 	for i := range list {
 		inb := list[i]
 		if !p.allowsInbound(&inb) {
 			continue
 		}
+		if onlyEnabled && !inb.Enabled {
+			continue
+		}
 		out = append(out, map[string]any{
-			"id":            inb.ID,
-			"tag":           inb.Tag,
-			"protocol":      inb.Protocol,
-			"engine":        inb.Engine,
-			"node_id":       inb.NodeID,
-			"node_name":     inb.NodeName,
-			"listen_port":   inb.ListenPort,
-			"enabled":       inb.Enabled,
-			"client_count":  inb.ClientCount,
+			"id":             inb.ID,
+			"tag":            inb.Tag,
+			"remark":         inb.DisplayRemark(),
+			"protocol":       inb.Protocol,
+			"engine":         inb.Engine,
+			"node_id":        inb.NodeID,
+			"node_name":      inb.NodeName,
+			"port":           inb.ListenPort,
+			"listen_port":    inb.ListenPort,
+			"enabled":        inb.Enabled,
+			"total_bytes":    inb.TotalBytes,
+			"used_bytes":     inb.UsedBytes,
+			"expiry_time":    inb.ExpiryTime,
+			"client_count":   inb.ClientCount,
 			"active_clients": inb.ClientCount,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"inbounds": out})
+}
+
+func (h *Handler) handleGroups(w http.ResponseWriter, r *http.Request, p *principal) {
+	ctx := r.Context()
+	groups, err := h.deps.Store.ListClientGroups(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load client groups")
+		return
+	}
+	out := make([]models.ClientGroup, 0, len(groups))
+	for _, g := range groups {
+		if !p.isSuper() && len(g.DefaultInboundIDs) > 0 {
+			allowed := make([]int64, 0, len(g.DefaultInboundIDs))
+			for _, inbID := range g.DefaultInboundIDs {
+				inb, err := h.deps.Store.GetInboundByID(ctx, inbID)
+				if err == nil && p.allowsInbound(inb) {
+					allowed = append(allowed, inbID)
+				}
+			}
+			g.DefaultInboundIDs = allowed
+		}
+		if g.DefaultInboundIDs == nil {
+			g.DefaultInboundIDs = []int64{}
+		}
+		out = append(out, g)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"groups": out})
 }
 
 func (h *Handler) handleTunnels(w http.ResponseWriter, r *http.Request, p *principal) {
@@ -284,7 +357,7 @@ func (h *Handler) handleTunnels(w http.ResponseWriter, r *http.Request, p *princ
 	}
 	out := make([]models.Tunnel, 0, len(list))
 	for _, t := range list {
-		if !p.allowsNode(t.IranNodeID) && !p.allowsNode(t.ForeignNodeID) {
+		if !p.allowsNode(t.IranNodeID) || !p.allowsNode(t.ForeignNodeID) {
 			continue
 		}
 		out = append(out, t)
@@ -295,6 +368,43 @@ func (h *Handler) handleTunnels(w http.ResponseWriter, r *http.Request, p *princ
 func parseID(r *http.Request) (int64, bool) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	return id, err == nil && id > 0
+}
+
+func (h *Handler) clientInScope(ctx context.Context, p *principal, c *models.Client) bool {
+	if p.isSuper() {
+		return true
+	}
+	if c.AdminID != p.admin.ID {
+		return false
+	}
+	attached, err := h.deps.Store.ListClientInboundsByClient(ctx, c.ID)
+	if err == nil && len(attached) > 0 {
+		for _, ci := range attached {
+			nodeID := ci.NodeID
+			if nodeID == 0 {
+				if inb, iErr := h.deps.Store.GetInboundByID(ctx, ci.InboundID); iErr == nil && inb != nil {
+					nodeID = inb.NodeID
+				}
+			}
+			if !p.allowsInbound(&models.Inbound{ID: ci.InboundID, NodeID: nodeID}) {
+				return false
+			}
+		}
+		return true
+	}
+	if c.InboundID > 0 {
+		nodeID := c.NodeID
+		if nodeID == 0 {
+			if inb, iErr := h.deps.Store.GetInboundByID(ctx, c.InboundID); iErr == nil && inb != nil {
+				nodeID = inb.NodeID
+			}
+		}
+		return p.allowsInbound(&models.Inbound{ID: c.InboundID, NodeID: nodeID})
+	}
+	if c.NodeID > 0 {
+		return p.allowsNode(c.NodeID)
+	}
+	return true
 }
 
 func (h *Handler) loadOwnedClient(w http.ResponseWriter, r *http.Request, p *principal) (*models.Client, bool) {
@@ -316,6 +426,10 @@ func (h *Handler) loadOwnedClient(w http.ResponseWriter, r *http.Request, p *pri
 		writeError(w, http.StatusNotFound, "not_found", "client not found")
 		return nil, false
 	}
+	if !p.isSuper() && !h.clientInScope(r.Context(), p, c) {
+		writeError(w, http.StatusForbidden, "forbidden", "client is outside your allowed node or inbound scope")
+		return nil, false
+	}
 	return c, true
 }
 
@@ -335,6 +449,15 @@ func (h *Handler) handleListClients(w http.ResponseWriter, r *http.Request, p *p
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load clients")
 		return
+	}
+	if !p.isSuper() {
+		scoped := make([]models.Client, 0, len(list))
+		for i := range list {
+			if h.clientInScope(r.Context(), p, &list[i]) {
+				scoped = append(scoped, list[i])
+			}
+		}
+		list = scoped
 	}
 	total := len(list)
 	limit, offset := 100, 0
@@ -376,6 +499,10 @@ func (h *Handler) handleGetClientByName(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusNotFound, "not_found", "client not found")
 		return
 	}
+	if !p.isSuper() && !h.clientInScope(r.Context(), p, c) {
+		writeError(w, http.StatusForbidden, "forbidden", "client is outside your allowed node or inbound scope")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"client": h.toClientView(r.Context(), c)})
 }
 
@@ -402,6 +529,7 @@ func (h *Handler) handleClientAction(w http.ResponseWriter, r *http.Request, p *
 	shareURIs := make([]string, 0)
 	confFiles := make([]map[string]string, 0)
 	qrs := make([]map[string]string, 0)
+	wgConf := ""
 	for _, item := range res.Configs {
 		switch {
 		case item.ShareURI != "":
@@ -410,6 +538,9 @@ func (h *Handler) handleClientAction(w http.ResponseWriter, r *http.Request, p *
 		case strings.HasSuffix(strings.ToLower(item.Filename), ".conf"):
 			confFiles = append(confFiles, map[string]string{"label": item.Label, "filename": item.Filename, "content": item.Content})
 			qrs = append(qrs, map[string]string{"label": item.Label, "payload": item.Content})
+			if wgConf == "" {
+				wgConf = item.Content
+			}
 		default:
 			confFiles = append(confFiles, map[string]string{"label": item.Label, "filename": item.Filename, "content": item.Content})
 		}
@@ -421,7 +552,9 @@ func (h *Handler) handleClientAction(w http.ResponseWriter, r *http.Request, p *
 		"sub_url":      subURL,
 		"sub_page_url": subURL + "?format=html",
 		"share_uris":   shareURIs,
+		"share_links":  shareURIs,
 		"conf_files":   confFiles,
+		"wg_conf":      wgConf,
 		"configs":      res.Configs,
 		"primary_uri":  res.PrimaryURI,
 		"qr_payloads":  qrs,
@@ -430,7 +563,11 @@ func (h *Handler) handleClientAction(w http.ResponseWriter, r *http.Request, p *
 
 type createClientBody struct {
 	InboundID         int64   `json:"inbound_id"`
+	InboundIDs        []int64 `json:"inbound_ids"`
+	GroupID           *int64  `json:"group_id"`
+	Note              string  `json:"note"`
 	Name              string  `json:"name"`
+	EmailOrName       string  `json:"email_or_name"`
 	TrafficLimitBytes int64   `json:"traffic_limit_bytes"`
 	ExpiryTime        string  `json:"expiry_time"`
 	OnHold            bool    `json:"on_hold"`
@@ -489,6 +626,17 @@ func (h *Handler) checkResellerQuota(ctx context.Context, admin *models.Admin, i
 	return nil
 }
 
+func (h *Handler) canUseRemotePanel(ctx context.Context, p *principal) bool {
+	if p == nil || p.admin == nil || !p.isSuper() {
+		return false
+	}
+	fresh, err := h.deps.Store.GetAdminByID(ctx, p.admin.ID)
+	if err != nil || !fresh.Enabled || fresh.Role != models.RoleSuperAdmin {
+		return false
+	}
+	return true
+}
+
 func (h *Handler) handleCreateClient(w http.ResponseWriter, r *http.Request, p *principal) {
 	ctx := r.Context()
 	var req createClientBody
@@ -496,23 +644,55 @@ func (h *Handler) handleCreateClient(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusBadRequest, "invalid_body", "invalid request body")
 		return
 	}
+	if req.RemoteBinding != nil && (req.RemoteBinding.NodePanelID > 0 || strings.TrimSpace(req.RemoteBinding.RemoteInboundID) != "") {
+		if !h.canUseRemotePanel(ctx, p) {
+			writeError(w, http.StatusForbidden, "forbidden", "remote node panel access requires super admin privileges")
+			return
+		}
+	}
 	req.Name = strings.TrimSpace(req.Name)
-	if req.InboundID <= 0 || req.Name == "" {
-		writeError(w, http.StatusBadRequest, "invalid_body", "inbound_id and name are required")
+	if req.Name == "" {
+		req.Name = strings.TrimSpace(req.EmailOrName)
+	}
+	targetInboundIDs := make([]int64, 0, len(req.InboundIDs)+1)
+	seenInb := make(map[int64]bool)
+	if req.InboundID > 0 {
+		seenInb[req.InboundID] = true
+		targetInboundIDs = append(targetInboundIDs, req.InboundID)
+	}
+	for _, id := range req.InboundIDs {
+		if id > 0 && !seenInb[id] {
+			seenInb[id] = true
+			targetInboundIDs = append(targetInboundIDs, id)
+		}
+	}
+	if len(targetInboundIDs) == 0 || req.Name == "" {
+		writeError(w, http.StatusBadRequest, "invalid_body", "inbound_id (or inbound_ids) and name are required")
 		return
 	}
-	inb, err := h.deps.Store.GetInboundByID(ctx, req.InboundID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "not_found", "inbound not found")
-		return
+	inboundsList := make([]*models.Inbound, 0, len(targetInboundIDs))
+	for _, inbID := range targetInboundIDs {
+		inb, err := h.deps.Store.GetInboundByID(ctx, inbID)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "not_found", "inbound not found")
+			return
+		}
+		if !p.allowsInbound(inb) {
+			writeError(w, http.StatusNotFound, "not_found", "inbound not found")
+			return
+		}
+		if !p.isSuper() {
+			if err := h.checkResellerQuota(ctx, p.admin, inb); err != nil {
+				writeError(w, http.StatusForbidden, "quota_exceeded", err.Error())
+				return
+			}
+		}
+		inboundsList = append(inboundsList, inb)
 	}
-	if !p.allowsInbound(inb) {
-		writeError(w, http.StatusNotFound, "not_found", "inbound not found")
-		return
-	}
-	if !p.isSuper() {
-		if err := h.checkResellerQuota(ctx, p.admin, inb); err != nil {
-			writeError(w, http.StatusForbidden, "quota_exceeded", err.Error())
+	inb := inboundsList[0]
+	if req.GroupID != nil && *req.GroupID > 0 {
+		if _, err := h.deps.Store.GetClientGroupByID(ctx, *req.GroupID); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_body", "client group not found")
 			return
 		}
 	}
@@ -564,9 +744,11 @@ func (h *Handler) handleCreateClient(w http.ResponseWriter, r *http.Request, p *
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
-	id, err := h.deps.Store.CreateClient(ctx, &models.Client{
+	id, err := h.deps.Store.CreateClientWithQuotaCheck(ctx, p.admin.ID, !p.isSuper(), &models.Client{
 		AdminID:           p.admin.ID,
 		InboundID:         inb.ID,
+		GroupID:           req.GroupID,
+		Note:              strings.TrimSpace(req.Note),
 		EmailOrName:       req.Name,
 		SubToken:          token,
 		ConfigJSON:        cfgJSON,
@@ -578,8 +760,28 @@ func (h *Handler) handleCreateClient(w http.ResponseWriter, r *http.Request, p *
 		Enabled:           enabled,
 	})
 	if err != nil {
+		if errors.Is(err, database.ErrQuotaExceeded) {
+			writeError(w, http.StatusForbidden, "quota_exceeded", err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to create client")
 		return
+	}
+	syncedNodes := map[int64]bool{inb.NodeID: true}
+	for _, extraInb := range inboundsList[1:] {
+		extraExisting, _ := h.deps.Store.ListClients(ctx, database.ClientFilter{InboundID: extraInb.ID})
+		extraCfg, gErr := h.deps.GenerateClientConfig(extraInb, req.Name, maxDevices, extraExisting)
+		if gErr != nil {
+			continue
+		}
+		if _, uErr := h.deps.Store.UpsertClientInbound(ctx, &models.ClientInbound{
+			ClientID:   id,
+			InboundID:  extraInb.ID,
+			ConfigJSON: extraCfg,
+			Enabled:    enabled,
+		}); uErr == nil {
+			syncedNodes[extraInb.NodeID] = true
+		}
 	}
 	created, err := h.deps.Store.GetClientByID(ctx, id)
 	if err != nil {
@@ -587,13 +789,16 @@ func (h *Handler) handleCreateClient(w http.ResponseWriter, r *http.Request, p *
 		return
 	}
 	if h.deps.PushSync != nil {
-		h.deps.PushSync(ctx, inb.NodeID)
+		for nid := range syncedNodes {
+			h.deps.PushSync(ctx, nid)
+		}
 	}
 
 	response := map[string]any{"client": h.toClientView(ctx, created)}
 	if req.RemoteBinding != nil && req.RemoteBinding.NodePanelID > 0 {
-		if !p.isSuper() && !p.admin.Permissions.CanManageNodes && !p.admin.Permissions.CanCreateClient {
-			response["remote_binding_error"] = "reseller cannot bind remote panels"
+		if !h.canUseRemotePanel(ctx, p) {
+			writeError(w, http.StatusForbidden, "forbidden", "remote node panel access requires super admin privileges")
+			return
 		} else if h.deps.BindRemote == nil {
 			response["remote_binding_error"] = "remote binding is unavailable"
 		} else if err := h.deps.BindRemote(ctx, p.admin, created.ID, req.RemoteBinding.NodePanelID, req.RemoteBinding.RemoteInboundID, req.Name, req.TrafficLimitBytes, expiry, maxDevices); err != nil {
@@ -721,6 +926,120 @@ func (h *Handler) handleUpdateClient(w http.ResponseWriter, r *http.Request, p *
 		h.deps.PushSync(r.Context(), updated.NodeID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"client": h.toClientView(r.Context(), updated)})
+}
+
+type renewClientBody struct {
+	AddTrafficBytes   int64   `json:"add_traffic_bytes"`
+	TrafficLimitBytes *int64  `json:"traffic_limit_bytes"`
+	AddDays           int     `json:"add_days"`
+	ExpiryTime        *string `json:"expiry_time"`
+	ResetTraffic      bool    `json:"reset_traffic"`
+	Enabled           *bool   `json:"enabled"`
+}
+
+func (h *Handler) handleRenewClient(w http.ResponseWriter, r *http.Request, p *principal) {
+	if !h.requireClientPermission(w, p, true, false) {
+		return
+	}
+	c, ok := h.loadOwnedClient(w, r, p)
+	if !ok {
+		return
+	}
+	var req renewClientBody
+	if err := decodeBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_body", "invalid request body")
+		return
+	}
+	if req.AddTrafficBytes < 0 || req.AddDays < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_body", "add_traffic_bytes and add_days must be non-negative")
+		return
+	}
+	if req.TrafficLimitBytes != nil {
+		if *req.TrafficLimitBytes < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_body", "traffic_limit_bytes must be 0 or positive")
+			return
+		}
+		c.TrafficLimitBytes = *req.TrafficLimitBytes
+	} else if req.AddTrafficBytes > 0 {
+		if c.TrafficLimitBytes > 0 {
+			c.TrafficLimitBytes += req.AddTrafficBytes
+		} else {
+			c.TrafficLimitBytes = req.AddTrafficBytes
+		}
+	}
+	now := time.Now().UTC()
+	if req.ExpiryTime != nil {
+		raw := strings.TrimSpace(*req.ExpiryTime)
+		if raw == "" {
+			c.ExpiryTime = nil
+		} else {
+			t, err := time.Parse(time.RFC3339, raw)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_body", "expiry_time must be RFC3339")
+				return
+			}
+			utc := t.UTC()
+			if !p.isSuper() && p.admin.ExpiresAt != nil && utc.After(*p.admin.ExpiresAt) {
+				writeError(w, http.StatusForbidden, "quota_exceeded", "client expiry exceeds the reseller expiry limit")
+				return
+			}
+			c.ExpiryTime = &utc
+		}
+	} else if req.AddDays > 0 {
+		if c.OnHold && c.FirstConnectedAt == nil {
+			c.OnHoldDurationSec += int64(req.AddDays) * 86400
+		} else {
+			base := now
+			if c.ExpiryTime != nil && c.ExpiryTime.After(now) {
+				base = *c.ExpiryTime
+			}
+			next := base.Add(time.Duration(req.AddDays) * 24 * time.Hour)
+			if !p.isSuper() && p.admin.ExpiresAt != nil && next.After(*p.admin.ExpiresAt) {
+				writeError(w, http.StatusForbidden, "quota_exceeded", "client expiry exceeds the reseller expiry limit")
+				return
+			}
+			c.ExpiryTime = &next
+		}
+	}
+	if req.Enabled != nil {
+		if *req.Enabled && !h.resellerActive(w, p) {
+			return
+		}
+		c.Enabled = *req.Enabled
+	} else if !c.Enabled {
+		if !h.resellerActive(w, p) {
+			return
+		}
+		c.Enabled = true
+	}
+	ctx := r.Context()
+	if req.ResetTraffic {
+		if err := h.deps.Store.ResetClientTraffic(ctx, c.ID); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to reset traffic")
+			return
+		}
+	}
+	if err := h.deps.Store.UpdateClient(ctx, c); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to renew client")
+		return
+	}
+	updated, err := h.deps.Store.GetClientByID(ctx, c.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to reload client")
+		return
+	}
+	if h.deps.PushSync != nil {
+		if nodeIDs, nErr := h.deps.Store.ListNodeIDsForClient(ctx, updated.ID); nErr == nil && len(nodeIDs) > 0 {
+			for _, nid := range nodeIDs {
+				if nid > 0 {
+					h.deps.PushSync(ctx, nid)
+				}
+			}
+		} else {
+			h.deps.PushSync(ctx, updated.NodeID)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"client": h.toClientView(ctx, updated)})
 }
 
 func (h *Handler) handleResetTraffic(w http.ResponseWriter, r *http.Request, p *principal) {

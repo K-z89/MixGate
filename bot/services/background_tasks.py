@@ -19,10 +19,11 @@ from aiogram import Bot
 from aiogram.enums import ParseMode
 
 from config import (
+    MIXGATE_URL, MIXGATE_API_KEY, is_mixgate_configured,
     ADMIN_ID,
     ADMIN_ID_INT,
-    SENAI_PANEL_ENABLED,
-    is_senai_panel_enabled,
+    is_mixgate_configured,
+    write_bot_status,
 )
 from db_storage import (
     DATA_DIR,
@@ -72,9 +73,9 @@ from core.task_manager import (
 from text_utils import format_size
 from daily_usage_system import usage_collector
 from services.panel_api import (
-    xui_login,
-    xui_get_inbounds,
-    xui_get_client_traffic,
+    panel_get_inbounds,
+    panel_get_client_traffic,
+    test_panel_connection,
     get_order_client_email,
     reset_panel_rate_limits,
 )
@@ -393,9 +394,9 @@ async def send_health_report(chat_id: int, bot: Optional[Bot] = None) -> None:
     memory_info = get_memory_usage()
 
     panel_status = ("🔴 Inactive" if lang == "en" else "🔴 غیرفعال")
-    if is_senai_panel_enabled():
+    if is_mixgate_configured():
         try:
-            cookie = await xui_login()
+            cookie = await test_panel_connection()
             if cookie:
                 panel_status = ("🟢 Active" if lang == "en" else "🟢 فعال")
         except Exception:
@@ -580,13 +581,13 @@ async def send_weekly_detailed_report(chat_id: int, bot: Optional[Bot] = None) -
     inbounds_count = 0
     panel_clients = 0
 
-    if is_senai_panel_enabled():
+    if is_mixgate_configured():
         try:
-            cookie = await xui_login()
+            cookie = await test_panel_connection()
             if cookie:
                 panel_active = True
                 panel_status = ("🟢 Active" if lang == "en" else "🟢 فعال")
-                inbounds = await xui_get_inbounds()
+                inbounds = await panel_get_inbounds()
                 inbounds_count = len(inbounds)
                 for o in valid_orders.values():
                     if o.get('status') == 'approved' and o.get('config_link'):
@@ -793,7 +794,7 @@ async def sync_deleted_configs_task():
             force = consume_force_run("sync_deleted_configs")
             interval_seconds = get_task_interval("sync_deleted_configs")
 
-            if (is_task_enabled("sync_deleted_configs") or force) and is_senai_panel_enabled():
+            if (is_task_enabled("sync_deleted_configs") or force) and is_mixgate_configured():
                 started = record_task_start("sync_deleted_configs")
                 try:
                     logger.info('Starting synchronization of deleted configs...')
@@ -1212,7 +1213,7 @@ async def config_pool_monitor(bot: Optional[Bot] = None):
 
             started = record_task_start("config_pool_monitor")
             try:
-                if not is_senai_panel_enabled():
+                if not is_mixgate_configured():
                     available = get_available_configs_count()
                     logger.info(f"Checking config repository: {available} configs available")
 
@@ -1393,54 +1394,61 @@ async def daily_usage_collector_worker():
     await sleep_interruptible("daily_usage_collector", 20.0)
 
     def _get_approved_emails():
-        from services.wg_panel_service import get_order_wg_peer_name, is_wg_panel_order
+        pass
         valid = get_valid_orders()
         emails = set()
         for o in valid.values():
-            e = get_order_wg_peer_name(o) if is_wg_panel_order(o) else get_order_client_email(o)
+            e = get_order_client_email(o)
             if e:
                 emails.add(str(e).strip())
         return emails
 
     await usage_collector.start(
-        get_inbounds_func=xui_get_inbounds,
+        get_inbounds_func=panel_get_inbounds,
         get_approved_emails_func=_get_approved_emails,
         interval_seconds=get_task_interval("daily_usage_collector"),
-        get_client_traffic_func=xui_get_client_traffic,
+        get_client_traffic_func=panel_get_client_traffic,
     )
 
 
-async def github_update_monitor(bot: Optional[Bot] = None):
-    """بررسی دوره‌ای کامیت جدید گیت‌هاب و اطلاع‌رسانی به ادمین از طریق ربات اصلی"""
-    logger.info("GitHub commit & update monitor task started")
-    from services.github_updater import check_and_notify_new_commit
-
-    await sleep_interruptible("github_update_checker", 12.0)
-
+async def status_heartbeat_worker(bot: Optional[Bot] = None):
+    started_at = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    bot_username = ""
+    active_bot = bot or get_bot()
+    if active_bot is not None:
+        try:
+            me = await active_bot.get_me()
+            bot_username = getattr(me, "username", "") or ""
+        except Exception as exc:
+            logger.warning("Failed to fetch bot username for status.json: %s", exc)
     while True:
         try:
-            await wait_until_task_enabled("github_update_checker")
-            force = consume_force_run("github_update_checker")
-
-            if is_task_enabled("github_update_checker") or force:
-                started = record_task_start("github_update_checker")
-                try:
-                    await check_and_notify_new_commit(bot=bot or get_bot())
-                    record_task_finish("github_update_checker", started)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as inner_err:
-                    record_task_finish("github_update_checker", started, str(inner_err))
-                    logger.warning(f"GitHub update monitor cycle warning: {inner_err}")
-
-            await sleep_interruptible("github_update_checker", get_task_interval("github_update_checker"))
-
+            ok, msg, _ = await test_panel_connection()
+            write_bot_status(
+                running=True,
+                started_at=started_at,
+                mixgate_connected=ok,
+                bot_username=bot_username,
+                last_error="" if ok else msg,
+            )
         except asyncio.CancelledError:
-            logger.info("GitHub commit & update monitor task canceled")
-            break
-        except Exception as e:
-            logger.error(f"Error in GitHub update monitor: {e}", exc_info=True)
-            await sleep_interruptible("github_update_checker", 120.0)
+            write_bot_status(
+                running=False,
+                started_at=started_at,
+                mixgate_connected=False,
+                bot_username=bot_username,
+                last_error="",
+            )
+            raise
+        except Exception as exc:
+            write_bot_status(
+                running=True,
+                started_at=started_at,
+                mixgate_connected=False,
+                bot_username=bot_username,
+                last_error=str(exc),
+            )
+        await asyncio.sleep(30.0)
 
 
 async def conversion_engine_worker(bot: Optional[Bot] = None):
@@ -1477,11 +1485,9 @@ async def conversion_engine_worker(bot: Optional[Bot] = None):
 
 
 def start_background_tasks(bot: Bot) -> list[asyncio.Task]:
-    """ایجاد و راه‌اندازی تمام تسک‌های پس‌زمینه با نام‌گذاری دقیق جهت مانیتورینگ"""
     set_bot(bot)
     from routers.admin_tools import auto_log_cleanup
     from services.server_guard import server_guard_worker
-    from services.github_updater import watch_pending_or_result_update
 
     tasks = [
         asyncio.create_task(cleanup_expired_states_task(), name="cleanup_expired_states"),
@@ -1498,9 +1504,8 @@ def start_background_tasks(bot: Bot) -> list[asyncio.Task]:
         asyncio.create_task(auto_log_cleanup(), name="auto_log_cleanup"),
         asyncio.create_task(daily_usage_collector_worker(), name="daily_usage_collector"),
         asyncio.create_task(server_guard_worker(bot=bot), name="server_guard"),
-        asyncio.create_task(github_update_monitor(bot=bot), name="github_update_checker"),
+        asyncio.create_task(status_heartbeat_worker(bot=bot), name="status_heartbeat"),
         asyncio.create_task(conversion_engine_worker(bot=bot), name="conversion_engine"),
-        asyncio.create_task(watch_pending_or_result_update(bot=bot, initial_delay=2.0), name="startup_update_result_reporter"),
     ]
 
     logger.info(f"✅ {len(tasks)} Background tasks created:")

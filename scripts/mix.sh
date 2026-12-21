@@ -149,11 +149,21 @@ atomic_upgrade_tag() {
 
   asset="mixgate-master-linux-${arch}"
   log_info "Downloading ${asset} (${tag})..."
-  curl -fsSL "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
   curl -fsSL "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
+  if [[ ! -s "${tmp_dir}/checksums.txt" ]]; then
+    log_err "Failed to download non-empty checksums.txt."
+    return 1
+  fi
+  curl -fsSL "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
 
   log_info "Verifying SHA-256 checksum..."
-  (cd "${tmp_dir}" && grep " ${asset}$" checksums.txt | sha256sum -c -)
+  local asset_line
+  asset_line="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?${asset}$" "${tmp_dir}/checksums.txt" | head -n 1 || true)"
+  if [[ -z "${asset_line}" ]]; then
+    log_err "Checksum missing for ${asset} in checksums.txt."
+    return 1
+  fi
+  (cd "${tmp_dir}" && printf '%s\n' "${asset_line}" | sha256sum -c -)
 
   backup_bin="${BIN_PATH}.bak"
   if [[ -f "${BIN_PATH}" ]]; then
@@ -163,10 +173,16 @@ atomic_upgrade_tag() {
   install -m 0755 "${tmp_dir}/${asset}" "${BIN_PATH}.new"
   mv -f "${BIN_PATH}.new" "${BIN_PATH}"
 
-  if curl -fsSL "${base_url}/mix.sh" -o "${tmp_dir}/mix.sh"; then
-    install -m 0755 "${tmp_dir}/mix.sh" "${CLI_PATH}"
-    ln -sf "${CLI_PATH}" "${CLI_ALIAS}"
+  curl -fsSL "${base_url}/mix.sh" -o "${tmp_dir}/mix.sh"
+  local cli_line
+  cli_line="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?mix\.sh$" "${tmp_dir}/checksums.txt" | head -n 1 || true)"
+  if [[ -z "${cli_line}" ]]; then
+    log_err "Checksum missing for mix.sh in checksums.txt."
+    return 1
   fi
+  (cd "${tmp_dir}" && printf '%s\n' "${cli_line}" | sha256sum -c -)
+  install -m 0755 "${tmp_dir}/mix.sh" "${CLI_PATH}"
+  ln -sf "${CLI_PATH}" "${CLI_ALIAS}"
 
   if systemctl list-unit-files | grep -q "^${SERVICE_NAME}"; then
     log_info "Restarting ${SERVICE_NAME}..."

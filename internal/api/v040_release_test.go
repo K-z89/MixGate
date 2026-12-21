@@ -373,8 +373,15 @@ func TestMultiEngineTunnelsAPIAndRatholeNoiseAutoKeygen(t *testing.T) {
 			t.Fatalf("unexpected engine/mode for %s: got %s/%s", tc.name, resp.Tunnel.Engine, resp.Tunnel.Mode)
 		}
 		if tc.engine == "rathole" && tc.mode == "noise" {
-			if resp.Tunnel.Config.NoisePrivateKey == "" || resp.Tunnel.Config.NoisePublicKey == "" {
-				t.Fatalf("expected rathole noise tunnel to auto-generate Curve25519 keypair")
+			if resp.Tunnel.Config.NoisePrivateKey != "" || strings.Contains(rec.Body.String(), "noise_private_key") {
+				t.Fatalf("expected noise_private_key to be redacted from HTTP API response, got: %s", rec.Body.String())
+			}
+			if resp.Tunnel.Config.NoisePublicKey == "" {
+				t.Fatalf("expected rathole noise tunnel to auto-generate Curve25519 public key")
+			}
+			storedTun, gErr := store.GetTunnelByID(ctx, resp.Tunnel.ID)
+			if gErr != nil || storedTun.Config.NoisePrivateKey == "" {
+				t.Fatalf("expected rathole noise private key to be persisted in encrypted DB storage: %v", gErr)
 			}
 		}
 	}

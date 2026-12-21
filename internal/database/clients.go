@@ -11,7 +11,19 @@ import (
 	"mixgate/internal/models"
 )
 
+var (
+	ErrQuotaExceeded          = errors.New("reseller quota exceeded")
+	ErrMaxClientsQuotaReached = fmt.Errorf("%w: reseller max_clients quota reached", ErrQuotaExceeded)
+	ErrTrafficQuotaExhausted  = fmt.Errorf("%w: reseller traffic quota exhausted", ErrQuotaExceeded)
+	ErrResellerExpired        = fmt.Errorf("%w: reseller account has expired", ErrQuotaExceeded)
+	ErrAdminDisabled          = fmt.Errorf("%w: reseller account is disabled", ErrQuotaExceeded)
+)
+
 func (s *Store) CreateClient(ctx context.Context, client *models.Client) (int64, error) {
+	return s.CreateClientWithQuotaCheck(ctx, client.AdminID, false, client)
+}
+
+func (s *Store) CreateClientWithQuotaCheck(ctx context.Context, adminID int64, enforceQuota bool, client *models.Client) (int64, error) {
 	encCfg, err := s.enc.Encrypt(client.ConfigJSON)
 	if err != nil {
 		return 0, fmt.Errorf("encrypt client config: %w", err)
@@ -24,20 +36,84 @@ func (s *Store) CreateClient(ctx context.Context, client *models.Client) (int64,
 	if client.GroupID != nil && *client.GroupID > 0 {
 		groupVal = *client.GroupID
 	}
-	id, err := s.insertID(ctx, `
+
+	unlock := s.LockAdminQuota(adminID)
+	defer unlock()
+
+	const insertQuery = `
 		INSERT INTO clients (
 			admin_id, inbound_id, group_id, note, email_or_name, sub_token, config_enc,
 			traffic_limit_bytes, traffic_used_bytes, expiry_time,
 			on_hold, on_hold_duration_sec, max_devices, enabled
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`,
+	`
+	insertArgs := []any{
 		client.AdminID, client.InboundID, groupVal, strings.TrimSpace(client.Note), client.EmailOrName, client.SubToken, encCfg,
 		client.TrafficLimitBytes, client.TrafficUsedBytes, expiryVal,
 		boolToInt(client.OnHold), client.OnHoldDurationSec, client.MaxDevices, boolToInt(client.Enabled),
-	)
-	if err != nil {
-		return 0, fmt.Errorf("insert client: %w", err)
 	}
+
+	var id int64
+	if s.Engine() == EnginePostgres {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return 0, fmt.Errorf("begin client create tx: %w", err)
+		}
+		if enforceQuota {
+			if qErr := checkAdminQuotaInTx(ctx, tx, EnginePostgres, adminID); qErr != nil {
+				_ = tx.Rollback()
+				return 0, qErr
+			}
+		}
+		pgInsert := strings.TrimRight(strings.TrimSpace(TranslateQuery(EnginePostgres, insertQuery)), ";") + " RETURNING id"
+		if err := tx.QueryRowContext(ctx, pgInsert, insertArgs...).Scan(&id); err != nil {
+			_ = tx.Rollback()
+			return 0, fmt.Errorf("insert client: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, fmt.Errorf("commit client create tx: %w", err)
+		}
+	} else {
+		if err := func() error {
+			conn, err := s.db.Conn(ctx)
+			if err != nil {
+				return fmt.Errorf("acquire sqlite conn: %w", err)
+			}
+			defer conn.Close()
+
+			if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+				return fmt.Errorf("begin immediate tx: %w", err)
+			}
+			committed := false
+			defer func() {
+				if !committed {
+					_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+				}
+			}()
+
+			if enforceQuota {
+				if qErr := checkAdminQuotaInTx(ctx, conn, EngineSQLite, adminID); qErr != nil {
+					return qErr
+				}
+			}
+			res, err := conn.ExecContext(ctx, insertQuery, insertArgs...)
+			if err != nil {
+				return fmt.Errorf("insert client: %w", err)
+			}
+			id, err = res.LastInsertId()
+			if err != nil {
+				return fmt.Errorf("last insert id: %w", err)
+			}
+			if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+				return fmt.Errorf("commit immediate tx: %w", err)
+			}
+			committed = true
+			return nil
+		}(); err != nil {
+			return 0, err
+		}
+	}
+
 	if client.InboundID > 0 {
 		_, _ = s.UpsertClientInbound(ctx, &models.ClientInbound{
 			ClientID:   id,
@@ -47,6 +123,56 @@ func (s *Store) CreateClient(ctx context.Context, client *models.Client) (int64,
 		})
 	}
 	return id, nil
+}
+
+type queryRowExecer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func checkAdminQuotaInTx(ctx context.Context, q queryRowExecer, engine string, adminID int64) error {
+	adminQuery := "SELECT role, enabled, expires_at, traffic_limit_bytes, traffic_used_bytes, max_clients FROM admins WHERE id = ?"
+	if engine == EnginePostgres {
+		adminQuery = TranslateQuery(EnginePostgres, adminQuery+" FOR UPDATE")
+	}
+	var role string
+	var enabled int
+	var expiresRaw sql.NullString
+	var trafficLimit, trafficUsed, maxClients int64
+	if err := q.QueryRowContext(ctx, adminQuery, adminID).Scan(&role, &enabled, &expiresRaw, &trafficLimit, &trafficUsed, &maxClients); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("load admin quota: %w", err)
+	}
+	if role == models.RoleSuperAdmin {
+		return nil
+	}
+	if enabled != 1 {
+		return ErrAdminDisabled
+	}
+	if expiresRaw.Valid && expiresRaw.String != "" {
+		exp := parseSQLiteTime(expiresRaw.String)
+		if !exp.IsZero() && time.Now().UTC().After(exp) {
+			return ErrResellerExpired
+		}
+	}
+	if trafficLimit > 0 && trafficUsed >= trafficLimit {
+		return ErrTrafficQuotaExhausted
+	}
+	if maxClients > 0 {
+		countQuery := "SELECT COUNT(1) FROM clients WHERE admin_id = ? AND deleted_at IS NULL"
+		if engine == EnginePostgres {
+			countQuery = TranslateQuery(EnginePostgres, countQuery)
+		}
+		var count int64
+		if err := q.QueryRowContext(ctx, countQuery, adminID).Scan(&count); err != nil {
+			return fmt.Errorf("count admin active clients: %w", err)
+		}
+		if count >= maxClients {
+			return ErrMaxClientsQuotaReached
+		}
+	}
+	return nil
 }
 
 func (s *Store) GetClientByID(ctx context.Context, id int64) (*models.Client, error) {

@@ -194,6 +194,7 @@ func TestSecurityAuthCookiesAutoSecureOverHTTPS(t *testing.T) {
 
 	body := strings.NewReader(`{"username":"super","password":"SuperPass123!"}`)
 	req := httptest.NewRequest(http.MethodPost, superPath+"/api/auth/login", body)
+	req.RemoteAddr = "127.0.0.1:44321"
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Forwarded-Proto", "https")
 	rec := httptest.NewRecorder()

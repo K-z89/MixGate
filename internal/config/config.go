@@ -36,9 +36,10 @@ type Config struct {
 	ControlPort   int
 	PanelDomain   string
 	SubDomain     string
-	PublicIP      string
-	SecureCookies bool
-	TLSMode       string
+	PublicIP          string
+	SecureCookies     bool
+	SecureCookiesMode string
+	TLSMode           string
 }
 
 type PersistedDBConfig struct {
@@ -106,29 +107,48 @@ func Load() (*Config, error) {
 		dbPath = dbDSN
 	}
 
+	tlsMode := getEnv("MIXGATE_TLS_MODE", "none")
+	secureCookiesMode, secureCookies := parseSecureCookiesEnv(os.Getenv("MIXGATE_SECURE_COOKIES"), tlsMode)
+
 	cfg := &Config{
-		DataDir:       dataDir,
-		DBType:        dbType,
-		DBDSN:         dbDSN,
-		DBPath:        dbPath,
-		ConfigEnvPath: configEnvPath,
-		MasterKeyPath: getEnvWithFallback("MIXGATE_KEY_PATH", fileEnv, filepath.Join(dataDir, "master.key")),
-		MasterKeyHex:  strings.TrimSpace(os.Getenv("MIXGATE_MASTER_KEY")),
-		JWTSecret:     strings.TrimSpace(os.Getenv("MIXGATE_JWT_SECRET")),
-		PanelHost:     getEnv("MIXGATE_PANEL_HOST", "0.0.0.0"),
-		PanelPort:     panelPort,
-		SubHost:       getEnv("MIXGATE_SUB_HOST", "0.0.0.0"),
-		SubPort:       subPort,
-		ControlHost:   getEnv("MIXGATE_CONTROL_HOST", "0.0.0.0"),
-		ControlPort:   controlPort,
-		PanelDomain:   strings.TrimSpace(os.Getenv("MIXGATE_PANEL_DOMAIN")),
-		SubDomain:     strings.TrimSpace(os.Getenv("MIXGATE_SUB_DOMAIN")),
-		PublicIP:      strings.TrimSpace(os.Getenv("MIXGATE_PUBLIC_IP")),
-		SecureCookies: getBoolEnv("MIXGATE_SECURE_COOKIES", false),
-		TLSMode:       getEnv("MIXGATE_TLS_MODE", "none"),
+		DataDir:           dataDir,
+		DBType:            dbType,
+		DBDSN:             dbDSN,
+		DBPath:            dbPath,
+		ConfigEnvPath:     configEnvPath,
+		MasterKeyPath:     getEnvWithFallback("MIXGATE_KEY_PATH", fileEnv, filepath.Join(dataDir, "master.key")),
+		MasterKeyHex:      strings.TrimSpace(os.Getenv("MIXGATE_MASTER_KEY")),
+		JWTSecret:         strings.TrimSpace(os.Getenv("MIXGATE_JWT_SECRET")),
+		PanelHost:         getEnv("MIXGATE_PANEL_HOST", "0.0.0.0"),
+		PanelPort:         panelPort,
+		SubHost:           getEnv("MIXGATE_SUB_HOST", "0.0.0.0"),
+		SubPort:           subPort,
+		ControlHost:       getEnv("MIXGATE_CONTROL_HOST", "0.0.0.0"),
+		ControlPort:       controlPort,
+		PanelDomain:       strings.TrimSpace(os.Getenv("MIXGATE_PANEL_DOMAIN")),
+		SubDomain:         strings.TrimSpace(os.Getenv("MIXGATE_SUB_DOMAIN")),
+		PublicIP:          strings.TrimSpace(os.Getenv("MIXGATE_PUBLIC_IP")),
+		SecureCookies:     secureCookies,
+		SecureCookiesMode: secureCookiesMode,
+		TLSMode:           tlsMode,
 	}
 
 	return cfg, nil
+}
+
+func parseSecureCookiesEnv(raw string, tlsMode string) (string, bool) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case "true", "1", "yes", "on":
+		return "true", true
+	case "false", "0", "no", "off":
+		return "false", false
+	default:
+		if strings.TrimSpace(tlsMode) != "" && !strings.EqualFold(strings.TrimSpace(tlsMode), "none") {
+			return "auto", true
+		}
+		return "auto", false
+	}
 }
 
 func NormalizeDBType(raw string) string {

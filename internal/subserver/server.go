@@ -240,7 +240,35 @@ func (s *Server) Start() error {
 		if err != nil {
 			return err
 		}
-		return s.httpServer.Serve(tlsmgr.NewHTTPSRedirectListener(ln, s.tlsConfig))
+		canonicalSub := ""
+		allowed := make([]string, 0, 4)
+		if s.store != nil {
+			subDom := strings.TrimSpace(s.store.GetSettingOrDefault(context.Background(), "sub_domain", ""))
+			panelDom := strings.TrimSpace(s.store.GetSettingOrDefault(context.Background(), "panel_domain", ""))
+			if subDom != "" {
+				canonicalSub = subDom
+				allowed = append(allowed, subDom)
+			}
+			if panelDom != "" {
+				if canonicalSub == "" {
+					canonicalSub = panelDom
+				}
+				allowed = append(allowed, panelDom)
+			}
+		}
+		if s.cfg != nil {
+			if canonicalSub == "" && strings.TrimSpace(s.cfg.SubDomain) != "" {
+				canonicalSub = s.cfg.SubDomain
+			}
+			if canonicalSub == "" && strings.TrimSpace(s.cfg.PanelDomain) != "" {
+				canonicalSub = s.cfg.PanelDomain
+			}
+			allowed = append(allowed, s.cfg.SubDomain, s.cfg.PanelDomain, s.cfg.PublicIP)
+		}
+		return s.httpServer.Serve(tlsmgr.NewHTTPSRedirectListener(ln, s.tlsConfig, tlsmgr.RedirectConfig{
+			CanonicalHost: canonicalSub,
+			AllowedHosts:  allowed,
+		}))
 	}
 	return s.httpServer.ListenAndServe()
 }

@@ -87,7 +87,10 @@ func TestHTTPSRedirectListenerPlainHTTPAndTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	redirectLn := NewHTTPSRedirectListener(rawLn, tlsCfg)
+	redirectLn := NewHTTPSRedirectListener(rawLn, tlsCfg, RedirectConfig{
+		CanonicalHost: "panel.example.com",
+		AllowedHosts:  []string{"panel.example.com"},
+	})
 
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -130,8 +133,9 @@ func TestHTTPSRedirectListenerPlainHTTPAndTLS(t *testing.T) {
 		}
 	}
 	_ = conn.Close()
-	if locHeader != "https://panel.example.com:2053/mg-secret/login" {
-		t.Fatalf("unexpected Location header: %q", locHeader)
+	expectedLoc := "https://panel.example.com:" + strings.Split(addr, ":")[1] + "/mg-secret/login"
+	if locHeader != expectedLoc {
+		t.Fatalf("unexpected Location header: got %q want %q", locHeader, expectedLoc)
 	}
 
 	httpsClient := &http.Client{
@@ -151,4 +155,117 @@ func TestHTTPSRedirectListenerPlainHTTPAndTLS(t *testing.T) {
 	}
 
 	_ = os.RemoveAll(t.TempDir())
+}
+
+func TestRedirectListener_RejectsUntrustedHostAndProtocolRelativePath(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "panel.example.com"},
+		DNSNames:     []string{"panel.example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{der},
+			PrivateKey:  key,
+		}},
+	}
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	redirectLn := NewHTTPSRedirectListener(rawLn, tlsCfg, RedirectConfig{
+		CanonicalHost: "panel.example.com",
+		AllowedHosts:  []string{"panel.example.com", "sub.example.com"},
+	})
+	defer redirectLn.Close()
+
+	addr := rawLn.Addr().String()
+	port := strings.Split(addr, ":")[1]
+
+	sendRaw := func(rawReq string) (string, string) {
+		t.Helper()
+		conn, dErr := net.DialTimeout("tcp", addr, 2*time.Second)
+		if dErr != nil {
+			t.Fatalf("dial: %v", dErr)
+		}
+		defer conn.Close()
+		_, _ = conn.Write([]byte(rawReq))
+		br := bufio.NewReader(conn)
+		statusLine, rErr := br.ReadString('\n')
+		if rErr != nil {
+			return "", ""
+		}
+		loc := ""
+		for {
+			line, lErr := br.ReadString('\n')
+			if strings.TrimSpace(line) == "" || lErr != nil {
+				break
+			}
+			if strings.HasPrefix(strings.ToLower(line), "location:") {
+				loc = strings.TrimSpace(line[len("location:"):])
+			}
+		}
+		return strings.TrimSpace(statusLine), loc
+	}
+
+	for _, tc := range []struct {
+		name string
+		req  string
+	}{
+		{
+			name: "evil host",
+			req:  "GET /login HTTP/1.1\r\nHost: evil.com\r\n\r\n",
+		},
+		{
+			name: "evil host with port",
+			req:  "GET /login HTTP/1.1\r\nHost: evil.com:2053\r\n\r\n",
+		},
+		{
+			name: "userinfo host injection",
+			req:  "GET /login HTTP/1.1\r\nHost: panel.example.com@evil.com\r\n\r\n",
+		},
+		{
+			name: "protocol relative path",
+			req:  "GET //evil.com HTTP/1.1\r\nHost: panel.example.com\r\n\r\n",
+		},
+		{
+			name: "backslash protocol relative path",
+			req:  "GET /\\evil.com HTTP/1.1\r\nHost: panel.example.com\r\n\r\n",
+		},
+		{
+			name: "missing host header",
+			req:  "GET /login HTTP/1.1\r\n\r\n",
+		},
+		{
+			name: "duplicate host headers",
+			req:  "GET /login HTTP/1.1\r\nHost: panel.example.com\r\nHost: evil.com\r\n\r\n",
+		},
+	} {
+		status, loc := sendRaw(tc.req)
+		if strings.Contains(status, "308") || loc != "" {
+			t.Fatalf("%s: expected rejection without redirect, got status=%q location=%q", tc.name, status, loc)
+		}
+	}
+
+	status, loc := sendRaw("GET /mg-secret/login HTTP/1.1\r\nHost: sub.example.com:9999\r\n\r\n")
+	if !strings.Contains(status, "308 Permanent Redirect") {
+		t.Fatalf("expected 308 for valid allowlisted host, got %q", status)
+	}
+	wantLoc := "https://panel.example.com:" + port + "/mg-secret/login"
+	if loc != wantLoc {
+		t.Fatalf("expected canonical Location %q, got %q", wantLoc, loc)
+	}
 }

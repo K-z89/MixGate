@@ -67,6 +67,7 @@ type Admin struct {
 	ClientCount       int64            `json:"client_count"`
 	ExpiresAt         *time.Time       `json:"expires_at"`
 	Enabled           bool             `json:"enabled"`
+	TokenVersion      int64            `json:"-"`
 	CreatedAt         time.Time        `json:"created_at"`
 }
 
@@ -207,12 +208,12 @@ type TunnelConfig struct {
 	WSPath           string `json:"ws_path,omitempty"`
 	TargetHost       string `json:"target_host,omitempty"`
 	FallbackMode     string `json:"fallback_mode,omitempty"`
-	NoisePrivateKey  string `json:"noise_private_key,omitempty"`
-	NoisePublicKey   string `json:"noise_public_key,omitempty"`
+	NoisePrivateKey    string `json:"-"`
+	NoisePublicKey     string `json:"noise_public_key,omitempty"`
 	TLSCertPath        string `json:"tls_cert_path,omitempty"`
 	TLSKeyPath         string `json:"tls_key_path,omitempty"`
 	TLSCertPEM         string `json:"tls_cert_pem,omitempty"`
-	TLSKeyPEM          string `json:"tls_key_pem,omitempty"`
+	TLSKeyPEM          string `json:"-"`
 	TLSCertFingerprint string `json:"tls_cert_fingerprint,omitempty"`
 	SNI                string `json:"sni,omitempty"`
 	AggressivePool   bool   `json:"aggressive_pool,omitempty"`

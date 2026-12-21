@@ -69,7 +69,8 @@ type tunnelPayload struct {
 }
 
 func (s *Server) handleListTunnels(w http.ResponseWriter, r *http.Request) {
-	if _, ok := middleware.AuthAdminFromContext(r.Context()); !ok {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
@@ -80,11 +81,18 @@ func (s *Server) handleListTunnels(w http.ResponseWriter, r *http.Request) {
 			nodeID = parsed
 		}
 	}
+	if nodeID > 0 && !canAccessNode(admin, nodeID) {
+		writeError(w, http.StatusForbidden, "node is outside your allowed scope")
+		return
+	}
 
 	tunnels, err := s.store.ListTunnels(r.Context(), nodeID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load tunnels")
 		return
+	}
+	if admin.Role != models.RoleSuperAdmin {
+		tunnels = filterTunnelsForAdmin(admin, tunnels)
 	}
 	for i := range tunnels {
 		normalizeLoadedTunnelConfig(&tunnels[i])
@@ -113,6 +121,11 @@ func normalizeLoadedTunnelConfig(t *models.Tunnel) {
 }
 
 func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	var req tunnelPayload
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid tunnel payload")
@@ -122,6 +135,10 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 	tun, iranNode, inb, statusCode, errMsg := s.validateAndBuildTunnel(r.Context(), nil, req)
 	if errMsg != "" {
 		writeError(w, statusCode, errMsg)
+		return
+	}
+	if !canAccessTunnel(admin, tun) || (inb != nil && !canAccessInbound(admin, inb)) {
+		writeError(w, http.StatusForbidden, "tunnel nodes or inbound are outside your allowed scope")
 		return
 	}
 
@@ -179,6 +196,11 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid tunnel id")
@@ -194,6 +216,10 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load tunnel")
 		return
 	}
+	if !canAccessTunnel(admin, existing) {
+		writeError(w, http.StatusForbidden, "tunnel is outside your allowed scope")
+		return
+	}
 
 	var req tunnelPayload
 	if err := decodeJSON(r, &req); err != nil {
@@ -204,6 +230,10 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 	tun, iranNode, inb, statusCode, errMsg := s.validateAndBuildTunnel(r.Context(), existing, req)
 	if errMsg != "" {
 		writeError(w, statusCode, errMsg)
+		return
+	}
+	if !canAccessTunnel(admin, tun) || (inb != nil && !canAccessInbound(admin, inb)) {
+		writeError(w, http.StatusForbidden, "tunnel nodes or inbound are outside your allowed scope")
 		return
 	}
 	tun.ID = existing.ID
@@ -267,6 +297,11 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleToggleTunnel(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid tunnel id")
@@ -279,6 +314,10 @@ func (s *Server) handleToggleTunnel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to load tunnel")
+		return
+	}
+	if !canAccessTunnel(admin, existing) {
+		writeError(w, http.StatusForbidden, "tunnel is outside your allowed scope")
 		return
 	}
 
@@ -299,6 +338,11 @@ func (s *Server) handleToggleTunnel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTestTunnel(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid tunnel id")
@@ -311,6 +355,10 @@ func (s *Server) handleTestTunnel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to load tunnel")
+		return
+	}
+	if !canAccessTunnel(admin, tun) {
+		writeError(w, http.StatusForbidden, "tunnel is outside your allowed scope")
 		return
 	}
 	normalizeLoadedTunnelConfig(tun)
@@ -399,6 +447,11 @@ func (s *Server) handleTestTunnel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteTunnel(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid tunnel id")
@@ -411,6 +464,10 @@ func (s *Server) handleDeleteTunnel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to load tunnel")
+		return
+	}
+	if !canAccessTunnel(admin, existing) {
+		writeError(w, http.StatusForbidden, "tunnel is outside your allowed scope")
 		return
 	}
 

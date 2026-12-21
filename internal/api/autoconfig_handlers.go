@@ -11,6 +11,7 @@ import (
 
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
+	"mixgate/internal/middleware"
 	"mixgate/internal/models"
 	"mixgate/internal/netprobe"
 	"mixgate/internal/nodeagent/xray"
@@ -79,6 +80,11 @@ type autoConfigApplyRequest struct {
 }
 
 func (s *Server) handleAutoConfigAnalyze(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	var req autoConfigAnalyzeRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid auto-config request")
@@ -96,6 +102,10 @@ func (s *Server) handleAutoConfigAnalyze(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, "foreign node not found")
 		return
 	}
+	if !canAccessNode(admin, foreignNode.ID) {
+		writeError(w, http.StatusForbidden, "foreign node is outside your allowed scope")
+		return
+	}
 	if foreignNode.NodeRole == models.NodeRoleMixel {
 		writeError(w, http.StatusBadRequest, "foreign_node_id must be a node_mix VPN server")
 		return
@@ -106,6 +116,10 @@ func (s *Server) handleAutoConfigAnalyze(w http.ResponseWriter, r *http.Request)
 		n, err := s.store.GetNodeByID(r.Context(), int64(*req.IranNodeID))
 		if err != nil {
 			writeError(w, http.StatusNotFound, "iran relay server not found")
+			return
+		}
+		if !canAccessNode(admin, n.ID) {
+			writeError(w, http.StatusForbidden, "iran node is outside your allowed scope")
 			return
 		}
 		if n.NodeRole != models.NodeRoleMixel {
@@ -125,6 +139,15 @@ func (s *Server) handleAutoConfigAnalyze(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleAutoConfigApply(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if admin.Role != models.RoleSuperAdmin && len(admin.Permissions.AllowedInbounds) > 0 {
+		writeError(w, http.StatusForbidden, "cannot auto-create inbounds when restricted to specific allowed_inbounds")
+		return
+	}
 	var req autoConfigApplyRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid auto-config apply request")
@@ -142,6 +165,10 @@ func (s *Server) handleAutoConfigApply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "foreign node not found")
 		return
 	}
+	if !canAccessNode(admin, foreignNode.ID) {
+		writeError(w, http.StatusForbidden, "foreign node is outside your allowed scope")
+		return
+	}
 	if foreignNode.NodeRole == models.NodeRoleMixel {
 		writeError(w, http.StatusBadRequest, "foreign_node_id must be a node_mix VPN server")
 		return
@@ -152,6 +179,10 @@ func (s *Server) handleAutoConfigApply(w http.ResponseWriter, r *http.Request) {
 		n, err := s.store.GetNodeByID(r.Context(), int64(*req.IranNodeID))
 		if err != nil {
 			writeError(w, http.StatusNotFound, "iran relay server not found")
+			return
+		}
+		if !canAccessNode(admin, n.ID) {
+			writeError(w, http.StatusForbidden, "iran node is outside your allowed scope")
 			return
 		}
 		if n.NodeRole != models.NodeRoleMixel {
@@ -329,6 +360,11 @@ func (s *Server) handleAutoConfigApply(w http.ResponseWriter, r *http.Request) {
 
 	s.pushNodeSync(r.Context(), foreignNode.ID)
 
+	if admin.Role != models.RoleSuperAdmin {
+		for i := range createdInbounds {
+			redactInboundSecrets(&createdInbounds[i])
+		}
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"inbounds": createdInbounds,
 		"tunnel":   createdTunnel,

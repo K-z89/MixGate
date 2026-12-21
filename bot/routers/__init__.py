@@ -193,7 +193,6 @@ from routers.admin_tools import (
     auto_log_cleanup,
     admin_reduce_balance_cmd,
     admin_reset_balance_cmd,
-    xui_delete_client,
     confirm_reset_balance,
     admin_chats_list,
     admin_chat_view,
@@ -487,14 +486,6 @@ from routers.admin_tasks import (
     admin_task_manager,
     task_mgr_server_check,
 )
-from routers.admin_updater import (
-    router as admin_updater_router,
-    set_bot as set_admin_updater_bot,
-    bot_update_menu,
-    bot_update_now,
-    bot_update_force,
-    bot_update_dismiss,
-)
 from routers.admin_growth import (
     router as admin_growth_router,
     set_bot as set_admin_growth_bot,
@@ -521,7 +512,6 @@ def set_bot_for_all_routers(bot: Bot):
     set_payments_bot(bot)
     set_admin_orders_bot(bot)
     set_admin_tasks_bot(bot)
-    set_admin_updater_bot(bot)
     set_admin_growth_bot(bot)
 
 
@@ -538,15 +528,9 @@ __all__ = [
     "set_admin_tasks_bot",
     "admin_task_manager",
     "task_mgr_server_check",
-    "admin_updater_router",
-    "set_admin_updater_bot",
     "admin_growth_router",
     "set_admin_growth_bot",
     "admin_growth_hub",
-    "bot_update_menu",
-    "bot_update_now",
-    "bot_update_force",
-    "bot_update_dismiss",
     "ai_purchase_advisor_router",
     "admin_ai_router",
     "ai_assistant_router",
@@ -622,7 +606,6 @@ __all__ = [
     "migrate_inbound_data",
     "admin_reduce_balance_cmd",
     "admin_reset_balance_cmd",
-    "xui_delete_client",
     "admin_chats_list",
     "admin_chat_view",
     "admin_close_chat",

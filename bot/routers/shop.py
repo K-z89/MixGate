@@ -65,10 +65,10 @@ from routers.admin_test import (
 )
 from routers.force_join import check_membership
 from services.panel_api import (
-    xui_get_inbounds,
-    xui_create_client_with_inbound,
-    xui_get_client_info,
-    xui_get_client_traffic,
+    panel_get_inbounds,
+    panel_create_client,
+    panel_get_client_info,
+    panel_get_client_traffic,
 )
 from strings import t
 from text_utils import _format_data_size_gb, parse_tehran_datetime
@@ -633,10 +633,7 @@ async def show_ready_categories(callback: CallbackQuery):
     
     buttons = []
     
-    from services.wg_panel_service import (
-        get_category_panel_type,
-        get_order_panel_type,
-    )
+    pass
     extend_panel_type = None
     if is_extend and extend_order_id:
         extend_order_obj = orders.get(str(extend_order_id))
@@ -981,8 +978,8 @@ async def show_category_packages(callback: CallbackQuery):
         order = orders.get(str(extend_order_id))
         if order:
             email = order.get('email', '')
-            from services.wg_panel_service import is_wg_panel_order, wg_get_live_client_and_traffic
-            _is_wg_order = is_wg_panel_order(order)
+            pass
+            _is_wg_order = False
 
             total_bytes = None
             used_bytes = 0
@@ -1007,8 +1004,8 @@ async def show_category_packages(callback: CallbackQuery):
             elif email:
                 try:
                     client_info, traffic_info = await asyncio.gather(
-                        xui_get_client_info(email),
-                        xui_get_client_traffic(email),
+                        panel_get_client_info(email),
+                        panel_get_client_traffic(email),
                     )
                     if isinstance(client_info, dict):
                         if 'totalGB' in client_info:
@@ -1123,8 +1120,8 @@ async def show_category_packages(callback: CallbackQuery):
         )
     )
 
-    from services.wg_panel_service import is_wg_panel_category as _is_wg_cat_fn
-    _is_wg_category = _is_wg_cat_fn(category)
+    pass
+    _is_wg_category = False
 
     auto_popular_pid = None
     if not is_extend:
@@ -1495,8 +1492,8 @@ async def buy_specific_package(callback: CallbackQuery):
     volume = package.get('volume', 0)
     days = package.get('days', 30)
     original_price = package.get('price', 0)
-    from services.wg_panel_service import is_wg_panel_category as _is_wg_pkg_cat
-    _pkg_is_wg = _is_wg_pkg_cat(category)
+    pass
+    _pkg_is_wg = False
     ip_limit = 0 if _pkg_is_wg else package.get('ip_limit', 0)
     volume_display = format_package_volume(volume, lang)
     if _pkg_is_wg:
@@ -1535,14 +1532,9 @@ async def buy_specific_package(callback: CallbackQuery):
             configs_pool['ready_packages'] = READY_PACKAGES
             schedule_save(2.0)
     
-    from services.wg_panel_service import (
-        get_category_panel_type,
-        get_category_wg_config_file,
-        get_order_panel_type,
-        is_wg_panel_category,
-    )
+    pass
     cat_panel_type = get_category_panel_type(category)
-    is_wg_cat = (cat_panel_type == "wg_panel")
+    is_wg_cat = (cat_panel_type == "mixgate_wg")
     cat_wg_config_file = get_category_wg_config_file(category) if is_wg_cat else None
 
     old_state = user_states.get(user_id, {})
@@ -1554,7 +1546,7 @@ async def buy_specific_package(callback: CallbackQuery):
         if extend_order_obj and get_order_panel_type(extend_order_obj) != cat_panel_type:
             await safe_answer(
                 callback,
-                "❌ امکان تمدید بین پنل سنایی و پنل وایرگارد وجود ندارد. لطفاً بسته‌ای از همان پنل سرویس انتخاب کنید."
+                "❌ امکان تمدید بین پنل MixGate و پنل وایرگارد وجود ندارد. لطفاً بسته‌ای از همان پنل سرویس انتخاب کنید."
                 if lang == "fa"
                 else "❌ Cannot renew across different panels. Please select a package from the same panel.",
                 alert=True,
@@ -1569,7 +1561,7 @@ async def buy_specific_package(callback: CallbackQuery):
             category_inbound_ids = default_ids
             logger.info(f"📌 Using default inbounds for category {category.get('name')}: {category_inbound_ids}")
         else:
-            inbounds = await xui_get_inbounds()
+            inbounds = await panel_get_inbounds()
             category_inbound_ids = [i.get('id') for i in inbounds if i.get('enable', True)]
             logger.info(f"📡 Using all active inbounds for category {category.get('name')}: {category_inbound_ids}")
     
@@ -1927,13 +1919,8 @@ async def _process_pay_ready_package_balance(callback: CallbackQuery, user_id: i
 
     await callback.message.edit_text(t('i18n_processing_please_wait', lang))
     
-    from services.wg_panel_service import (
-        get_category_panel_type,
-        get_category_wg_config_file,
-        is_wg_panel_category,
-        wg_create_order_peer,
-    )
-    is_wg_cat = is_wg_panel_category(category)
+    pass
+    is_wg_cat = False
     wg_cfg_file = get_category_wg_config_file(category) if is_wg_cat else None
 
     order_id = create_order(user_id, volume, days, price, "ready_package")
@@ -1965,7 +1952,7 @@ async def _process_pay_ready_package_balance(callback: CallbackQuery, user_id: i
         if not ok_wg:
             logger.error(f"❌ [pay_ready_package_balance] WG peer creation failed for order #{order_id}: {wg_err}")
     else:
-        sub_link = await xui_create_client_with_inbound(email, volume, days, user_name, user_id, inbound_id)
+        sub_link = await panel_create_client(email, volume, days, user_name, user_id, inbound_id)
     
     if sub_link:
         approved_updates = {

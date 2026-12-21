@@ -791,9 +791,11 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "restored"})
 }
 
+var ErrRemotePanelForbidden = errors.New("remote node panel access requires super admin privileges")
+
 func (s *Server) bindRemoteClientForPublicAPI(
 	ctx context.Context,
-	_ *models.Admin,
+	caller *models.Admin,
 	localClientID int64,
 	panelID int64,
 	remoteInboundID string,
@@ -802,6 +804,13 @@ func (s *Server) bindRemoteClientForPublicAPI(
 	expiry *time.Time,
 	maxDevices int,
 ) error {
+	if caller == nil || caller.ID <= 0 || caller.Role != models.RoleSuperAdmin {
+		return ErrRemotePanelForbidden
+	}
+	fresh, err := s.store.GetAdminByID(ctx, caller.ID)
+	if err != nil || !fresh.Enabled || fresh.Role != models.RoleSuperAdmin {
+		return ErrRemotePanelForbidden
+	}
 	panel, err := s.store.GetNodePanelByID(ctx, panelID)
 	if err != nil {
 		return errors.New("remote node panel not found")

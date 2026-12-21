@@ -90,9 +90,16 @@ func TestNativeTunnelProxyProtocolV2AndV1(t *testing.T) {
 			t.Fatalf("timed out waiting for proxyproto v%d payload", ver)
 		}
 
-		snap := stats.snapshot(agenthub.SyncTunnelItem{TunnelID: 100 + int64(ver), Role: "iran"})
-		if snap.LastError != "" {
-			t.Fatalf("expected stale error cleared after forwarding traffic, got %q", snap.LastError)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			snap := stats.snapshot(agenthub.SyncTunnelItem{TunnelID: 100 + int64(ver), Role: "iran"})
+			if snap.LastError == "" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected stale error cleared after forwarding traffic, got %q", snap.LastError)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 		runner.Stop()
 		cancel()

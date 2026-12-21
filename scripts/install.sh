@@ -65,12 +65,20 @@ is_port_in_use() {
   return 1
 }
 
+is_reserved_port() {
+  local port="$1"
+  if [[ "${port}" -eq 2083 || "${port}" -eq 80 || "${port}" -eq 443 ]]; then
+    return 0
+  fi
+  return 1
+}
+
 pick_random_port() {
   local exclude="${1:-0}"
   local attempt port
-  for attempt in $(seq 1 120); do
+  for attempt in $(seq 1 200); do
     port="$(( (RANDOM * 32768 + RANDOM) % 50001 + 10000 ))"
-    if [[ "${port}" -eq "${exclude}" ]]; then
+    if [[ "${port}" -eq "${exclude}" ]] || is_reserved_port "${port}"; then
       continue
     fi
     if ! is_port_in_use "${port}"; then
@@ -84,7 +92,13 @@ pick_random_port() {
 
 validate_port_input() {
   local val="$1"
-  if [[ ! "${val}" =~ ^[0-9]+$ ]] || (( val < 1 || val > 65535 )); then
+  if [[ ! "${val}" =~ ^[0-9]+$ ]] || (( val < 1024 || val > 65535 )); then
+    return 1
+  fi
+  if is_reserved_port "${val}"; then
+    return 1
+  fi
+  if is_port_in_use "${val}"; then
     return 1
   fi
   return 0
@@ -168,6 +182,42 @@ resolve_base_url() {
   fi
 }
 
+verify_sha256_strict() {
+  local tmp_dir="$1"
+  local asset="$2"
+  local checksums_file="${tmp_dir}/checksums.txt"
+  local line
+
+  if [[ ! -s "${checksums_file}" ]]; then
+    log_err "checksums.txt is missing or empty; aborting installation."
+    rm -f "${tmp_dir}/${asset}"
+    exit 1
+  fi
+
+  line="$(awk -v target="${asset}" '
+    $1 ~ /^[0-9a-fA-F]{64}$/ {
+      f = $2
+      sub(/^\*/, "", f)
+      if (f == target) {
+        print $1 "  " target
+        exit
+      }
+    }
+  ' "${checksums_file}")"
+  if [[ -z "${line}" ]]; then
+    log_err "SHA-256 checksum entry missing for ${asset} in checksums.txt; refusing unverified binary."
+    rm -f "${tmp_dir}/${asset}"
+    exit 1
+  fi
+
+  if ! (cd "${tmp_dir}" && printf '%s\n' "${line}" | sha256sum -c - >/dev/null); then
+    log_err "SHA-256 checksum mismatch for ${asset}!"
+    rm -f "${tmp_dir}/${asset}"
+    exit 1
+  fi
+  log_ok "Checksum verified for ${asset}."
+}
+
 download_and_verify() {
   local arch="$1"
   local tag="$2"
@@ -177,23 +227,24 @@ download_and_verify() {
   base_url="$(resolve_base_url "${tag}")"
   asset="mixgate-master-linux-${arch}"
   log_info "Downloading ${asset} (${tag}) from ${REPO_SLUG}..."
-  curl -fsSL "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
   curl -fsSL "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
+  if [[ ! -s "${tmp_dir}/checksums.txt" ]]; then
+    log_err "Failed to download non-empty checksums.txt from ${base_url}."
+    exit 1
+  fi
 
-  log_info "Verifying SHA-256 checksum..."
-  (cd "${tmp_dir}" && grep " ${asset}$" checksums.txt | sha256sum -c -)
-  log_ok "Checksum verified for ${asset}."
+  curl -fsSL "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
+  log_info "Verifying SHA-256 checksum for ${asset}..."
+  verify_sha256_strict "${tmp_dir}" "${asset}"
 
   install -m 0755 "${tmp_dir}/${asset}" "${BIN_PATH}.new"
   mv -f "${BIN_PATH}.new" "${BIN_PATH}"
 
-  if curl -fsSL "${base_url}/mix.sh" -o "${tmp_dir}/mix.sh"; then
-    if grep -q " mix.sh$" "${tmp_dir}/checksums.txt"; then
-      (cd "${tmp_dir}" && grep " mix.sh$" checksums.txt | sha256sum -c -)
-    fi
-    install -m 0755 "${tmp_dir}/mix.sh" "${CLI_PATH}"
-    ln -sf "${CLI_PATH}" "${CLI_ALIAS}"
-  fi
+  log_info "Downloading mix CLI script..."
+  curl -fsSL "${base_url}/mix.sh" -o "${tmp_dir}/mix.sh"
+  verify_sha256_strict "${tmp_dir}" "mix.sh"
+  install -m 0755 "${tmp_dir}/mix.sh" "${CLI_PATH}"
+  ln -sf "${CLI_PATH}" "${CLI_ALIAS}"
 }
 
 install_and_enroll_local_node() {
@@ -210,21 +261,20 @@ install_and_enroll_local_node() {
   node_asset="node_mix-linux-${arch}"
 
   log_info "Downloading ${node_asset} (${installed_ver})..."
+  curl -fsSL "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
+  if [[ ! -s "${tmp_dir}/checksums.txt" ]]; then
+    log_err "Failed to download non-empty checksums.txt from ${base_url}."
+    exit 1
+  fi
   curl -fsSL "${base_url}/${node_asset}" -o "${tmp_dir}/${node_asset}"
-  if [[ ! -f "${tmp_dir}/checksums.txt" ]]; then
-    curl -fsSL "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
-  fi
-  if grep -q " ${node_asset}$" "${tmp_dir}/checksums.txt"; then
-    (cd "${tmp_dir}" && grep " ${node_asset}$" checksums.txt | sha256sum -c -)
-    log_ok "Checksum verified for ${node_asset}."
-  fi
+  verify_sha256_strict "${tmp_dir}" "${node_asset}"
 
   install -m 0755 "${tmp_dir}/${node_asset}" "${NODE_BIN_PATH}.new"
   mv -f "${NODE_BIN_PATH}.new" "${NODE_BIN_PATH}"
 
-  if curl -fsSL "${base_url}/node_mix_menu.sh" -o "${tmp_dir}/node_mix_menu.sh"; then
-    install -m 0755 "${tmp_dir}/node_mix_menu.sh" "${NODE_MENU_PATH}"
-  fi
+  curl -fsSL "${base_url}/node_mix_menu.sh" -o "${tmp_dir}/node_mix_menu.sh"
+  verify_sha256_strict "${tmp_dir}" "node_mix_menu.sh"
+  install -m 0755 "${tmp_dir}/node_mix_menu.sh" "${NODE_MENU_PATH}"
 
   log_info "Pre-authorizing Local Server mTLS credentials..."
   local enroll_args=(enroll-local-node --name "Local Server" --output-dir "${NODE_CRED_DIR}")
@@ -232,6 +282,8 @@ install_and_enroll_local_node() {
     enroll_args+=(--public-ip "${pub_ip}")
   fi
   DB_TYPE="${DB_TYPE}" DB_DSN="${DB_DSN}" MIXGATE_DATA_DIR="${DATA_DIR}" MIXGATE_CONFIG_ENV="${CONFIG_ENV_FILE}" "${BIN_PATH}" "${enroll_args[@]}"
+  chown -R mixgate:mixgate "${DATA_DIR}"
+  chmod 0700 "${DATA_DIR}"
 
   cat > "${NODE_SERVICE_FILE}" <<EOF
 [Unit]
@@ -260,9 +312,53 @@ EOF
   fi
 }
 
+ensure_mixgate_user() {
+  if ! getent group mixgate >/dev/null 2>&1; then
+    groupadd --system mixgate
+  fi
+  if ! id -u mixgate >/dev/null 2>&1; then
+    useradd --system --gid mixgate --no-create-home --shell /usr/sbin/nologin mixgate
+  fi
+}
+
+configure_mixgate_sudoers() {
+  local sudoers_file="/etc/sudoers.d/mixgate"
+  local tmp_sudoers nginx_bin systemctl_bin
+  if [[ ! -d /etc/sudoers.d ]] || ! command -v visudo >/dev/null 2>&1; then
+    return 0
+  fi
+  nginx_bin="$(command -v nginx 2>/dev/null || echo /usr/sbin/nginx)"
+  systemctl_bin="$(command -v systemctl 2>/dev/null || echo /bin/systemctl)"
+  tmp_sudoers="$(mktemp)"
+  cat > "${tmp_sudoers}" <<EOF
+Defaults:mixgate !requiretty
+mixgate ALL=(root) NOPASSWD: ${nginx_bin} -t, ${systemctl_bin} reload nginx, ${systemctl_bin} start mixgate-bot, ${systemctl_bin} stop mixgate-bot, ${systemctl_bin} restart mixgate-bot, ${systemctl_bin} enable mixgate-bot, ${systemctl_bin} disable mixgate-bot, ${systemctl_bin} daemon-reload
+EOF
+  chmod 0440 "${tmp_sudoers}"
+  if visudo -cf "${tmp_sudoers}" >/dev/null 2>&1; then
+    mv -f "${tmp_sudoers}" "${sudoers_file}"
+    chmod 0440 "${sudoers_file}"
+  else
+    rm -f "${tmp_sudoers}"
+    log_warn "Failed to validate sudoers rules for mixgate; skipping /etc/sudoers.d/mixgate."
+  fi
+}
+
 write_systemd_unit() {
-  mkdir -p /etc/mixgate "${DATA_DIR}"
+  ensure_mixgate_user
+  mkdir -p /etc/mixgate "${DATA_DIR}" /var/www/mixgate-acme /opt/mixgate-bot
+  chown -R mixgate:mixgate /etc/mixgate "${DATA_DIR}" /var/www/mixgate-acme /opt/mixgate-bot
+  chmod 0750 /etc/mixgate
   chmod 0700 "${DATA_DIR}"
+
+  if [[ -d /etc/nginx/sites-available && -d /etc/nginx/sites-enabled ]]; then
+    touch /etc/nginx/sites-available/mixgate.conf
+    chown mixgate:mixgate /etc/nginx/sites-available/mixgate.conf
+    chmod 0644 /etc/nginx/sites-available/mixgate.conf
+    ln -sf /etc/nginx/sites-available/mixgate.conf /etc/nginx/sites-enabled/mixgate.conf
+  fi
+
+  configure_mixgate_sudoers
 
   local public_ip
   public_ip="$(curl -4 -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
@@ -272,7 +368,8 @@ write_systemd_unit() {
 DB_TYPE=${DB_TYPE}
 DB_DSN=${DB_DSN}
 EOF
-  chmod 0600 "${CONFIG_ENV_FILE}"
+  chown mixgate:mixgate "${CONFIG_ENV_FILE}"
+  chmod 0640 "${CONFIG_ENV_FILE}"
 
   cat > "${ENV_FILE}" <<EOF
 MIXGATE_DATA_DIR=${DATA_DIR}
@@ -281,8 +378,10 @@ MIXGATE_PANEL_PORT=${PANEL_PORT}
 MIXGATE_SUB_PORT=${SUB_PORT}
 MIXGATE_CONTROL_PORT=2083
 MIXGATE_PUBLIC_IP=${public_ip}
+MIXGATE_SECURE_COOKIES=auto
 EOF
-  chmod 0600 "${ENV_FILE}"
+  chown mixgate:mixgate "${ENV_FILE}"
+  chmod 0640 "${ENV_FILE}"
 
   cat > "${SERVICE_FILE}" <<EOF
 [Unit]
@@ -292,6 +391,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+User=mixgate
+Group=mixgate
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+PrivateTmp=true
+ProtectHome=true
 EnvironmentFile=${ENV_FILE}
 EnvironmentFile=-${CONFIG_ENV_FILE}
 ExecStart=${BIN_PATH}
@@ -321,7 +426,7 @@ main() {
 
   PANEL_PORT=""
   while true; do
-    read -r -p "Enter Panel Port (press Enter to assign a random available port): " input_panel || true
+    read -r -p "Enter Panel Port (1024-65535, excluding 2083; press Enter for random): " input_panel || true
     if [[ -z "${input_panel}" ]]; then
       PANEL_PORT="$(pick_random_port 0)"
       log_ok "Assigned random Panel Port: ${PANEL_PORT}"
@@ -330,22 +435,22 @@ main() {
       PANEL_PORT="${input_panel}"
       break
     else
-      log_warn "Invalid port. Enter a number between 1 and 65535, or press Enter."
+      log_warn "Invalid, reserved (80/443/2083), or in-use port. Enter an available port between 1024 and 65535, or press Enter."
     fi
   done
 
   SUB_PORT=""
   while true; do
-    read -r -p "Enter Sub Link Port (press Enter to assign a random available port): " input_sub || true
+    read -r -p "Enter Sub Link Port (1024-65535, excluding 2083 & ${PANEL_PORT}; press Enter for random): " input_sub || true
     if [[ -z "${input_sub}" ]]; then
       SUB_PORT="$(pick_random_port "${PANEL_PORT}")"
       log_ok "Assigned random Sub Link Port: ${SUB_PORT}"
       break
-    elif validate_port_input "${input_sub}" && [[ "${input_sub}" -ne "${PANEL_PORT}" ]]; then
+    elif validate_port_input "${input_sub}" && [[ "${input_sub}" -ne "${PANEL_PORT}" ]] && [[ "${input_sub}" -ne 2083 ]]; then
       SUB_PORT="${input_sub}"
       break
     else
-      log_warn "Invalid port or conflicts with Panel Port (${PANEL_PORT}). Try again."
+      log_warn "Invalid, reserved (80/443/2083), in-use, or conflicts with Panel Port (${PANEL_PORT}). Try again."
     fi
   done
 
@@ -354,6 +459,9 @@ main() {
 
   log_info "Initializing encrypted MixGate database (${DB_TYPE}) and configuration..."
   INIT_OUTPUT="$(DB_TYPE="${DB_TYPE}" DB_DSN="${DB_DSN}" MIXGATE_DATA_DIR="${DATA_DIR}" MIXGATE_CONFIG_ENV="${CONFIG_ENV_FILE}" "${BIN_PATH}" init-config --panel-port "${PANEL_PORT}" --sub-port "${SUB_PORT}")"
+  chown -R mixgate:mixgate "${DATA_DIR}"
+  chown mixgate:mixgate "${CONFIG_ENV_FILE}" "${ENV_FILE}"
+  chmod 0640 "${CONFIG_ENV_FILE}" "${ENV_FILE}"
   printf "%s\n" "${INIT_OUTPUT}"
 
   log_info "Starting mixgate.service..."

@@ -3,6 +3,7 @@ package auth
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -19,10 +20,11 @@ const (
 )
 
 type Claims struct {
-	AdminID    int64  `json:"aid"`
-	Username   string `json:"usr"`
-	Role       string `json:"role"`
-	CustomPath string `json:"path"`
+	AdminID      int64  `json:"aid"`
+	Username     string `json:"usr"`
+	Role         string `json:"role"`
+	CustomPath   string `json:"path"`
+	TokenVersion int64  `json:"tv"`
 	jwt.RegisteredClaims
 }
 
@@ -48,11 +50,16 @@ func NewManager(secret string, ttl time.Duration, secureCookies bool) (*Manager,
 
 func (m *Manager) IssueToken(admin *models.Admin) (string, error) {
 	now := time.Now().UTC()
+	tv := admin.TokenVersion
+	if tv <= 0 {
+		tv = 1
+	}
 	claims := Claims{
-		AdminID:    admin.ID,
-		Username:   admin.Username,
-		Role:       admin.Role,
-		CustomPath: admin.CustomPath,
+		AdminID:      admin.ID,
+		Username:     admin.Username,
+		Role:         admin.Role,
+		CustomPath:   admin.CustomPath,
+		TokenVersion: tv,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   fmt.Sprintf("%d", admin.ID),
 			Issuer:    "mixgate",
@@ -85,12 +92,32 @@ func (m *Manager) VerifyToken(tokenStr string) (*Claims, error) {
 	return claims, nil
 }
 
+func isLoopbackRemote(remoteAddr string) bool {
+	raw := strings.TrimSpace(remoteAddr)
+	if raw == "" {
+		return false
+	}
+	host := raw
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func isHTTPSRequest(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
 	if r.TLS != nil {
 		return true
+	}
+	if !isLoopbackRemote(r.RemoteAddr) {
+		return false
 	}
 	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
 	if idx := strings.IndexByte(proto, ','); idx >= 0 {

@@ -22,7 +22,7 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, Message, InlineKeyboardButton, InlineKeyboardMarkup
 
-from config import SENAI_PANEL_ENABLED, is_senai_panel_enabled
+from config import is_mixgate_configured
 from utils.payment_guard import payment_guard, order_guard, PaymentInProgressError
 from core.state_stores import TEMP_INBOUND_SELECTION, user_states
 from core.save_scheduler import schedule_file_save
@@ -79,10 +79,10 @@ from routers.admin_test import OrderInboundCB, save_user_inbound_selection
 from routers.support import handle_chat_message
 from routers.admin_tools import admin_chat_reply
 from services.panel_api import (
-    xui_create_client_with_inbound,
+    panel_create_client,
     get_user_inbound,
     filter_valid_inbounds,
-    xui_get_inbounds,
+    panel_get_inbounds,
     get_inbound_display_names,
     normalize_inbound_ids,
     resolve_order_inbounds,
@@ -512,15 +512,10 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         discount_source=discount_source,
     )
     
-    from services.wg_panel_service import (
-        find_category_by_id,
-        get_category_panel_type,
-        get_category_wg_config_file,
-        wg_create_order_peer,
-    )
+    pass
     _bal_cat = find_category_by_id(category_id) if is_ready_package else None
-    _bal_panel = full_state.get('panel_type') or (get_category_panel_type(_bal_cat) if _bal_cat else 'xui')
-    _bal_wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_bal_cat) if _bal_panel == 'wg_panel' else None)
+    _bal_panel = full_state.get('panel_type') or (get_category_panel_type(_bal_cat) if _bal_cat else 'mixgate')
+    _bal_wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_bal_cat) if _bal_panel == 'mixgate_wg' else None)
 
     if is_ready_package:
         update_order(order_id, 
@@ -528,15 +523,15 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
                     category_name=category_name,
                     category_name_en=category_name_en,
                     package_id=package_id,
-                    inbound_id=None if _bal_panel == 'wg_panel' else inbound_ids,
+                    inbound_id=None if _bal_panel == 'mixgate_wg' else inbound_ids,
                     panel_type=_bal_panel,
                     wg_config_file=_bal_wg_cfg)
-    elif _bal_panel == 'wg_panel':
+    elif _bal_panel == 'mixgate_wg':
         update_order(order_id, panel_type=_bal_panel, wg_config_file=_bal_wg_cfg)
     
     if is_extend and extend_order_id:
         ext_kwargs = {"parent_order_id": extend_order_id, "is_extend": True}
-        if not is_ready_package and not inbound_ids and _bal_panel != 'wg_panel':
+        if not is_ready_package and not inbound_ids and _bal_panel != 'mixgate_wg':
             _parent_bal = orders.get(str(extend_order_id))
             _parent_bal_inb = normalize_inbound_ids(_parent_bal.get('inbound_id')) if isinstance(_parent_bal, dict) else []
             if _parent_bal_inb:
@@ -734,7 +729,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
     sub_link = None
     config_id = None
     
-    if _bal_panel == 'wg_panel':
+    if _bal_panel == 'mixgate_wg':
         ok_wg, conf_text, wg_err = await wg_create_order_peer(
             order_id, user_id, vol, days, category_id=category_id, config_file=_bal_wg_cfg
         )
@@ -743,11 +738,11 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             email = orders.get(str(order_id), {}).get('wg_peer_name') or email
         else:
             logger.error(f"❌ [pay_balance] WG peer creation failed for order #{order_id}: {wg_err}")
-    elif is_senai_panel_enabled():
+    elif is_mixgate_configured():
         # حالت پنل فعال - ساخت مستقیم کلاینت
         try:
             if is_ready_package and inbound_ids:
-                sub_link = await xui_create_client_with_inbound(email, vol, days, user_name, user_id, inbound_ids, ip_limit=ip_limit)
+                sub_link = await panel_create_client(email, vol, days, user_name, user_id, inbound_ids, ip_limit=ip_limit)
                 logger.info(f"📡 [pay_balance] Using package inbounds: {inbound_ids}")
             else:
                 sub_link = await create_client_in_panel(user_id, email, vol, days, user_name)
@@ -768,7 +763,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
     
     if sub_link:
         # ✅ آپدیت سفارش موجود با اطلاعات موفقیت
-        if _bal_panel == 'wg_panel':
+        if _bal_panel == 'mixgate_wg':
             update_order(
                 order_id,
                 status='approved',
@@ -786,7 +781,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             update_order(order_id, config_id=config_id)
         
         if final_price > 0:
-            if _bal_panel == 'wg_panel' or is_senai_panel_enabled():
+            if _bal_panel == 'mixgate_wg' or is_mixgate_configured():
                 update_order(order_id, 
                             payment_method='balance',
                             payment_label='💰 موجودی حساب')
@@ -1517,11 +1512,8 @@ async def handle_receipt(message: Message):
             }.get(payment_method, str(payment_method))
             admin_text += f"💳 <b>روش پرداخت:</b> {html.escape(payment_method_display)}\n"
         
-        from services.wg_panel_service import (
-            get_order_wg_config_file as _wg_cfg_pending,
-            is_wg_panel_order as _is_wg_pending,
-        )
-        if _is_wg_pending(pending):
+        pass
+        if False:
             admin_text += f"🌐 <b>پنل:</b> 🔴 وایرگارد (<code>{html.escape(_wg_cfg_pending(pending))}</code>)\n"
             admin_text += "🔒 <b>نوع اتصال:</b> تک‌کانفیگ اختصاصی WireGuard\n"
         else:
@@ -2214,12 +2206,12 @@ async def approve_receipt(callback: CallbackQuery, oid_override: Optional[int] =
         
         logger.info(f"📝 Approving order #{oid} - user: {uid} - {vol}GB/{days}days - amount: {price:,}tomans - renewal: {is_extend}")
         
-        from services.wg_panel_service import get_order_wg_config_file, is_wg_panel_order
-        is_wg_order = is_wg_panel_order(order)
+        pass
+        is_wg_order = False
         if is_wg_order:
             wg_cfg = get_order_wg_config_file(order)
             inbound_section = (
-                f"🌐 <b>پنل:</b> 🔴 وایرگارد (Azumi WG)\n"
+                f"🌐 <b>پنل:</b> 🔴 وایرگارد (MixGate WG)\n"
                 f"🎛 <b>اینترفیس:</b> <code>{html.escape(wg_cfg)}</code>"
             )
             buttons = []
@@ -2386,12 +2378,12 @@ async def approve_receipt(callback: CallbackQuery, oid_override: Optional[int] =
             f"{vol}GB/{days}days - amount: {price:,} tomans - category: {category_name} - renewal: {is_extend}"
         )
 
-        from services.wg_panel_service import get_order_wg_config_file, is_wg_panel_order
-        is_wg_order = is_wg_panel_order(order)
+        pass
+        is_wg_order = False
         if is_wg_order:
             wg_cfg = get_order_wg_config_file(order)
             inbound_section = (
-                f"🌐 <b>پنل:</b> 🔴 وایرگارد (Azumi WG)\n"
+                f"🌐 <b>پنل:</b> 🔴 وایرگارد (MixGate WG)\n"
                 f"🎛 <b>اینترفیس:</b> <code>{html.escape(wg_cfg)}</code>"
             )
             buttons = []
@@ -2716,7 +2708,7 @@ async def select_multiple_inbounds(callback: CallbackQuery):
         return
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     active_inbounds = [i for i in inbounds if i.get('enable', True)]
     
     if not active_inbounds:
@@ -2827,7 +2819,7 @@ async def show_inbound_selection(message: types.Message, uid: int, oid: int, adm
         return
     
     lang = get_user(admin_id).get('lang', 'fa')
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     active_inbounds = [i for i in inbounds if i.get('enable', True)]
     
     if not active_inbounds:
@@ -3185,7 +3177,7 @@ async def select_all_inbounds(callback: CallbackQuery, callback_data: Optional[O
             await callback.answer(t('i18n_process_error', get_user(callback.from_user.id).get('lang', 'fa')), show_alert=True)
             return
     
-    inbounds = await xui_get_inbounds(force_refresh=True)
+    inbounds = await panel_get_inbounds(force_refresh=True)
     active_inbounds = [i for i in inbounds if i.get('enable', True)]
     all_ids = [int(i.get('id')) for i in active_inbounds if i.get('id') is not None]
     
@@ -3375,7 +3367,7 @@ async def change_package_inbound(callback: CallbackQuery):
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     await callback.message.edit_text("⏳ در حال دریافت لیست اینباندها...")
     
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     active_inbounds = [i for i in inbounds if i.get('enable', True)]
     
     if not active_inbounds:

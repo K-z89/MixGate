@@ -34,13 +34,14 @@ from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
 
 from config import (
+    MIXGATE_URL, MIXGATE_API_KEY, is_mixgate_configured,
     ADMIN_ID,
     LOG_BOT_TOKEN,
     LOG_CHANNEL_ID,
-    SENAI_PANEL_URL,
-    SENAI_PANEL_ENABLED,
-    is_senai_panel_enabled,
-    set_senai_panel_enabled,
+    
+    
+    
+    
 )
 from db_storage import (
     DATA_DIR,
@@ -247,12 +248,12 @@ def format_ticket_user_details(*args, **kwargs):
 
 
 from services.panel_api import (
-    xui_login,
-    xui_get_inbounds,
-    xui_get_csrf_token,
+    test_panel_connection,
+    panel_get_inbounds,
+    test_panel_connection,
     ensure_sub_base_url,
     get_sub_base_url,
-    xui_delete_client,
+    panel_delete_client,
     invalidate_client_links_cache,
 )
 
@@ -1084,9 +1085,9 @@ async def admin_test_panel(callback: CallbackQuery):
                     ping_results[f'🌐 {name}'] = f'{elapsed}ms'
             except Exception:
                 ping_results[f'🔴 {name}'] = 'Timeout'
-    panel_enabled = is_senai_panel_enabled()
+    panel_enabled = is_mixgate_configured()
     text = t('b_panel_status_b_304021a725', lang)
-    text += t('url_tg_spoiler_tg_spoiler_ef9094e90d', lang, fa_parts=lambda: (f'{html.escape(SENAI_PANEL_URL)}',), en_parts=lambda: (f'{html.escape(SENAI_PANEL_URL)}',))
+    text += t('url_tg_spoiler_tg_spoiler_ef9094e90d', lang, fa_parts=lambda: (f'{html.escape(MIXGATE_URL)}',), en_parts=lambda: (f'{html.escape(MIXGATE_URL)}',))
     text += t('status_2e5ef52720', lang, fa_parts=lambda: (f"{t('i18n_status_active', lang) if panel_enabled else t('i18n_status_inactive', lang)}",), en_parts=lambda: (f"{t('i18n_status_active', lang) if panel_enabled else t('i18n_status_inactive', lang)}",))
 
     if panel_enabled:
@@ -1100,20 +1101,20 @@ async def admin_test_panel(callback: CallbackQuery):
             text += f"⚠️ {panel_result['error']}\n"
         text += "\n"
 
-    from config import is_wg_panel_enabled
-    from services.wg_panel_api import wg_test_connection
-    if is_wg_panel_enabled():
+    from config import is_mixgate_configured
+    pass
+    if False:
         wg_res = await wg_test_connection()
         wg_ping = f"{wg_res['ping']}ms" if wg_res.get('ping') is not None else "❌"
         wg_ok = "✅" if wg_res.get('reachable') else "❌"
         wg_cfgs = ", ".join(wg_res.get('configs') or []) or "-"
         text += (
-            f"🔴 <b>پنل وایرگارد (Azumi WG):</b>\n"
+            f"🔴 <b>پنل وایرگارد (MixGate WG):</b>\n"
             f"  • پینگ: <code>{wg_ping}</code> | اتصال: {wg_ok}\n"
             f"  • اینترفیس‌ها: <code>{html.escape(wg_cfgs)}</code>\n"
             if lang == "fa"
             else
-            f"🔴 <b>WireGuard Panel (Azumi WG):</b>\n"
+            f"🔴 <b>WireGuard Panel (MixGate WG):</b>\n"
             f"  • Ping: <code>{wg_ping}</code> | Connect: {wg_ok}\n"
             f"  • Interfaces: <code>{html.escape(wg_cfgs)}</code>\n"
         )
@@ -1148,10 +1149,7 @@ async def admin_test_panel(callback: CallbackQuery):
 @router.callback_query(F.data == "admin_toggle_panel")
 @admin_only
 async def admin_toggle_panel(callback: CallbackQuery):
-    """روشن/خاموش کردن پنل"""
-    
-    new_state = set_senai_panel_enabled(not is_senai_panel_enabled())
-    
+    new_state = is_mixgate_configured()
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     
     if new_state:
@@ -1193,7 +1191,7 @@ _EMAIL_U_RE = re.compile(r'^u(\d+)_\d+')
 
 
 def _extract_inbound_clients(inbound: Any) -> list:
-    """Safely extract the client list from a 3X-UI inbound (dict or JSON string settings)."""
+    """Safely extract the client list from a MixGate inbound (dict or JSON string settings)."""
     if not isinstance(inbound, dict):
         return []
     settings = inbound.get('settings', {})
@@ -1387,13 +1385,13 @@ def _snapshot_existing_orders_by_email() -> Tuple[Dict[str, dict], Dict[str, Lis
     Collect existing non-WG orders keyed by email, choosing the highest-fidelity
     primary order per email when duplicate records share the same panel email.
     """
-    from services.wg_panel_service import is_wg_panel_order
+    pass
 
     grouped: Dict[str, List[Tuple[str, dict]]] = {}
     for oid, order in list(orders.items()):
         if not isinstance(order, dict):
             continue
-        if is_wg_panel_order(order):
+        if False:
             continue
         email = str(order.get('email') or '').strip()
         if not email:
@@ -1671,10 +1669,10 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
     - ✅ کانفیگ‌های جدید در پنل → ایجاد سفارش جدید
     - کاربران بدون کانفیگ حذف نمی‌شوند
     """
-    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
-    from services.wg_panel_service import is_wg_panel_order, wg_sync_deleted_configs
-    if not is_senai_panel_enabled():
-        if _wg_is_enabled():
+    pass
+    pass
+    if not is_mixgate_configured():
+        if False:
             wg_only_stats = await wg_sync_deleted_configs()
             return {
                 'approved': wg_only_stats.get('active', 0),
@@ -1703,7 +1701,7 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
         logger.info(f"💰 Information for {len(user_balances)} user saved")
         logger.info('📡 Fetching information from the panel...')
         
-        inbounds = await xui_get_inbounds()
+        inbounds = await panel_get_inbounds()
         if not inbounds:
             logger.error('❌ No inbounds found')
             return {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': 0}
@@ -1852,7 +1850,7 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
             logger.info(f"📝 Order #{order_id} - user {user_id} - {display_volume}/{days} days - {price} tomans - {status_icon}")
         deleted_configs = []
         for oid, order in orders.items():
-            if is_wg_panel_order(order):
+            if False:
                 continue
             email = order.get('email')
             if order.get('status') in ['approved', 'inactive'] and email and email not in clients_dict:
@@ -1862,7 +1860,7 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
             orders[str(order['order_id'])]['status'] = 'deleted'
             stats['deleted'] += 1
             logger.info(f"🗑 Config #{order['order_id']} deleted from the panel - status changed to deleted")        
-        if _wg_is_enabled():
+        if False:
             wg_sync_res = await wg_sync_deleted_configs()
             stats['approved'] += wg_sync_res.get('active', 0)
             stats['deleted'] += wg_sync_res.get('deleted', 0)
@@ -1895,13 +1893,13 @@ async def sync_user_configs(user_id: int) -> dict:
     - کانفیگ غیرفعال → status=inactive
     - inbound_ids/inbound_details/volume/days آپدیت می‌شن
     """
-    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
-    from services.wg_panel_service import is_wg_panel_order, wg_sync_user_configs
+    pass
+    pass
     wg_checked, wg_deleted = (0, 0)
-    if _wg_is_enabled():
+    if False:
         wg_checked, wg_deleted = await wg_sync_user_configs(user_id)
 
-    if not is_senai_panel_enabled():
+    if not is_mixgate_configured():
         return {
             'approved': max(0, wg_checked - wg_deleted),
             'inactive': 0,
@@ -1924,7 +1922,7 @@ async def sync_user_configs(user_id: int) -> dict:
         }
 
     # ─── 2. دریافت اینباندها (با force_refresh) ───
-    inbounds = await xui_get_inbounds(force_refresh=True)
+    inbounds = await panel_get_inbounds(force_refresh=True)
     if not inbounds:
         logger.error(f"❌ [sync_user_configs] user={user_id}: No inbounds found")
         return {'approved': 0, 'inactive': 0, 'deleted': 0, 'new': 0, 'total_checked': 0}
@@ -1977,7 +1975,7 @@ async def sync_user_configs(user_id: int) -> dict:
     for oid, order in list(orders.items()):
         if not isinstance(order, dict):
             continue
-        if is_wg_panel_order(order):
+        if False:
             continue
         if order.get('user_id') != user_id:
             continue

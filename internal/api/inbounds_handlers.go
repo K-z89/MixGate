@@ -110,10 +110,18 @@ func (s *Server) handleListInbounds(w http.ResponseWriter, r *http.Request) {
 	if admin.Role != models.RoleSuperAdmin {
 		list = filterInboundsForReseller(admin, list)
 	}
+	for i := range list {
+		redactInboundSecrets(&list[i])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"inbounds": list})
 }
 
 func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	var req inboundPayload
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid inbound payload")
@@ -124,6 +132,14 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	req.Protocol = strings.TrimSpace(strings.ToLower(req.Protocol))
 	if req.NodeID <= 0 || req.Tag == "" {
 		writeError(w, http.StatusBadRequest, "node_id and tag are required")
+		return
+	}
+	if !canAccessNode(admin, req.NodeID) {
+		writeError(w, http.StatusForbidden, "node is outside your allowed scope")
+		return
+	}
+	if admin.Role != models.RoleSuperAdmin && len(admin.Permissions.AllowedInbounds) > 0 {
+		writeError(w, http.StatusForbidden, "cannot create inbounds when restricted to specific allowed_inbounds")
 		return
 	}
 	if req.ListenPort < 1 || req.ListenPort > 65535 {
@@ -220,10 +236,18 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), created.NodeID)
 	}
+	if admin.Role != models.RoleSuperAdmin {
+		redactInboundSecrets(created)
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"inbound": created})
 }
 
 func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid inbound id")
@@ -237,6 +261,10 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to load inbound")
+		return
+	}
+	if !canAccessInbound(admin, existing) {
+		writeError(w, http.StatusForbidden, "inbound is outside your allowed scope")
 		return
 	}
 
@@ -278,7 +306,8 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 		existing.ListenPort = req.ListenPort
 	}
 	if len(req.SettingsJSON) > 0 {
-		normalizedSettings, valErr := normalizeAndValidateInboundSettings(existing.Protocol, req.SettingsJSON)
+		mergedSettings := preserveExistingInboundSecrets(existing.SettingsJSON, req.SettingsJSON)
+		normalizedSettings, valErr := normalizeAndValidateInboundSettings(existing.Protocol, mergedSettings)
 		if valErr != nil {
 			writeError(w, http.StatusBadRequest, valErr.Error())
 			return
@@ -330,13 +359,34 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 			s.pushTunnelSync(r.Context(), affectedTunnelNodes...)
 		}
 	}
+	if admin.Role != models.RoleSuperAdmin {
+		redactInboundSecrets(updated)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"inbound": updated})
 }
 
 func (s *Server) handleResetInboundTraffic(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid inbound id")
+		return
+	}
+	existing, err := s.store.GetInboundByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "inbound not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load inbound")
+		return
+	}
+	if !canAccessInbound(admin, existing) {
+		writeError(w, http.StatusForbidden, "inbound is outside your allowed scope")
 		return
 	}
 	if err := s.store.ResetInboundTraffic(r.Context(), id); err != nil {
@@ -354,6 +404,9 @@ func (s *Server) handleResetInboundTraffic(w http.ResponseWriter, r *http.Reques
 	}
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), updated.NodeID)
+	}
+	if admin.Role != models.RoleSuperAdmin {
+		redactInboundSecrets(updated)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"inbound": updated})
 }
@@ -668,6 +721,11 @@ func ipInCIDR(rawAddr string, subnet *net.IPNet) bool {
 }
 
 func (s *Server) handleDeleteInbound(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid inbound id")
@@ -680,6 +738,10 @@ func (s *Server) handleDeleteInbound(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to load inbound")
+		return
+	}
+	if !canAccessInbound(admin, existing) {
+		writeError(w, http.StatusForbidden, "inbound is outside your allowed scope")
 		return
 	}
 	if err := s.store.DeleteInbound(r.Context(), id); err != nil {
@@ -797,6 +859,11 @@ func (s *Server) handleKeygen(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProbeReality(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	var req probeRealityRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid probe-reality payload")
@@ -818,6 +885,10 @@ func (s *Server) handleProbeReality(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nodeID := int64(req.NodeID)
+	if nodeID > 0 && !canAccessNode(admin, nodeID) {
+		writeError(w, http.StatusForbidden, "node is outside your allowed scope")
+		return
+	}
 	if nodeID > 0 && s.hub != nil && s.hub.IsNodeConnected(nodeID) {
 		results, err := s.hub.ProbeRealityOnNode(r.Context(), nodeID, req.Targets, req.Xver, timeoutMs)
 		if err == nil {

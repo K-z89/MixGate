@@ -616,6 +616,9 @@ func (s *Server) handleUpdatePanelPath(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to persist panel_path")
 		return
 	}
+	if freshAdmin, gErr := s.store.GetAdminByID(r.Context(), admin.ID); gErr == nil && freshAdmin != nil {
+		admin = freshAdmin
+	}
 	_ = s.store.SetSetting(r.Context(), "super_admin_panel_path", newPath, false)
 	_ = upsertConfigEnvVar("/etc/mixgate/config.env", "MIXGATE_PANEL_PATH", newPath)
 

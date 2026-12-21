@@ -408,14 +408,14 @@ class AlertSystem:
                     return
 
                 try:
-                    from services.panel_api import xui_get_client_info, xui_get_client_traffic, xui_get_inbounds
+                    from services.panel_api import panel_get_client_info, panel_get_client_traffic, panel_get_inbounds
                 except ImportError:
-                    from main import xui_get_client_info, xui_get_client_traffic
-                    xui_get_inbounds = None
+                    from main import panel_get_client_info, panel_get_client_traffic
+                    panel_get_inbounds = None
 
                 try:
-                    from config import is_senai_panel_enabled
-                    panel_enabled = is_senai_panel_enabled()
+                    from config import is_mixgate_configured
+                    panel_enabled = is_mixgate_configured()
                 except Exception:
                     panel_enabled = True
 
@@ -424,9 +424,9 @@ class AlertSystem:
                 subid_to_email: Dict[str, str] = {}
                 has_inbounds_snapshot = False
 
-                if panel_enabled and xui_get_inbounds is not None:
+                if panel_enabled and panel_get_inbounds is not None:
                     try:
-                        inbounds = await xui_get_inbounds(include_disabled=True)
+                        inbounds = await panel_get_inbounds(include_disabled=True)
                         if isinstance(inbounds, list) and inbounds:
                             clients_by_email, traffic_by_email, subid_to_email = self._build_inbounds_lookup(inbounds)
                             has_inbounds_snapshot = bool(clients_by_email or traffic_by_email)
@@ -445,8 +445,8 @@ class AlertSystem:
                         client_info = None
                         traffic_data = None
 
-                        from services.wg_panel_service import is_wg_panel_order, wg_fetch_order_models
-                        if is_wg_panel_order(order):
+                        pass
+                        if False:
                             wg_client, wg_traffic, wg_state = await wg_fetch_order_models(order)
                             if wg_state == "ok" and isinstance(wg_client, dict):
                                 client_info = wg_client
@@ -458,7 +458,7 @@ class AlertSystem:
                                 traffic_data = traffic_by_email.get(email)
                             else:
                                 try:
-                                    client_info = await xui_get_client_info(email)
+                                    client_info = await panel_get_client_info(email)
                                 except Exception as client_err:
                                     logger.warning(f"Order #{order_id}: error retrieving client_info for {email}: {client_err}")
 
@@ -469,7 +469,7 @@ class AlertSystem:
                             # دریافت ترافیک (فقط در صورت نبودن در اسنپ‌شات)
                             if traffic_data is None:
                                 try:
-                                    traffic_data = await xui_get_client_traffic(email)
+                                    traffic_data = await panel_get_client_traffic(email)
                                     if traffic_data and not isinstance(traffic_data, dict):
                                         traffic_data = None
                                 except Exception:

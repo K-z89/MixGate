@@ -35,9 +35,10 @@ from aiogram.types import (
 from aiogram.enums import ParseMode
 
 from config import (
-    SENAI_PANEL_URL,
-    SENAI_PANEL_ENABLED,
-    is_senai_panel_enabled,
+    MIXGATE_URL, MIXGATE_API_KEY, is_mixgate_configured,
+    
+    
+    
     BANK_CARD_NUMBER,
     BANK_CARD_HOLDER,
     BANK_NAME,
@@ -91,12 +92,12 @@ from routers.shop import (
 from routers.admin_test import save_user_inbound_selection
 from services.panel_api import (
     _api_request,
-    xui_get_client_info,
+    panel_get_client_info,
     get_client_inbounds,
-    xui_detach_inbounds,
-    xui_attach_inbounds,
-    xui_reset_client_traffic,
-    xui_create_client_with_inbound,
+    panel_detach_inbounds,
+    panel_attach_inbounds,
+    panel_reset_client_traffic,
+    panel_create_client,
     get_user_inbound,
     normalize_inbound_ids,
     resolve_order_inbounds,
@@ -299,7 +300,7 @@ async def create_client_in_panel(
     ip_limit: int = 0
 ) -> Optional[str]:
     """ساخت کلاینت در پنل با استفاده از اینباند انتخاب شده کاربر"""
-    if not is_senai_panel_enabled():
+    if not is_mixgate_configured():
         logger.warning('⚠️ Panel is disabled')
         return None
     
@@ -308,7 +309,7 @@ async def create_client_in_panel(
         user_name = user_info.get('name', f'user_{user_id}')
     inbound_id = get_user_inbound(user_id)
     
-    return await xui_create_client_with_inbound(email, volume_gb, days, user_name, user_id, inbound_id, ip_limit=ip_limit)
+    return await panel_create_client(email, volume_gb, days, user_name, user_id, inbound_id, ip_limit=ip_limit)
 
 
 # ==============================================================================
@@ -337,13 +338,8 @@ async def extend_service(
 
     _wg_check_order = orders.get(str(order_id))
     if _wg_check_order:
-        from services.wg_panel_service import (
-            find_category_by_id,
-            get_category_panel_type,
-            is_wg_panel_order,
-            wg_extend_order_peer,
-        )
-        if is_wg_panel_order(_wg_check_order):
+        pass
+        if False:
             old_cat_id = _wg_check_order.get('category_id')
             old_cat_name = _wg_check_order.get('category_name')
             is_category_changed = False
@@ -358,7 +354,7 @@ async def extend_service(
                 is_category_changed = True
 
             new_cat_obj = find_category_by_id(new_category_id)
-            if new_cat_obj and get_category_panel_type(new_cat_obj) != "wg_panel":
+            if new_cat_obj and get_category_panel_type(new_cat_obj) != "mixgate_wg":
                 logger.error(f"❌ [extend_service] Cross-panel renewal blocked for WG order #{order_id}")
                 return False
 
@@ -392,12 +388,12 @@ async def extend_service(
         logger.error(f"❌ order # email {order_id} not found")
         return False
     
-    if not is_senai_panel_enabled():
+    if not is_mixgate_configured():
         logger.error('❌ panel service renewal not active')
         return False
     try:
         logger.info(f"📡 receiving client info {email} from panel...")
-        client_info = await xui_get_client_info(email)
+        client_info = await panel_get_client_info(email)
         
         if not client_info:
             logger.error(f"❌ Client {email} not found in the panel")
@@ -513,7 +509,7 @@ async def extend_service(
             update_data["id"] = client_uuid
 
         logger.info("📤 Sending UPDATE request to the panel...")
-        logger.info(f"   🌐 URL: {SENAI_PANEL_URL}/panel/api/clients/update/{email}")
+        logger.info(f"   🌐 URL: {MIXGATE_URL}/panel/api/clients/update/{email}")
         logger.info(f"   📝 Data: {'unlimited' if new_volume_bytes == 0 else f'{new_volume_gb:.2f}GB'}")
         logger.info(f"   👤 IP limit: {final_ip_limit if final_ip_limit > 0 else 'unlimited'}")
 
@@ -533,7 +529,7 @@ async def extend_service(
         # ✅ در صورت تمدید سرویس نامحدود یا تغییر پکیج، ترافیک مصرفی ریست شود
         if should_reset_traffic:
             logger.info(f"🔄 Starting used traffic reset for client {email} in the panel...")
-            reset_ok = await xui_reset_client_traffic(email, selected_inbounds)
+            reset_ok = await panel_reset_client_traffic(email, selected_inbounds)
             if reset_ok:
                 logger.info(f"✅ Traffic usage for client {email} successfully reset in the panel")
             else:
@@ -541,14 +537,14 @@ async def extend_service(
 
         if inbounds_to_detach:
             logger.info(f"📤 Removing inbounds {inbounds_to_detach} from client {email}...")
-            detach_success = await xui_detach_inbounds(email, inbounds_to_detach)
+            detach_success = await panel_detach_inbounds(email, inbounds_to_detach)
             if detach_success:
                 logger.info(f"✅ Inbounds {inbounds_to_detach} successfully removed")
             else:
                 logger.warning("⚠️ Error detaching inbounds")
         if inbounds_to_attach:
             logger.info(f"📤 Adding inbounds {inbounds_to_attach} to client {email}...")
-            attach_success = await xui_attach_inbounds(email, inbounds_to_attach)
+            attach_success = await panel_attach_inbounds(email, inbounds_to_attach)
             if attach_success:
                 logger.info(f"✅ Inbounds {inbounds_to_attach} successfully added")
             else:
@@ -743,7 +739,7 @@ async def resolve_order_by_sub_id(
     )
 
     # Fallback: پیدا کردن ایمیل از پنل (برای سفارش‌های قدیمی بدون sub_link یا بعد از تغییر لینک)
-    if not has_active_owner_match and is_senai_panel_enabled():
+    if not has_active_owner_match and is_mixgate_configured():
         try:
             resolved_panel_email = await find_email_by_sub_id(target_sid)
         except Exception as e:
@@ -859,16 +855,12 @@ async def _prepare_extend_order_in_panel(
     order: dict,
     known_email: Optional[str] = None,
 ) -> Tuple[bool, Optional[str]]:
-    """بررسی وجود کلاینت در پنل سنایی و بروزرسانی ایمیل در صورت یافتن با subId."""
-    from services.wg_panel_service import (
-        get_order_wg_config_file,
-        get_order_wg_peer_name,
-        is_wg_panel_order,
-    )
-    from services.wg_panel_api import wg_get_peer_info_status, wg_is_enabled
-    if is_wg_panel_order(order):
+    """بررسی وجود کلاینت در پنل MixGate و بروزرسانی ایمیل در صورت یافتن با subId."""
+    pass
+    pass
+    if False:
         peer_name = get_order_wg_peer_name(order)
-        if not peer_name or not wg_is_enabled():
+        if not peer_name or not False:
             return False, peer_name
         cfg_file = get_order_wg_config_file(order)
         state, _, _ = await wg_get_peer_info_status(peer_name, cfg_file)
@@ -878,14 +870,14 @@ async def _prepare_extend_order_in_panel(
     resolved_email = email
     client_info = None
 
-    if email and is_senai_panel_enabled():
+    if email and is_mixgate_configured():
         try:
-            client_info = await xui_get_client_info(email)
+            client_info = await panel_get_client_info(email)
         except Exception as e:
             logger.warning(f"Error checking client info for renewal: {e}")
 
     # Fallback به پیدا کردن ایمیل از ساب‌لینک
-    if not client_info and is_senai_panel_enabled():
+    if not client_info and is_mixgate_configured():
         found_email = known_email if (known_email and known_email != email) else None
         if not found_email:
             sub_id = _extract_sub_id_from_order(order)
@@ -896,11 +888,11 @@ async def _prepare_extend_order_in_panel(
             order['email'] = found_email
             update_order(order_id, email=found_email)
             try:
-                client_info = await xui_get_client_info(found_email)
+                client_info = await panel_get_client_info(found_email)
             except Exception as e:
                 logger.warning(f"Error checking resolved client info for renewal: {e}")
 
-    if is_senai_panel_enabled() and not client_info:
+    if is_mixgate_configured() and not client_info:
         return False, resolved_email
     return True, resolved_email
 
@@ -1719,20 +1711,16 @@ async def pay_card(callback: CallbackQuery):
                                     parent_order_id=extend_order_id,
                                     is_extend=True)
                         if is_ready_package:
-                            from services.wg_panel_service import (
-                                find_category_by_id as _find_cat_ext,
-                                get_category_panel_type as _get_cat_panel_ext,
-                                get_category_wg_config_file as _get_cat_wg_ext,
-                            )
+                            pass
                             _ext_cat_obj = _find_cat_ext(category_id)
-                            _ext_panel = full_state.get('panel_type') or (_get_cat_panel_ext(_ext_cat_obj) if _ext_cat_obj else 'xui')
-                            _ext_wg_cfg = full_state.get('wg_config_file') or (_get_cat_wg_ext(_ext_cat_obj) if _ext_panel == 'wg_panel' else None)
+                            _ext_panel = full_state.get('panel_type') or (_get_cat_panel_ext(_ext_cat_obj) if _ext_cat_obj else 'mixgate')
+                            _ext_wg_cfg = full_state.get('wg_config_file') or (_get_cat_wg_ext(_ext_cat_obj) if _ext_panel == 'mixgate_wg' else None)
                             update_order(order_id,
                                         category_id=category_id,
                                         category_name=category_name,
                                         category_name_en=category_name_en,
                                         package_id=package_id,
-                                        inbound_id=None if _ext_panel == 'wg_panel' else inbound_ids,
+                                        inbound_id=None if _ext_panel == 'mixgate_wg' else inbound_ids,
                                         panel_type=_ext_panel,
                                         wg_config_file=_ext_wg_cfg)
 
@@ -1817,15 +1805,10 @@ async def pay_card(callback: CallbackQuery):
                             discount_percent=discount_percent,
                             discount_source=discount_source)
 
-                from services.wg_panel_service import (
-                    find_category_by_id,
-                    get_category_panel_type,
-                    get_category_wg_config_file,
-                    wg_create_order_peer,
-                )
+                pass
                 _cat_obj = find_category_by_id(category_id) if is_ready_package else None
-                _panel_type = full_state.get('panel_type') or (get_category_panel_type(_cat_obj) if _cat_obj else 'xui')
-                _wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_cat_obj) if _panel_type == 'wg_panel' else None)
+                _panel_type = full_state.get('panel_type') or (get_category_panel_type(_cat_obj) if _cat_obj else 'mixgate')
+                _wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_cat_obj) if _panel_type == 'mixgate_wg' else None)
 
                 if is_ready_package:
                     update_order(order_id,
@@ -1833,7 +1816,7 @@ async def pay_card(callback: CallbackQuery):
                                 category_name=category_name,
                                 category_name_en=category_name_en,
                                 package_id=package_id,
-                                inbound_id=None if _panel_type == 'wg_panel' else inbound_ids,
+                                inbound_id=None if _panel_type == 'mixgate_wg' else inbound_ids,
                                 panel_type=_panel_type,
                                 wg_config_file=_wg_cfg)
 
@@ -1841,7 +1824,7 @@ async def pay_card(callback: CallbackQuery):
                 email = f"user{user_id}_{timestamp}"
                 user_name = user.get('name', f'کاربر_{user_id}')
 
-                if _panel_type == 'wg_panel':
+                if _panel_type == 'mixgate_wg':
                     ok_wg, conf_text, _ = await wg_create_order_peer(
                         order_id, user_id, vol, days, category_id=category_id, config_file=_wg_cfg
                     )
@@ -1852,10 +1835,10 @@ async def pay_card(callback: CallbackQuery):
                     else:
                         inbound_to_use = get_user_inbound(user_id)
 
-                    sub_link = await xui_create_client_with_inbound(email, vol, days, user_name, user_id, inbound_to_use, ip_limit=ip_limit)
+                    sub_link = await panel_create_client(email, vol, days, user_name, user_id, inbound_to_use, ip_limit=ip_limit)
 
                 if sub_link:
-                    if _panel_type != 'wg_panel':
+                    if _panel_type != 'mixgate_wg':
                         update_order(order_id, config_link=sub_link, sub_link=sub_link, email=email)
                     record_purchase(user_id, 0)
                     update_order(order_id, purchase_recorded=True)
@@ -1935,20 +1918,16 @@ async def pay_card(callback: CallbackQuery):
             expires_iso = (now_tehran() + timedelta(minutes=dl_min)).isoformat()
 
             if is_ready_package:
-                from services.wg_panel_service import (
-                    find_category_by_id,
-                    get_category_panel_type,
-                    get_category_wg_config_file,
-                )
+                pass
                 _card_cat = find_category_by_id(category_id)
-                _card_panel = full_state.get('panel_type') or (get_category_panel_type(_card_cat) if _card_cat else 'xui')
-                _card_wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_card_cat) if _card_panel == 'wg_panel' else None)
+                _card_panel = full_state.get('panel_type') or (get_category_panel_type(_card_cat) if _card_cat else 'mixgate')
+                _card_wg_cfg = full_state.get('wg_config_file') or (get_category_wg_config_file(_card_cat) if _card_panel == 'mixgate_wg' else None)
                 update_order(order_id,
                             category_id=category_id,
                             category_name=category_name,
                             category_name_en=category_name_en,
                             package_id=package_id,
-                            inbound_id=None if _card_panel == 'wg_panel' else inbound_ids,
+                            inbound_id=None if _card_panel == 'mixgate_wg' else inbound_ids,
                             panel_type=_card_panel,
                             wg_config_file=_card_wg_cfg,
                             original_price=original_price,

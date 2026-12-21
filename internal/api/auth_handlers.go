@@ -204,6 +204,13 @@ func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if updatedAdmin, gErr := s.store.GetAdminByID(r.Context(), admin.ID); gErr == nil {
+		if jwtToken, tErr := s.authMgr.IssueToken(updatedAdmin); tErr == nil {
+			basePath := middleware.BasePathFromContext(r.Context())
+			s.authMgr.SetSessionCookieForRequest(w, r, jwtToken, basePath)
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{"status": "password_updated"})
 }
 

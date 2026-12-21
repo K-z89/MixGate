@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"mixgate/internal/crypto"
@@ -26,10 +27,27 @@ type OpenConfig struct {
 }
 
 type Store struct {
-	db     *sql.DB
-	enc    *crypto.Encryptor
-	engine string
-	dsn    string
+	db         *sql.DB
+	enc        *crypto.Encryptor
+	engine     string
+	dsn        string
+	quotaMu    sync.Mutex
+	adminLocks map[int64]*sync.Mutex
+}
+
+func (s *Store) LockAdminQuota(adminID int64) func() {
+	s.quotaMu.Lock()
+	if s.adminLocks == nil {
+		s.adminLocks = make(map[int64]*sync.Mutex)
+	}
+	mu, ok := s.adminLocks[adminID]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.adminLocks[adminID] = mu
+	}
+	s.quotaMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 func Open(dbPath string, enc *crypto.Encryptor) (*Store, error) {
@@ -59,7 +77,7 @@ func OpenWithConfig(cfg OpenConfig, enc *crypto.Encryptor) (*Store, error) {
 			return nil, fmt.Errorf("ping postgres: %w", err)
 		}
 
-		store := &Store{db: db, enc: enc, engine: EnginePostgres, dsn: dsn}
+		store := &Store{db: db, enc: enc, engine: EnginePostgres, dsn: dsn, adminLocks: make(map[int64]*sync.Mutex)}
 		if err := store.migratePostgres(context.Background()); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("run postgres migrations: %w", err)
@@ -100,7 +118,7 @@ func OpenWithConfig(cfg OpenConfig, enc *crypto.Encryptor) (*Store, error) {
 		}
 	}
 
-	store := &Store{db: db, enc: enc, engine: EngineSQLite, dsn: dbPath}
+	store := &Store{db: db, enc: enc, engine: EngineSQLite, dsn: dbPath, adminLocks: make(map[int64]*sync.Mutex)}
 	if err := store.migrateSQLite(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("run migrations: %w", err)

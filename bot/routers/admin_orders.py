@@ -21,7 +21,7 @@ from aiogram import Bot, Router, F
 from aiogram.enums import ParseMode
 from aiogram.types import CallbackQuery, Message, InlineKeyboardButton, InlineKeyboardMarkup
 
-from config import SENAI_PANEL_ENABLED, is_senai_panel_enabled
+from config import is_mixgate_configured
 from core.state_stores import CONFIG_LINKS_CACHE, user_states
 from database import (
     orders,
@@ -50,17 +50,17 @@ from routers.admin_test import save_user_inbound_selection
 from routers.support import handle_chat_message
 from routers.admin_tools import admin_chat_reply, sync_user_configs
 from services.panel_api import (
-    xui_create_client_with_inbound,
-    xui_get_client_info,
-    xui_get_client_traffic,
-    xui_reset_client_traffic,
-    xui_update_client_fields,
-    xui_get_client_online_status,
-    xui_get_client_ips,
-    xui_clear_client_ips,
-    xui_get_client_hwids,
-    xui_delete_client_hwid,
-    xui_clear_client_hwids,
+    panel_create_client,
+    panel_get_client_info,
+    panel_get_client_traffic,
+    panel_reset_client_traffic,
+    panel_update_client_fields,
+    panel_get_client_online_status,
+    panel_get_client_ips,
+    panel_clear_client_ips,
+    panel_get_client_hwids,
+    panel_delete_client_hwid,
+    panel_clear_client_hwids,
     get_order_admin_ip_cap,
     get_order_admin_hwid_cap,
     get_order_client_email,
@@ -381,9 +381,9 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
     selected_inbounds, _inb_src = resolve_order_inbounds(order)
     logger.info(f"📡 [confirm_approve_package] Resolved inbounds (source={_inb_src}): {selected_inbounds}")
 
-    from services.wg_panel_service import is_wg_panel_order
+    pass
     _pkg_parent = orders.get(str(order.get('parent_order_id'))) if order.get('parent_order_id') else None
-    is_wg_order = is_wg_panel_order(order) or is_wg_panel_order(_pkg_parent)
+    is_wg_order = False or False
     if is_wg_order:
         selected_inbounds = []
     else:
@@ -659,12 +659,9 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
             return
     
     # ==================== بخش خرید جدید ====================
-    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
-    from services.wg_panel_service import (
-        get_order_wg_config_file as _wg_cfg_for_order,
-        wg_create_order_peer as _wg_create_order_peer,
-    )
-    if (is_wg_order and _wg_is_enabled()) or (not is_wg_order and is_senai_panel_enabled()):
+    pass
+    pass
+    if (is_wg_order and False) or (not is_wg_order and is_mixgate_configured()):
         email = f"user{uid}_{int(datetime.now().timestamp())}"
         
         if is_wg_order:
@@ -678,7 +675,7 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
                 sub = None
         else:
             # ✅ از اینباندهای فیلترشده استفاده کن (نه چیز دیگه)
-            sub = await xui_create_client_with_inbound(
+            sub = await panel_create_client(
                 email, vol, days, user_name, uid,
                 selected_inbounds,
                 ip_limit=ip_limit
@@ -908,9 +905,9 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
     inbound_id, _inb_src = resolve_order_inbounds(order)
     logger.info(f"📡 [confirm_approve_with_inbound] Resolved inbounds (source={_inb_src}): {inbound_id}")
 
-    from services.wg_panel_service import is_wg_panel_order
+    pass
     _inb_parent = orders.get(str(order.get('parent_order_id'))) if order.get('parent_order_id') else None
-    is_wg_order = is_wg_panel_order(order) or is_wg_panel_order(_inb_parent)
+    is_wg_order = False or False
     if is_wg_order:
         inbound_id = []
     else:
@@ -1073,12 +1070,9 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
     # ============================================================
     # بخش خرید جدید
     # ============================================================
-    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
-    from services.wg_panel_service import (
-        get_order_wg_config_file as _wg_cfg_for_order,
-        wg_create_order_peer as _wg_create_order_peer,
-    )
-    if (is_wg_order and _wg_is_enabled()) or (not is_wg_order and is_senai_panel_enabled()):
+    pass
+    pass
+    if (is_wg_order and False) or (not is_wg_order and is_mixgate_configured()):
         await safe_edit_message(
             callback,
             f"⏳ در حال ساخت کلاینت برای سفارش #{oid}..."
@@ -1098,7 +1092,7 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
                 sub = None
         else:
             # ✅ دیگه inbound_id رو از get_user_inbound نمی‌گیریم - همون فیلترشده استفاده می‌کنیم
-            sub = await xui_create_client_with_inbound(
+            sub = await panel_create_client(
                 email, vol, days, user_name_panel, uid,
                 inbound_id, ip_limit=ip_limit
             )
@@ -1417,14 +1411,10 @@ async def _approve_direct_impl(callback: CallbackQuery, order_id: int):
     if log_system:
         await log_system.log_order_approved(order_id, user_id)
     await check_referral_bonus(user_id)
-    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
-    from services.wg_panel_service import (
-        get_order_wg_config_file as _wg_cfg_for_order,
-        is_wg_panel_order as _is_wg_panel_order,
-        wg_create_order_peer as _wg_create_order_peer,
-    )
-    is_wg_direct = _is_wg_panel_order(order)
-    if (is_wg_direct and _wg_is_enabled()) or (not is_wg_direct and is_senai_panel_enabled()):
+    pass
+    pass
+    is_wg_direct = False
+    if (is_wg_direct and False) or (not is_wg_direct and is_mixgate_configured()):
         timestamp = int(datetime.now().timestamp())
         email = f"user{user_id}_{timestamp}"
         if is_wg_direct:
@@ -1438,7 +1428,7 @@ async def _approve_direct_impl(callback: CallbackQuery, order_id: int):
                 sub_link = None
         else:
             direct_inbounds, _ = resolve_order_inbounds(order)
-            sub_link = await xui_create_client_with_inbound(
+            sub_link = await panel_create_client(
                 email, volume, days, user_name, user_id,
                 direct_inbounds or None,
                 ip_limit=order.get('ip_limit', 0),
@@ -2152,8 +2142,8 @@ async def _render_view_order(
                 )
             ])
     elif order_status in ('approved', 'inactive'):
-        from services.wg_panel_service import is_wg_panel_order as _is_wg_vo
-        is_wg_vo = _is_wg_vo(order)
+        pass
+        is_wg_vo = False
         if order_type != 'balance_charge':
             row1 = []
             if order.get('config_link') or order.get('wg_config_text') or is_wg_vo:
@@ -2614,12 +2604,8 @@ async def _fulfill_vpn_order_impl(
             if consume_coupon(user_id):
                 update_order(order_id, coupon_consumed=True)
 
-    from services.wg_panel_api import wg_is_enabled as _wg_is_enabled
-    from services.wg_panel_service import (
-        get_order_wg_config_file as _wg_cfg_for_order,
-        is_wg_panel_order as _is_wg_panel_order,
-        wg_create_order_peer as _wg_create_order_peer,
-    )
+    pass
+    pass
 
     # ۲. بررسی و اجرای سفارش تمدید (Extend)
     parent_order_id = order.get("parent_order_id")
@@ -2630,13 +2616,13 @@ async def _fulfill_vpn_order_impl(
             update_order(order_id, delivery_status="failed_pending_retry")
             return "failed_pending_retry", f"Parent order #{parent_order_id} not found"
 
-        is_wg_ext = _is_wg_panel_order(parent_order) or _is_wg_panel_order(order)
-        if is_wg_ext and not _wg_is_enabled():
+        is_wg_ext = False or False
+        if is_wg_ext and not False:
             update_order(order_id, delivery_status="manual_required")
             return "manual_fulfillment_required", "WireGuard panel is disabled; manual fulfillment required"
-        if not is_wg_ext and not is_senai_panel_enabled():
+        if not is_wg_ext and not is_mixgate_configured():
             update_order(order_id, delivery_status="manual_required")
-            return "manual_fulfillment_required", "Sanaei panel is disabled; manual fulfillment required"
+            return "manual_fulfillment_required", "MixGate panel is disabled; manual fulfillment required"
 
         final_inbounds = None
         if not is_wg_ext:
@@ -2714,9 +2700,9 @@ async def _fulfill_vpn_order_impl(
             pass
         return "fulfilled", ""
 
-    # ۳. ساخت کانفیگ جدید (WireGuard یا Sanaei)
-    if _is_wg_panel_order(order):
-        if not _wg_is_enabled():
+    # ۳. ساخت کانفیگ جدید (WireGuard یا MixGate)
+    if False:
+        if not False:
             logger.info(f"ℹ️ WireGuard panel is disabled; order #{order_id} requires manual fulfillment.")
             update_order(order_id, delivery_status="manual_required")
             return "manual_fulfillment_required", "WireGuard panel is disabled; manual fulfillment required"
@@ -2758,13 +2744,13 @@ async def _fulfill_vpn_order_impl(
             pass
         return "fulfilled", ""
 
-    # بررسی وضعیت پنل سنایی
-    if not is_senai_panel_enabled():
-        logger.info(f"ℹ️ Sanaei panel is disabled; order #{order_id} requires manual fulfillment.")
+    # بررسی وضعیت پنل MixGate
+    if not is_mixgate_configured():
+        logger.info(f"ℹ️ MixGate panel is disabled; order #{order_id} requires manual fulfillment.")
         update_order(order_id, delivery_status="manual_required")
-        return "manual_fulfillment_required", "Sanaei panel is disabled; manual fulfillment required"
+        return "manual_fulfillment_required", "MixGate panel is disabled; manual fulfillment required"
 
-    # ساخت کلاینت در پنل سنایی به صورت ایدم‌پوتنت
+    # ساخت کلاینت در پنل MixGate به صورت ایدم‌پوتنت
     email = order.get("email")
     if not email:
         timestamp = int(datetime.now().timestamp())
@@ -2775,7 +2761,7 @@ async def _fulfill_vpn_order_impl(
     if not sub_link:
         resolved_inbounds, _ = resolve_order_inbounds(order)
         resolved_inbounds = await filter_valid_inbounds(resolved_inbounds) if resolved_inbounds else []
-        sub_link = await xui_create_client_with_inbound(
+        sub_link = await panel_create_client(
             email, volume, days, user_name, user_id,
             resolved_inbounds or None,
             ip_limit=order.get("ip_limit", 0),
@@ -2801,7 +2787,7 @@ async def _fulfill_vpn_order_impl(
             from services.conversion_engine import finalize_conversion_on_order_approved
             await finalize_conversion_on_order_approved(bot, user_id, order_id, paid_price=price)
         except Exception as _conv_err:
-            logger.warning(f"Conversion hook warning (fulfill_vpn_order xui): {_conv_err}")
+            logger.warning(f"Conversion hook warning (fulfill_vpn_order mixgate): {_conv_err}")
 
         await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
         try:
@@ -2816,7 +2802,7 @@ async def _fulfill_vpn_order_impl(
     else:
         logger.error(f"❌ Error creating client in the panel for order #{order_id}; payment verified and ready to retry.")
         update_order(order_id, delivery_status="failed_pending_retry")
-        return "failed_pending_retry", "Failed to create client in Sanaei panel"
+        return "failed_pending_retry", "Failed to create client in MixGate panel"
 
 
 @router.callback_query(F.data.startswith("approve_order_"))
@@ -2869,7 +2855,7 @@ async def approve_order(callback: CallbackQuery):
         }
         await callback.message.answer(t('please_send_the_config_link_294d282898', lang))
     else:
-        # خطای پنل سنایی؛ دکمه تلاش مجدد نمایش داده می‌شود
+        # خطای پنل MixGate؛ دکمه تلاش مجدد نمایش داده می‌شود
         await callback.message.edit_text(
             t('i18n_order_retry_needed', lang, fa_parts=lambda: (err_msg,), en_parts=lambda: (err_msg,)),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
@@ -2916,7 +2902,7 @@ async def _rerender_view_order(callback: CallbackQuery, order_id: int) -> None:
 @router.callback_query(F.data.regexp(r"^admin_ord_toggle_\d+$"))
 @admin_only
 async def admin_order_toggle_enable(callback: CallbackQuery):
-    """فعال یا غیرفعال کردن فوری سرویس در پنل (سنایی و وایرگارد)."""
+    """فعال یا غیرفعال کردن فوری سرویس در پنل (MixGate و وایرگارد)."""
     lang = get_user(callback.from_user.id).get("lang", "fa")
     order_id = int(callback.data.split("_")[-1])
     order = orders.get(str(order_id))
@@ -2924,11 +2910,11 @@ async def admin_order_toggle_enable(callback: CallbackQuery):
         await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
         return
 
-    from services.wg_panel_api import wg_block_peer, wg_is_enabled, wg_unblock_peer
-    from services.wg_panel_service import get_order_wg_config_file, get_order_wg_peer_name, is_wg_panel_order
+    pass
+    pass
 
-    if is_wg_panel_order(order):
-        if not wg_is_enabled():
+    if False:
+        if not False:
             await callback.answer(t('i18n_admin_panel_disconnected', lang), show_alert=True)
             return
         peer_name = get_order_wg_peer_name(order)
@@ -2947,19 +2933,19 @@ async def admin_order_toggle_enable(callback: CallbackQuery):
             await callback.answer(f"❌ {err or 'WG error'}", show_alert=True)
             return
     else:
-        if not is_senai_panel_enabled():
+        if not is_mixgate_configured():
             await callback.answer(t('i18n_admin_panel_disconnected', lang), show_alert=True)
             return
         email = get_order_client_email(order)
         if not email:
             await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
             return
-        client_info = await xui_get_client_info(email)
+        client_info = await panel_get_client_info(email)
         if not client_info:
             await callback.answer("❌ کلاینت در پنل پیدا نشد" if lang == "fa" else "❌ Client not found in panel", show_alert=True)
             return
         new_enable = not bool(client_info.get("enable", True))
-        ok, err = await xui_update_client_fields(email, {"enable": new_enable})
+        ok, err = await panel_update_client_fields(email, {"enable": new_enable})
         if not ok:
             await callback.answer(f"❌ {err}", show_alert=True)
             return
@@ -3029,10 +3015,10 @@ async def admin_order_reset_confirm(callback: CallbackQuery):
         await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
         return
 
-    from services.wg_panel_api import wg_reset_traffic
-    from services.wg_panel_service import get_order_wg_config_file, get_order_wg_peer_name, is_wg_panel_order
+    pass
+    pass
 
-    if is_wg_panel_order(order):
+    if False:
         peer_name = get_order_wg_peer_name(order)
         cfg_file = get_order_wg_config_file(order)
         ok, err = await wg_reset_traffic(peer_name or "", cfg_file)
@@ -3041,10 +3027,10 @@ async def admin_order_reset_confirm(callback: CallbackQuery):
             return
     else:
         email = get_order_client_email(order)
-        if not email or not is_senai_panel_enabled():
+        if not email or not is_mixgate_configured():
             await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
             return
-        ok = await xui_reset_client_traffic(email, normalize_inbound_ids(order.get("inbound_id")))
+        ok = await panel_reset_client_traffic(email, normalize_inbound_ids(order.get("inbound_id")))
         if not ok:
             await callback.answer("❌ خطا در ریست ترافیک روی پنل" if lang == "fa" else "❌ Traffic reset failed", show_alert=True)
             return
@@ -3061,19 +3047,19 @@ async def _render_admin_order_net_panel(callback: CallbackQuery, order_id: int, 
         await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
         return
     email = get_order_client_email(order)
-    if not email or not is_senai_panel_enabled():
+    if not email or not is_mixgate_configured():
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
         return
 
-    client_info = await xui_get_client_info(email)
+    client_info = await panel_get_client_info(email)
     if not client_info:
         await callback.answer("❌ کلاینت در پنل یافت نشد" if lang == "fa" else "❌ Client not found", show_alert=True)
         return
 
-    traffic = await xui_get_client_traffic(email)
-    online_status = await xui_get_client_online_status(email, traffic, force_refresh=True)
-    ips = await xui_get_client_ips(email)
-    hwids = await xui_get_client_hwids(email)
+    traffic = await panel_get_client_traffic(email)
+    online_status = await panel_get_client_online_status(email, traffic, force_refresh=True)
+    ips = await panel_get_client_ips(email)
+    hwids = await panel_get_client_hwids(email)
 
     cur_ip = int(client_info.get("limitIp") or 0)
     cur_hwid = int(client_info.get("limitHwid") or 0)
@@ -3202,7 +3188,7 @@ async def admin_order_set_ip_cap(callback: CallbackQuery):
     if not order or not email:
         await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
         return
-    ok, err = await xui_update_client_fields(email, {"limitIp": new_val})
+    ok, err = await panel_update_client_fields(email, {"limitIp": new_val})
     if not ok:
         await callback.answer(f"❌ {err}", show_alert=True)
         return
@@ -3221,7 +3207,7 @@ async def admin_order_ip_clear(callback: CallbackQuery):
     if not email:
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
         return
-    ok = await xui_clear_client_ips(email)
+    ok = await panel_clear_client_ips(email)
     await callback.answer("✅ IPهای متصل پاک شدند" if ok else "❌ خطا در پاک‌سازی IP", show_alert=True)
     await _render_admin_order_net_panel(callback, order_id, lang)
 
@@ -3237,7 +3223,7 @@ async def admin_order_set_hwid_cap(callback: CallbackQuery):
     if not order or not email:
         await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
         return
-    ok, err = await xui_update_client_fields(email, {"limitHwid": new_val})
+    ok, err = await panel_update_client_fields(email, {"limitHwid": new_val})
     if not ok:
         await callback.answer(f"❌ {err}", show_alert=True)
         return
@@ -3258,7 +3244,7 @@ async def admin_order_hwid_delete(callback: CallbackQuery):
     if not email:
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
         return
-    ok = await xui_delete_client_hwid(email, hwid_id)
+    ok = await panel_delete_client_hwid(email, hwid_id)
     await callback.answer("✅ HWID حذف شد" if ok else "❌ خطا در حذف HWID", show_alert=True)
     await _render_admin_order_net_panel(callback, order_id, lang)
 
@@ -3273,17 +3259,17 @@ async def admin_order_hwid_clear(callback: CallbackQuery):
     if not email:
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
         return
-    ok = await xui_clear_client_hwids(email)
+    ok = await panel_clear_client_hwids(email)
     await callback.answer("✅ همه HWIDها پاک شدند" if ok else "❌ خطا در پاک‌سازی HWIDها", show_alert=True)
     await _render_admin_order_net_panel(callback, order_id, lang)
 
 
-# ─── ویزارد تمدید / ویرایش دلخواه سفارش توسط ادمین (سنایی و وایرگارد) ───
+# ─── ویزارد تمدید / ویرایش دلخواه سفارش توسط ادمین (MixGate و وایرگارد) ───
 
 async def _fetch_order_live_summary(order: dict, lang: str) -> Dict[str, Any]:
     """Fetch current live panel snapshot for admin custom extend wizard."""
-    from services.wg_panel_service import is_wg_panel_order, wg_fetch_order_models
-    if is_wg_panel_order(order):
+    pass
+    if False:
         wg_client, wg_traffic, _ = await wg_fetch_order_models(order)
         if not wg_client:
             return {"ok": False, "is_wg": True, "error": "پیر در پنل وایرگارد پیدا نشد"}
@@ -3303,12 +3289,12 @@ async def _fetch_order_live_summary(order: dict, lang: str) -> Dict[str, Any]:
         }
 
     email = get_order_client_email(order)
-    if not email or not is_senai_panel_enabled():
-        return {"ok": False, "is_wg": False, "error": "پنل سنایی متصل نیست یا ایمیل نامعتبر است"}
-    client_info = await xui_get_client_info(email)
+    if not email or not is_mixgate_configured():
+        return {"ok": False, "is_wg": False, "error": "پنل MixGate متصل نیست یا ایمیل نامعتبر است"}
+    client_info = await panel_get_client_info(email)
     if not client_info:
         return {"ok": False, "is_wg": False, "error": "کلاینت در پنل پیدا نشد"}
-    traffic = await xui_get_client_traffic(email)
+    traffic = await panel_get_client_traffic(email)
     tot_b = int(client_info.get("totalGB") or 0)
     up_b = int((traffic or {}).get("up") or 0)
     down_b = int((traffic or {}).get("down") or 0)
@@ -3716,8 +3702,8 @@ async def admin_order_extend_text_input(message: Message):
         await message.reply(t('cancelled_68c51319f6', lang), reply_markup=kb)
         return
 
-    from services.wg_panel_service import is_wg_panel_order
-    is_wg = is_wg_panel_order(order)
+    pass
+    is_wg = False
     tokens = [tok for tok in raw_text.replace(",", " ").replace("/", " ").split() if tok]
     step = draft.get("step", "input")
 
@@ -3806,7 +3792,7 @@ async def admin_order_extend_text_input(message: Message):
 @router.callback_query(F.data.regexp(r"^admin_ext_apply_\d+$"))
 @admin_only
 async def admin_order_extend_apply(callback: CallbackQuery):
-    """اعمال نهایی تمدید/ویرایش دلخواه روی پنل سنایی یا وایرگارد."""
+    """اعمال نهایی تمدید/ویرایش دلخواه روی پنل MixGate یا وایرگارد."""
     admin_id = callback.from_user.id
     lang = get_user(admin_id).get("lang", "fa")
     order_id = int(callback.data.split("_")[-1])
@@ -3823,9 +3809,9 @@ async def admin_order_extend_apply(callback: CallbackQuery):
     reset_traffic = bool(draft.get("reset_traffic", False))
     notify_user = bool(draft.get("notify_user", True))
 
-    from services.wg_panel_service import is_wg_panel_order, wg_extend_order_peer
+    pass
 
-    if is_wg_panel_order(order):
+    if False:
         ok_wg, err_wg = await wg_extend_order_peer(
             order_id,
             vol_gb,
@@ -3841,10 +3827,10 @@ async def admin_order_extend_apply(callback: CallbackQuery):
         final_days_disp = int(orders[str(order_id)].get("days", days))
     else:
         email = get_order_client_email(order)
-        if not email or not is_senai_panel_enabled():
+        if not email or not is_mixgate_configured():
             await callback.answer(t('i18n_admin_panel_disconnected', lang), show_alert=True)
             return
-        client_info = await xui_get_client_info(email)
+        client_info = await panel_get_client_info(email)
         if not client_info:
             await callback.answer("❌ کلاینت در پنل پیدا نشد", show_alert=True)
             return
@@ -3874,7 +3860,7 @@ async def admin_order_extend_apply(callback: CallbackQuery):
         final_exp_ms = int(final_exp_dt.timestamp() * 1000)
         final_ip = cur_ip if new_ip_opt is None else int(new_ip_opt)
 
-        ok_upd, err_upd = await xui_update_client_fields(
+        ok_upd, err_upd = await panel_update_client_fields(
             email,
             {
                 "totalGB": final_vol_bytes,
@@ -3888,7 +3874,7 @@ async def admin_order_extend_apply(callback: CallbackQuery):
             return
 
         if reset_traffic:
-            await xui_reset_client_traffic(email, normalize_inbound_ids(order.get("inbound_id")))
+            await panel_reset_client_traffic(email, normalize_inbound_ids(order.get("inbound_id")))
 
         order_updates: Dict[str, Any] = {
             "volume": round(final_vol, 2) if final_vol > 0 else 0,

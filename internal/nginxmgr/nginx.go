@@ -311,12 +311,31 @@ func VerifyDomainDNS(ctx context.Context, domain, expectedIP string) DNSCheckRes
 	return res
 }
 
+func isNonRootLinux() bool {
+	return runtime.GOOS == "linux" && os.Geteuid() != 0
+}
+
+func privilegedCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	if isNonRootLinux() {
+		bin := name
+		if resolved, err := exec.LookPath(name); err == nil {
+			bin = resolved
+		}
+		sudoArgs := append([]string{"-n", bin}, args...)
+		return exec.CommandContext(ctx, "sudo", sudoArgs...)
+	}
+	return exec.CommandContext(ctx, name, args...)
+}
+
 func EnsureNginxInstalled(ctx context.Context) (bool, error) {
 	if _, err := exec.LookPath("nginx"); err == nil {
 		return false, nil
 	}
 	if runtime.GOOS != "linux" {
 		return false, errors.New("automatic nginx installation is only supported on Linux")
+	}
+	if isNonRootLinux() {
+		return false, errors.New("nginx is not installed and mixgate is running as non-root; run 'mix' as root to install nginx prerequisites")
 	}
 
 	installCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
@@ -373,38 +392,53 @@ func hasBinary(name string) bool {
 }
 
 func writeAndReloadNginx(ctx context.Context, confText string, removeDefault bool) error {
-	if err := os.MkdirAll(filepath.Dir(DefaultSitesAvailable), 0o755); err != nil {
-		return fmt.Errorf("create sites-available dir: %w", err)
+	nonRoot := isNonRootLinux()
+	if !nonRoot {
+		if err := os.MkdirAll(filepath.Dir(DefaultSitesAvailable), 0o755); err != nil {
+			return fmt.Errorf("create sites-available dir: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(DefaultSitesEnabled), 0o755); err != nil {
+			return fmt.Errorf("create sites-enabled dir: %w", err)
+		}
 	}
-	if err := os.MkdirAll(filepath.Dir(DefaultSitesEnabled), 0o755); err != nil {
-		return fmt.Errorf("create sites-enabled dir: %w", err)
-	}
-	if err := os.MkdirAll(DefaultACMEWebroot, 0o755); err != nil {
+	if err := os.MkdirAll(DefaultACMEWebroot, 0o755); err != nil && !os.IsExist(err) {
 		return fmt.Errorf("create acme webroot dir: %w", err)
 	}
 
-	if removeDefault {
+	if removeDefault && !nonRoot {
 		_ = os.Remove("/etc/nginx/sites-enabled/default")
 	}
 
 	if err := os.WriteFile(DefaultSitesAvailable, []byte(confText), 0o644); err != nil {
 		return fmt.Errorf("write nginx config: %w", err)
 	}
-	_ = os.Remove(DefaultSitesEnabled)
-	if err := os.Symlink(DefaultSitesAvailable, DefaultSitesEnabled); err != nil {
-		return fmt.Errorf("enable nginx site symlink: %w", err)
+	if !nonRoot {
+		_ = os.Remove(DefaultSitesEnabled)
+		if err := os.Symlink(DefaultSitesAvailable, DefaultSitesEnabled); err != nil {
+			return fmt.Errorf("enable nginx site symlink: %w", err)
+		}
+	} else if _, err := os.Stat(DefaultSitesEnabled); err != nil {
+		return fmt.Errorf("nginx site symlink %s is missing; run 'mix' as root to configure nginx prerequisites", DefaultSitesEnabled)
 	}
 
 	testCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(testCtx, "nginx", "-t").CombinedOutput(); err != nil {
-		_ = os.Remove(DefaultSitesEnabled)
+	if out, err := privilegedCommand(testCtx, "nginx", "-t").CombinedOutput(); err != nil {
+		if !nonRoot {
+			_ = os.Remove(DefaultSitesEnabled)
+		}
 		return fmt.Errorf("nginx -t failed: %s", strings.TrimSpace(string(out)))
 	}
 
 	reloadCtx, rCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer rCancel()
 	if hasBinary("systemctl") {
+		if nonRoot {
+			if out, err := privilegedCommand(reloadCtx, "systemctl", "reload", "nginx").CombinedOutput(); err != nil {
+				return fmt.Errorf("systemctl reload nginx failed: %s", strings.TrimSpace(string(out)))
+			}
+			return nil
+		}
 		_ = exec.CommandContext(reloadCtx, "systemctl", "enable", "nginx").Run()
 		if exec.CommandContext(reloadCtx, "systemctl", "is-active", "--quiet", "nginx").Run() == nil {
 			if err := exec.CommandContext(reloadCtx, "systemctl", "reload", "nginx").Run(); err == nil {

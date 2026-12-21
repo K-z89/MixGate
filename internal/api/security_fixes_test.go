@@ -56,7 +56,7 @@ func TestSecurityBootstrapHasNoInsecureAndVerifiesMenuChecksum(t *testing.T) {
 	if !strings.Contains(body, "--cacert") || !strings.Contains(body, "--ca-cert") || !strings.Contains(body, "BEGIN CERTIFICATE") {
 		t.Fatalf("bootstrap script must embed Master CA cert and use --cacert/--ca-cert:\n%s", body)
 	}
-	if !strings.Contains(body, `grep " ${MENU_SCRIPT}$" checksums.txt | sha256sum -c -`) {
+	if !strings.Contains(body, `MENU_SUM=`) || !strings.Contains(body, `sha256sum -c -`) {
 		t.Fatalf("bootstrap script must verify MENU_SCRIPT with sha256sum before install:\n%s", body)
 	}
 }

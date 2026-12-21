@@ -30,6 +30,31 @@ const tunnelSelectQuery = `
 	LEFT JOIN inbounds i ON i.id = t.inbound_id
 `
 
+type storedTunnelConfig struct {
+	models.TunnelConfig
+	NoisePrivateKey string `json:"noise_private_key,omitempty"`
+	TLSKeyPEM       string `json:"tls_key_pem,omitempty"`
+}
+
+func marshalStoredTunnelConfig(cfg models.TunnelConfig) ([]byte, error) {
+	return json.Marshal(storedTunnelConfig{
+		TunnelConfig:    cfg,
+		NoisePrivateKey: cfg.NoisePrivateKey,
+		TLSKeyPEM:       cfg.TLSKeyPEM,
+	})
+}
+
+func unmarshalStoredTunnelConfig(raw string, dst *models.TunnelConfig) error {
+	var stored storedTunnelConfig
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		return err
+	}
+	*dst = stored.TunnelConfig
+	dst.NoisePrivateKey = stored.NoisePrivateKey
+	dst.TLSKeyPEM = stored.TLSKeyPEM
+	return nil
+}
+
 func (s *Store) CreateTunnel(ctx context.Context, tun *models.Tunnel) (*models.Tunnel, error) {
 	pskEnc := ""
 	if tun.PSK != "" {
@@ -40,7 +65,7 @@ func (s *Store) CreateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 		pskEnc = enc
 	}
 
-	cfgBytes, err := json.Marshal(tun.Config)
+	cfgBytes, err := marshalStoredTunnelConfig(tun.Config)
 	if err != nil {
 		return nil, fmt.Errorf("marshal tunnel config: %w", err)
 	}
@@ -156,7 +181,7 @@ func (s *Store) UpdateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 		pskEnc = enc
 	}
 
-	cfgBytes, err := json.Marshal(tun.Config)
+	cfgBytes, err := marshalStoredTunnelConfig(tun.Config)
 	if err != nil {
 		return nil, fmt.Errorf("marshal tunnel config: %w", err)
 	}
@@ -438,7 +463,7 @@ func (s *Store) scanTunnel(scanner rowScanner) (*models.Tunnel, error) {
 	}
 	if t.ConfigEnc != "" {
 		if plain, err := s.enc.Decrypt(t.ConfigEnc); err == nil {
-			_ = json.Unmarshal([]byte(plain), &t.Config)
+			_ = unmarshalStoredTunnelConfig(plain, &t.Config)
 		}
 	}
 	if t.Config.MuxConns <= 0 {

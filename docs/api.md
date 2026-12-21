@@ -21,13 +21,15 @@ Create keys in **Settings -> Bot API Keys**. The plaintext key (`mgapi_...`) is 
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/v1/info` | `info:read` | Cluster summary, active user count, panel version |
 | `GET` | `/api/v1/nodes` | `nodes:read` | List VPN nodes and relay servers |
-| `GET` | `/api/v1/inbounds` | `inbounds:read` | List inbounds visible to the key owner |
+| `GET` | `/api/v1/inbounds` | `inbounds:read` | List inbounds visible to the key owner (`id`, `remark`, `protocol`, `port`, `node_name`, `enabled`, `total_bytes`, `used_bytes`, `expiry_time`) |
+| `GET` | `/api/v1/groups` | `clients:read` | List client groups |
 | `GET` | `/api/v1/clients` | `clients:read` | List or search clients |
 | `POST` | `/api/v1/clients` | `clients:write` | Create a client |
-| `GET` | `/api/v1/clients/{id}` | `clients:read` | Fetch client details and traffic usage |
+| `GET` | `/api/v1/clients/{id}` | `clients:read` | Fetch client details, traffic usage, `online_device_count`, and `online_ips` |
 | `PATCH` | `/api/v1/clients/{id}` | `clients:write` | Update limits, expiry, enabled state, or attached inbounds |
+| `POST` | `/api/v1/clients/{id}/renew` | `clients:write` | Renew a client (add traffic, add days, optionally reset usage and re-enable) |
 | `DELETE` | `/api/v1/clients/{id}` | `clients:write` | Delete a client |
-| `GET` | `/api/v1/clients/{id}/export` | `clients:read` | Get live client configs and subscription URL |
+| `GET` | `/api/v1/clients/{id}/export` | `clients:read` | Get live `sub_url`, `share_uris`, and raw WireGuard/AmneziaWG `.conf` text (`wg_conf`, `conf_files`) |
 | `POST` | `/api/v1/clients/{id}/reset-traffic` | `clients:write` | Reset client upload/download counters to zero |
 | `GET` | `/api/v1/tunnels` | `tunnels:read` | List tunnels and live status |
 
@@ -66,27 +68,52 @@ Always verify `X-MixGate-Signature-256` against `<timestamp>.<event_id>.<raw_bod
 ```python
 import hashlib
 import hmac
+import time
 from fastapi import FastAPI, Header, HTTPException, Request
 
 WEBHOOK_SECRET = "whsec_your_signing_secret"
+MAX_SKEW_SECONDS = 300
+seen_event_ids: dict[str, float] = {}
 app = FastAPI()
+
+def prune_seen(now: float) -> None:
+    expired = [eid for eid, exp in seen_event_ids.items() if exp <= now]
+    for eid in expired:
+        seen_event_ids.pop(eid, None)
 
 @app.post("/mixgate/webhook")
 async def mixgate_webhook(
     request: Request,
     x_mixgate_event: str = Header(...),
-    x_mixgate_signature: str = Header(...),
+    x_mixgate_event_id: str = Header(...),
+    x_mixgate_timestamp: str = Header(...),
+    x_mixgate_signature_256: str = Header(...),
 ):
+    now = time.time()
+    try:
+        ts = int(x_mixgate_timestamp)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid timestamp")
+    if abs(now - ts) > MAX_SKEW_SECONDS:
+        raise HTTPException(status_code=401, detail="Timestamp outside allowed window")
+
+    prune_seen(now)
+    if x_mixgate_event_id in seen_event_ids:
+        raise HTTPException(status_code=409, detail="Duplicate event delivery")
+
     raw_body = await request.body()
+    canonical = f"{x_mixgate_timestamp}.{x_mixgate_event_id}.".encode("utf-8") + raw_body
     expected = "sha256=" + hmac.new(
         WEBHOOK_SECRET.encode("utf-8"),
-        raw_body,
+        canonical,
         hashlib.sha256,
     ).hexdigest()
-    if not hmac.compare_digest(expected, x_mixgate_signature):
+    if not hmac.compare_digest(expected, x_mixgate_signature_256):
         raise HTTPException(status_code=401, detail="Invalid signature")
+
+    seen_event_ids[x_mixgate_event_id] = now + MAX_SKEW_SECONDS
     payload = await request.json()
-    return {"received": x_mixgate_event, "timestamp": payload.get("timestamp")}
+    return {"received": x_mixgate_event, "event_id": x_mixgate_event_id, "timestamp": payload.get("timestamp")}
 ```
 
 ### Node.js (Express)
@@ -96,22 +123,50 @@ import crypto from "node:crypto";
 import express from "express";
 
 const WEBHOOK_SECRET = "whsec_your_signing_secret";
+const MAX_SKEW_SECONDS = 300;
+const seenEventIds = new Map();
 const app = express();
 
+function pruneSeen(nowSec) {
+  for (const [id, expiresAt] of seenEventIds.entries()) {
+    if (expiresAt <= nowSec) seenEventIds.delete(id);
+  }
+}
+
 app.post("/mixgate/webhook", express.raw({ type: "application/json" }), (req, res) => {
-  const signature = String(req.header("X-MixGate-Signature") || "");
   const event = String(req.header("X-MixGate-Event") || "");
+  const eventId = String(req.header("X-MixGate-Event-ID") || "");
+  const timestampRaw = String(req.header("X-MixGate-Timestamp") || "");
+  const signature = String(req.header("X-MixGate-Signature-256") || "");
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ts = Number.parseInt(timestampRaw, 10);
+  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > MAX_SKEW_SECONDS) {
+    return res.status(401).json({ error: "invalid or stale timestamp" });
+  }
+
+  pruneSeen(nowSec);
+  if (!eventId || seenEventIds.has(eventId)) {
+    return res.status(409).json({ error: "duplicate event delivery" });
+  }
+
+  const canonical = Buffer.concat([
+    Buffer.from(`${timestampRaw}.${eventId}.`, "utf8"),
+    req.body,
+  ]);
   const expected =
     "sha256=" +
-    crypto.createHmac("sha256", WEBHOOK_SECRET).update(req.body).digest("hex");
+    crypto.createHmac("sha256", WEBHOOK_SECRET).update(canonical).digest("hex");
 
-  const sigBuf = Buffer.from(signature);
-  const expBuf = Buffer.from(expected);
+  const sigBuf = Buffer.from(signature, "utf8");
+  const expBuf = Buffer.from(expected, "utf8");
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
     return res.status(401).json({ error: "invalid signature" });
   }
+
+  seenEventIds.set(eventId, nowSec + MAX_SKEW_SECONDS);
   const payload = JSON.parse(req.body.toString("utf8"));
-  return res.json({ received: event, timestamp: payload.timestamp });
+  return res.json({ received: event, event_id: eventId, timestamp: payload.timestamp });
 });
 ```
 
@@ -125,20 +180,66 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
+	"sync"
+	"time"
 )
 
+type replayStore struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}
+
+func (s *replayStore) checkAndMark(eventID string, ttl time.Duration) bool {
+	now := time.Now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, exp := range s.seen {
+		if !now.Before(exp) {
+			delete(s.seen, id)
+		}
+	}
+	if _, exists := s.seen[eventID]; exists {
+		return false
+	}
+	s.seen[eventID] = now.Add(ttl)
+	return true
+}
+
 func webhookHandler(secret string) http.HandlerFunc {
+	replays := &replayStore{seen: make(map[string]time.Time)}
+	const maxSkew = 300 * time.Second
+
 	return func(w http.ResponseWriter, r *http.Request) {
+		timestampRaw := r.Header.Get("X-MixGate-Timestamp")
+		eventID := r.Header.Get("X-MixGate-Event-ID")
+		sig := r.Header.Get("X-MixGate-Signature-256")
+
+		ts, err := strconv.ParseInt(timestampRaw, 10, 64)
+		if err != nil || math.Abs(float64(time.Now().UTC().Unix()-ts)) > maxSkew.Seconds() {
+			http.Error(w, "invalid or stale timestamp", http.StatusUnauthorized)
+			return
+		}
+		if eventID == "" || !replays.checkAndMark(eventID, maxSkew) {
+			http.Error(w, "duplicate event delivery", http.StatusConflict)
+			return
+		}
+
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
 		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(timestampRaw))
+		mac.Write([]byte("."))
+		mac.Write([]byte(eventID))
+		mac.Write([]byte("."))
 		mac.Write(body)
 		expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-		if !hmac.Equal([]byte(expected), []byte(r.Header.Get("X-MixGate-Signature"))) {
+		if !hmac.Equal([]byte(expected), []byte(sig)) {
 			http.Error(w, "invalid signature", http.StatusUnauthorized)
 			return
 		}

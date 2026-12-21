@@ -155,6 +155,15 @@ func RequireAuth(store *database.Store, authMgr *auth.Manager, next http.Handler
 			return
 		}
 
+		expectedVersion := admin.TokenVersion
+		if expectedVersion <= 0 {
+			expectedVersion = 1
+		}
+		if claims.TokenVersion != expectedVersion {
+			writeJSONError(w, http.StatusUnauthorized, "session has been invalidated")
+			return
+		}
+
 		if !admin.Enabled {
 			writeJSONError(w, http.StatusForbidden, "account is disabled")
 			return

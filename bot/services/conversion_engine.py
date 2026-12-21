@@ -1596,14 +1596,10 @@ async def _process_trial_conversions(
         offer_pct = int(checkin_cfg.get("offer_discount_percent") or 10)
         offer_hrs = int(checkin_cfg.get("offer_valid_hours") or 6)
 
-        from config import is_senai_panel_enabled
-        from services.panel_api import xui_get_client_traffic
-        from services.wg_panel_api import wg_get_peer_info_status, wg_is_enabled
-        from services.wg_panel_service import (
-            get_order_wg_config_file,
-            get_order_wg_peer_name,
-            is_wg_panel_order,
-        )
+        from config import is_mixgate_configured
+        from services.panel_api import panel_get_client_traffic
+        pass
+        pass
 
         active_by_uid: Dict[int, List[Tuple[datetime, int, str, dict]]] = {}
         for oid_str, order in list(orders.items()):
@@ -1648,11 +1644,11 @@ async def _process_trial_conversions(
                 state["trial_checkin_sent"][old_oid_str] = "superseded"
                 changed = True
 
-            is_wg_trial = is_wg_panel_order(order)
+            is_wg_trial = False
             email = order.get("email") or ""
             used_mb: Optional[float] = None
             if is_wg_trial:
-                if wg_is_enabled():
+                if False:
                     peer_name = get_order_wg_peer_name(order)
                     cfg_file = get_order_wg_config_file(order)
                     if peer_name:
@@ -1662,9 +1658,9 @@ async def _process_trial_conversions(
                                 used_mb = max(0, int(peer_info.get("used") or 0)) / (1024 * 1024)
                         except Exception as e:
                             logger.debug(f"[trial_checkin] WG traffic check failed for #{oid_str}: {e}")
-            elif email and is_senai_panel_enabled():
+            elif email and is_mixgate_configured():
                 try:
-                    traffic = await xui_get_client_traffic(email)
+                    traffic = await panel_get_client_traffic(email)
                     if isinstance(traffic, dict):
                         up_b = int(traffic.get("up") or 0)
                         down_b = int(traffic.get("down") or 0)

@@ -29,7 +29,7 @@ from aiogram.types import (
 from aiogram.enums import ParseMode
 
 import config as app_config
-from config import SENAI_PANEL_ENABLED, is_senai_panel_enabled
+from config import is_mixgate_configured
 from database import (
     orders,
     READY_PACKAGES,
@@ -130,17 +130,17 @@ def generate_qr_code(data: str, order_id: int):
 
 
 from services.panel_api import (
-    xui_get_inbounds,
-    xui_get_client_links,
-    xui_get_client_info,
-    xui_get_client_traffic,
-    xui_get_client_online_status,
-    xui_get_client_ips,
-    xui_clear_client_ips,
-    xui_get_client_hwids,
-    xui_delete_client_hwid,
-    xui_clear_client_hwids,
-    xui_update_client_fields,
+    panel_get_inbounds,
+    panel_get_client_links,
+    panel_get_client_info,
+    panel_get_client_traffic,
+    panel_get_client_online_status,
+    panel_get_client_ips,
+    panel_clear_client_ips,
+    panel_get_client_hwids,
+    panel_delete_client_hwid,
+    panel_clear_client_hwids,
+    panel_update_client_fields,
     invalidate_panel_caches,
     get_order_admin_ip_cap,
     get_order_admin_hwid_cap,
@@ -220,11 +220,11 @@ async def _get_order_wireguard_clients(order_id: int, force_refresh: bool = Fals
     """Find enabled WireGuard inbounds that contain this order's client."""
     order = orders.get(str(order_id))
     email = get_order_client_email(order) if order else None
-    if not email or not is_senai_panel_enabled():
+    if not email or not is_mixgate_configured():
         return []
 
     matches = []
-    for inbound in await xui_get_inbounds(
+    for inbound in await panel_get_inbounds(
         force_refresh=force_refresh,
         include_disabled=True,
     ):
@@ -365,7 +365,7 @@ def _resolve_inbound_public_host(
     inbound: dict,
     fallback_hosts: Optional[List[str]] = None,
 ) -> Optional[str]:
-    """استخراج هاست/آی‌پی عمومی اینباند با همان اولویت‌بندی shareAddrStrategy در 3X-UI."""
+    """استخراج هاست/آی‌پی عمومی اینباند با همان اولویت‌بندی shareAddrStrategy در MixGate."""
     local_hosts = {"0.0.0.0", "::", "*", "127.0.0.1", "::1", "localhost"}
     strategy = str(inbound.get("shareAddrStrategy", "node") or "node").lower()
     custom_host = inbound.get("shareAddr")
@@ -382,9 +382,9 @@ def _resolve_inbound_public_host(
         candidates.extend(fallback_hosts)
     try:
         panel_host = urlsplit(
-            app_config.SENAI_PANEL_URL
-            if "://" in str(app_config.SENAI_PANEL_URL or "")
-            else f"//{app_config.SENAI_PANEL_URL or ''}"
+            app_config.MIXGATE_URL
+            if "://" in str(app_config.MIXGATE_URL or "")
+            else f"//{app_config.MIXGATE_URL or ''}"
         ).hostname
         if panel_host:
             candidates.append(panel_host)
@@ -415,7 +415,7 @@ async def _find_order_mtproto_proxy_from_inbounds(
 ) -> Optional[str]:
     """فال‌بک استخراج پروکسی MTProto مستقیم از اینباندهای پنل وقتی در links/sub برنگردد."""
     try:
-        inbounds = await xui_get_inbounds(force_refresh=force_refresh, include_disabled=False)
+        inbounds = await panel_get_inbounds(force_refresh=force_refresh, include_disabled=False)
     except Exception as e:
         logger.debug(f"Failed fetching inbounds for MTProto proxy lookup: {e}")
         return None
@@ -498,8 +498,8 @@ async def _get_cached_config_links(order_id: int, force_refresh: bool = False):
     email = get_order_client_email(order)
     links = []
 
-    if email and is_senai_panel_enabled():
-        raw_links = await xui_get_client_links(email)
+    if email and is_mixgate_configured():
+        raw_links = await panel_get_client_links(email)
         if raw_links:
             for link in raw_links:
                 if isinstance(link, str) and (
@@ -517,7 +517,7 @@ async def _get_cached_config_links(order_id: int, force_refresh: bool = False):
                     build_wireguard_config(
                         wireguard["inbound"],
                         wireguard["client"],
-                        app_config.SENAI_PANEL_URL,
+                        app_config.MIXGATE_URL,
                         fallback_hosts=wg_fallbacks,
                     )
                 )
@@ -542,7 +542,7 @@ async def _get_cached_config_links(order_id: int, force_refresh: bool = False):
                     links.append(norm_proxy)
                 break
 
-    if not any(_is_telegram_proxy(l) for l in links) and email and is_senai_panel_enabled():
+    if not any(_is_telegram_proxy(l) for l in links) and email and is_mixgate_configured():
         inbound_proxy = await _find_order_mtproto_proxy_from_inbounds(
             order, email, existing_links=links, force_refresh=force_refresh
         )
@@ -580,8 +580,8 @@ def get_config_view_keyboard(
 
     can_show_advanced = False
     if show_advanced and order and order.get("status") in ("approved", "inactive") and order.get("email"):
-        from services.wg_panel_service import is_wg_panel_order as _is_wg_kb
-        can_show_advanced = not _is_wg_kb(order)
+        pass
+        can_show_advanced = not False
 
     buttons = []
 
@@ -823,8 +823,8 @@ async def show_platform_guide(callback: CallbackQuery, platform: str):
         )
         return
 
-    from services.wg_panel_service import is_wg_panel_order, wg_get_platform_guide_content
-    if is_wg_panel_order(order):
+    pass
+    if False:
         wg_text, wg_kb = wg_get_platform_guide_content(order_id, platform, lang)
         try:
             await callback.message.delete()
@@ -1001,8 +1001,8 @@ async def send_config_with_qr_option(
         initial_orders.add(order_id)
 
     order = orders.get(str(order_id))
-    from services.wg_panel_service import is_wg_panel_order, wg_deliver_config
-    if order and is_wg_panel_order(order):
+    pass
+    if order and False:
         await wg_deliver_config(bot, chat_id, order_id, lang=lang, premium_emoji_fn=premium_emoji)
         return
     is_test = _is_test_order(order)
@@ -1010,12 +1010,12 @@ async def send_config_with_qr_option(
 
     # ─── دریافت اطلاعات ترافیک از پنل ───
     traffic_info = ""
-    if email and is_senai_panel_enabled():
+    if email and is_mixgate_configured():
         try:
-            client_info = await xui_get_client_info(email)
+            client_info = await panel_get_client_info(email)
             if client_info:
-                traffic_data = await xui_get_client_traffic(email)
-                online_status = await xui_get_client_online_status(email, traffic_data)
+                traffic_data = await panel_get_client_traffic(email)
+                online_status = await panel_get_client_online_status(email, traffic_data)
                 traffic_info = format_traffic_info(client_info, traffic_data, lang, online_status=online_status)
         except Exception as e:
             logger.error(f"Error fetching traffic for caption: {e}")
@@ -1097,14 +1097,8 @@ async def _render_single_config_text(
         "config_link": config_link,
     }
 
-    from services.wg_panel_service import (
-        is_wg_panel_order,
-        wg_build_config_view_keyboard,
-        wg_build_specs_caption,
-        wg_ensure_conf_text,
-        wg_fetch_order_models,
-    )
-    if is_wg_panel_order(order):
+    pass
+    if False:
         await _delete_downloaded_files(user_id, callback.message.chat.id)
         _, wg_models = await asyncio.gather(
             wg_ensure_conf_text(order_id, order=order, force_refresh=True),
@@ -1152,12 +1146,12 @@ async def _render_single_config_text(
 
     traffic_info = ""
     email = get_order_client_email(order)
-    if email and is_senai_panel_enabled():
+    if email and is_mixgate_configured():
         try:
-            client_info = await xui_get_client_info(email)
+            client_info = await panel_get_client_info(email)
             if client_info:
-                traffic_data = await xui_get_client_traffic(email)
-                online_status = await xui_get_client_online_status(email, traffic_data)
+                traffic_data = await panel_get_client_traffic(email)
+                online_status = await panel_get_client_online_status(email, traffic_data)
                 traffic_info = format_traffic_info(client_info, traffic_data, lang, online_status=online_status)
         except Exception as e:
             logger.error(f"Error retrieving traffic information for config view: {e}")
@@ -1236,8 +1230,8 @@ async def platform_back_to_config(callback: CallbackQuery):
         return
 
     is_initial_delivery = order_id in (user_states.get(callback.from_user.id, {}).get("initial_delivery_orders") or ())
-    from services.wg_panel_service import is_wg_panel_order as _is_wg_back
-    if show_qr and not _is_wg_back(order):
+    pass
+    if show_qr and not False:
         try:
             await callback.message.delete()
         except Exception as e:
@@ -1267,12 +1261,8 @@ async def _render_config_page(callback: CallbackQuery, order_id: int, page: int 
         await callback.answer(t('config_not_found_3169491e56', lang), show_alert=True)
         return
 
-    from services.wg_panel_service import (
-        is_wg_panel_order,
-        wg_build_config_text_keyboard,
-        wg_ensure_conf_text,
-    )
-    if is_wg_panel_order(order):
+    pass
+    if False:
         conf_text = await wg_ensure_conf_text(order_id, order=order, force_refresh=True)
         if not conf_text:
             await callback.answer(t('wireguard_config_not_found_f_fba79541b5', lang), show_alert=True)
@@ -1479,8 +1469,8 @@ async def copy_all_links_file(callback: CallbackQuery):
         await callback.answer(t('config_not_found_3169491e56', lang), show_alert=True)
         return
 
-    from services.wg_panel_service import is_wg_panel_order, wg_send_conf_document
-    if is_wg_panel_order(order):
+    pass
+    if False:
         sent = await wg_send_conf_document(bot, callback.message.chat.id, order_id, order, lang=lang)
         if not sent:
             await callback.answer(t('wireguard_config_not_found_f_fba79541b5', lang), show_alert=True)
@@ -1601,9 +1591,9 @@ async def show_wireguard_config(callback: CallbackQuery):
     lang = get_user(user_id).get("lang", "fa")
     order_id = int(callback.data.split("_")[2])
     order = orders.get(str(order_id))
-    from services.wg_panel_service import is_wg_panel_order, wg_ensure_conf_text
+    pass
 
-    if order and order.get("user_id") == user_id and is_wg_panel_order(order):
+    if order and order.get("user_id") == user_id and False:
         config_text = await wg_ensure_conf_text(order_id, order=order, force_refresh=True)
         if not config_text:
             await callback.answer(t('wireguard_config_not_found_f_fba79541b5', lang), show_alert=True)
@@ -1624,7 +1614,7 @@ async def show_wireguard_config(callback: CallbackQuery):
             config_text = build_wireguard_config(
                 wireguard["inbound"],
                 wireguard["client"],
-                app_config.SENAI_PANEL_URL,
+                app_config.MIXGATE_URL,
                 fallback_hosts=wg_fallbacks,
             )
         except (TypeError, ValueError) as error:
@@ -1699,8 +1689,8 @@ async def send_wireguard_config_file(callback: CallbackQuery):
     lang = get_user(user_id).get("lang", "fa")
     order_id = int(callback.data.split("_")[2])
     order = orders.get(str(order_id))
-    from services.wg_panel_service import is_wg_panel_order, wg_send_conf_document
-    if order and order.get("user_id") == user_id and is_wg_panel_order(order):
+    pass
+    if order and order.get("user_id") == user_id and False:
         sent_msg = await wg_send_conf_document(
             get_bot(),
             callback.message.chat.id,
@@ -1732,7 +1722,7 @@ async def send_wireguard_config_file(callback: CallbackQuery):
         config_text = build_wireguard_config(
             wireguard["inbound"],
             wireguard["client"],
-            app_config.SENAI_PANEL_URL,
+            app_config.MIXGATE_URL,
             fallback_hosts=wg_fallbacks,
         )
     except (TypeError, ValueError) as error:
@@ -1883,8 +1873,8 @@ async def show_subscription_qr(callback: CallbackQuery):
         await callback.answer(t('config_not_found_3169491e56', lang), show_alert=True)
         return
 
-    from services.wg_panel_service import is_wg_panel_order, wg_send_qr_card
-    if is_wg_panel_order(order):
+    pass
+    if False:
         if log_system:
             asyncio.create_task(log_system.log_config_view(user_id, order_id, "WireGuard QR"))
         try:
@@ -2116,8 +2106,8 @@ async def my_configs(callback: CallbackQuery):
         status = order.get('status', 'approved')
         is_active = (status == 'approved')
 
-        from services.wg_panel_service import is_wg_panel_order, wg_fetch_my_configs_entry
-        if is_wg_panel_order(order):
+        pass
+        if False:
             return await wg_fetch_my_configs_entry(
                 order,
                 lang=lang,
@@ -2132,9 +2122,9 @@ async def my_configs(callback: CallbackQuery):
         panel_is_active = None
         is_unlimited = (volume_gb == 0)
 
-        if email and is_senai_panel_enabled() and is_active:
+        if email and is_mixgate_configured() and is_active:
             try:
-                client_info = await xui_get_client_info(email)
+                client_info = await panel_get_client_info(email)
                 if client_info:
                     panel_is_active = client_info.get('enable', True)
                     total_bytes = client_info.get('totalGB', 0)
@@ -2147,7 +2137,7 @@ async def my_configs(callback: CallbackQuery):
                         is_unlimited = True
 
                     if not is_unlimited:
-                        traffic = await xui_get_client_traffic(email)
+                        traffic = await panel_get_client_traffic(email)
                         up = (traffic.get('up', 0) if traffic else 0) / (1024 ** 3)
                         down = (traffic.get('down', 0) if traffic else 0) / (1024 ** 3)
                         used = up + down
@@ -2300,8 +2290,8 @@ async def _render_all_configs_page(callback: CallbackQuery, page: int = 0):
     link_emoji = premium_emoji('link', '🔗')
 
     async def fetch_traffic_one(c: dict) -> str:
-        from services.wg_panel_service import is_wg_panel_order, wg_fetch_order_models
-        if is_wg_panel_order(c):
+        pass
+        if False:
             try:
                 wg_client, wg_traffic, _ = await wg_fetch_order_models(c)
                 if wg_client:
@@ -2310,12 +2300,12 @@ async def _render_all_configs_page(callback: CallbackQuery, page: int = 0):
                 logger.debug(f"Error fetching WG traffic for #{c.get('order_id')}: {e}")
             return ""
         email = get_order_client_email(c)
-        if email and is_senai_panel_enabled():
+        if email and is_mixgate_configured():
             try:
-                client_info = await xui_get_client_info(email)
+                client_info = await panel_get_client_info(email)
                 if client_info:
-                    traffic_data = await xui_get_client_traffic(email)
-                    online_status = await xui_get_client_online_status(email, traffic_data)
+                    traffic_data = await panel_get_client_traffic(email)
+                    online_status = await panel_get_client_online_status(email, traffic_data)
                     return format_traffic_info(client_info, traffic_data, lang, online_status=online_status)
             except Exception as e:
                 logger.debug(f"Error fetching traffic for {email}: {e}")
@@ -2357,8 +2347,8 @@ async def _render_all_configs_page(callback: CallbackQuery, page: int = 0):
             v = f"{volume:.1f}".rstrip('0').rstrip('.')
             volume_display = f"{v} گیگ" if lang == "fa" else f"{v} GB"
 
-        from services.wg_panel_service import is_wg_panel_order
-        if is_wg_panel_order(c):
+        pass
+        if False:
             wg_hint = (
                 f"🔴 <i>برای دریافت فایل و کد WireGuard از «کانفیگ‌های من» وارد سرویس #{c.get('order_id')} شوید.</i>"
                 if lang == "fa"
@@ -2563,13 +2553,13 @@ async def _validate_user_advanced_order(
         await callback.answer(t('config_not_found_3169491e56', lang), show_alert=True)
         return None
 
-    from services.wg_panel_service import is_wg_panel_order
-    if is_wg_panel_order(order):
+    pass
+    if False:
         await callback.answer(t('i18n_operation_unavailable', lang), show_alert=True)
         return None
 
     email = get_order_client_email(order)
-    if not email or not is_senai_panel_enabled():
+    if not email or not is_mixgate_configured():
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
         return None
     return order, email
@@ -2596,7 +2586,7 @@ async def _render_advanced_settings_menu(
         return
     order, email = validated
 
-    client_info = await xui_get_client_info(email)
+    client_info = await panel_get_client_info(email)
     if not client_info:
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
         return
@@ -2692,7 +2682,7 @@ async def _render_advanced_ips_screen(
         return False
     order, email = validated
 
-    client_info = await xui_get_client_info(email)
+    client_info = await panel_get_client_info(email)
     if not client_info:
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
         return False
@@ -2704,7 +2694,7 @@ async def _render_advanced_ips_screen(
     admin_max_ip, _ = _sync_order_admin_caps(order, client_info)
     is_multiuser = _is_order_multiuser(order, client_info)
     current_ip = int(client_info.get("limitIp") or 0)
-    ips = await xui_get_client_ips(email)
+    ips = await panel_get_client_ips(email)
     _, remaining_resets = _get_user_reset_quota(order)
 
     if ips is None:
@@ -2800,7 +2790,7 @@ async def _render_advanced_hwids_screen(
         return False
     order, email = validated
 
-    client_info = await xui_get_client_info(email)
+    client_info = await panel_get_client_info(email)
     if not client_info:
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
         return False
@@ -2812,7 +2802,7 @@ async def _render_advanced_hwids_screen(
     admin_max_ip, admin_max_hwid = _sync_order_admin_caps(order, client_info)
     is_multiuser = _is_order_multiuser(order, client_info)
     current_hwid_limit = int(client_info.get("limitHwid") or 0)
-    hwids = await xui_get_client_hwids(email)
+    hwids = await panel_get_client_hwids(email)
     _, remaining_resets = _get_user_reset_quota(order)
 
     if hwids is None:
@@ -2960,14 +2950,14 @@ async def cfg_adv_toggle_handler(callback: CallbackQuery):
         return
     order, email = validated
 
-    client_info = await xui_get_client_info(email)
+    client_info = await panel_get_client_info(email)
     if not client_info:
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
         return
 
     panel_enabled = bool(client_info.get("enable", True))
     if panel_enabled:
-        ok, err = await xui_update_client_fields(email, {"enable": False})
+        ok, err = await panel_update_client_fields(email, {"enable": False})
         if not ok:
             await callback.answer(f"❌ {err}" if err else t('i18n_system_error', lang), show_alert=True)
             return
@@ -2985,7 +2975,7 @@ async def cfg_adv_toggle_handler(callback: CallbackQuery):
         await callback.answer(t('cfg_adv_toggle_blocked', lang), show_alert=True)
         return
 
-    traffic_data = await xui_get_client_traffic(email)
+    traffic_data = await panel_get_client_traffic(email)
     expiry_ms = int((traffic_data or {}).get("expiryTime") or client_info.get("expiryTime") or 0)
     if expiry_ms > 0 and expiry_ms <= int(datetime.now().timestamp() * 1000):
         await callback.answer(t('cfg_adv_toggle_expired', lang), show_alert=True)
@@ -2998,7 +2988,7 @@ async def cfg_adv_toggle_handler(callback: CallbackQuery):
             await callback.answer(t('cfg_adv_toggle_quota_ended', lang), show_alert=True)
             return
 
-    ok, err = await xui_update_client_fields(email, {"enable": True})
+    ok, err = await panel_update_client_fields(email, {"enable": True})
     if not ok:
         await callback.answer(f"❌ {err}" if err else t('i18n_system_error', lang), show_alert=True)
         return
@@ -3038,7 +3028,7 @@ async def cfg_ip_limit_set_handler(callback: CallbackQuery):
         return
     order, email = validated
 
-    client_info = await xui_get_client_info(email)
+    client_info = await panel_get_client_info(email)
     if not client_info:
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
         return
@@ -3051,7 +3041,7 @@ async def cfg_ip_limit_set_handler(callback: CallbackQuery):
         await callback.answer(t('i18n_invalid_data_format', lang), show_alert=True)
         return
 
-    ok, err = await xui_update_client_fields(email, {"limitIp": chosen_val})
+    ok, err = await panel_update_client_fields(email, {"limitIp": chosen_val})
     if not ok:
         await callback.answer(f"❌ {err}" if err else t('i18n_system_error', lang), show_alert=True)
         return
@@ -3080,7 +3070,7 @@ async def cfg_ip_clear_handler(callback: CallbackQuery):
         return
     order, email = validated
 
-    client_info = await xui_get_client_info(email)
+    client_info = await panel_get_client_info(email)
     if _is_order_unlimited(order, client_info):
         await callback.answer(t('cfg_adv_not_allowed_unlimited', lang), show_alert=True)
         return
@@ -3093,7 +3083,7 @@ async def cfg_ip_clear_handler(callback: CallbackQuery):
         )
         return
 
-    ok = await xui_clear_client_ips(email)
+    ok = await panel_clear_client_ips(email)
     if not ok:
         await callback.answer(t('cfg_adv_ip_clear_failed', lang), show_alert=True)
         return
@@ -3133,7 +3123,7 @@ async def cfg_hwid_delete_handler(callback: CallbackQuery):
         return
     order, email = validated
 
-    client_info = await xui_get_client_info(email)
+    client_info = await panel_get_client_info(email)
     if _is_order_unlimited(order, client_info):
         await callback.answer(t('cfg_adv_not_allowed_unlimited', lang), show_alert=True)
         return
@@ -3146,7 +3136,7 @@ async def cfg_hwid_delete_handler(callback: CallbackQuery):
         )
         return
 
-    ok = await xui_delete_client_hwid(email, hwid_id)
+    ok = await panel_delete_client_hwid(email, hwid_id)
     if not ok:
         await callback.answer(t('cfg_adv_hwid_unsupported', lang), show_alert=True)
         return
@@ -3172,7 +3162,7 @@ async def cfg_hwid_clear_handler(callback: CallbackQuery):
         return
     order, email = validated
 
-    client_info = await xui_get_client_info(email)
+    client_info = await panel_get_client_info(email)
     if _is_order_unlimited(order, client_info):
         await callback.answer(t('cfg_adv_not_allowed_unlimited', lang), show_alert=True)
         return
@@ -3185,7 +3175,7 @@ async def cfg_hwid_clear_handler(callback: CallbackQuery):
         )
         return
 
-    ok = await xui_clear_client_hwids(email)
+    ok = await panel_clear_client_hwids(email)
     if not ok:
         await callback.answer(t('cfg_adv_hwid_unsupported', lang), show_alert=True)
         return
@@ -3213,7 +3203,7 @@ async def cfg_hwid_limit_set_handler(callback: CallbackQuery):
         return
     order, email = validated
 
-    client_info = await xui_get_client_info(email)
+    client_info = await panel_get_client_info(email)
     if not client_info:
         await callback.answer(t('i18n_info_unavailable', lang), show_alert=True)
         return
@@ -3228,7 +3218,7 @@ async def cfg_hwid_limit_set_handler(callback: CallbackQuery):
         await callback.answer(t('i18n_invalid_data_format', lang), show_alert=True)
         return
 
-    ok, err = await xui_update_client_fields(email, {"limitHwid": chosen_val})
+    ok, err = await panel_update_client_fields(email, {"limitHwid": chosen_val})
     if not ok:
         await callback.answer(f"❌ {err}" if err else t('i18n_system_error', lang), show_alert=True)
         return

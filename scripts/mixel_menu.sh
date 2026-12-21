@@ -79,11 +79,21 @@ option_update_sync() {
 
   asset="mixel-linux-${arch}"
   log_info "Syncing mixel with Master version (${target_ver})..."
-  curl -fsSL "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
   curl -fsSL "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
+  if [[ ! -s "${tmp_dir}/checksums.txt" ]]; then
+    log_err "Failed to download non-empty checksums.txt."
+    return 1
+  fi
+  curl -fsSL "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
 
   log_info "Verifying SHA-256 checksum..."
-  (cd "${tmp_dir}" && grep " ${asset}$" checksums.txt | sha256sum -c -)
+  local asset_line
+  asset_line="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?${asset}$" "${tmp_dir}/checksums.txt" | head -n 1 || true)"
+  if [[ -z "${asset_line}" ]]; then
+    log_err "Checksum missing for ${asset} in checksums.txt."
+    return 1
+  fi
+  (cd "${tmp_dir}" && printf '%s\n' "${asset_line}" | sha256sum -c -)
 
   backup_bin="${BIN_PATH}.bak"
   if [[ -f "${BIN_PATH}" ]]; then
@@ -93,9 +103,15 @@ option_update_sync() {
   install -m 0755 "${tmp_dir}/${asset}" "${BIN_PATH}.new"
   mv -f "${BIN_PATH}.new" "${BIN_PATH}"
 
-  if curl -fsSL "${base_url}/mixel_menu.sh" -o "${tmp_dir}/mixel_menu.sh"; then
-    install -m 0755 "${tmp_dir}/mixel_menu.sh" "${CLI_PATH}"
+  curl -fsSL "${base_url}/mixel_menu.sh" -o "${tmp_dir}/mixel_menu.sh"
+  local menu_line
+  menu_line="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?mixel_menu\.sh$" "${tmp_dir}/checksums.txt" | head -n 1 || true)"
+  if [[ -z "${menu_line}" ]]; then
+    log_err "Checksum missing for mixel_menu.sh in checksums.txt."
+    return 1
   fi
+  (cd "${tmp_dir}" && printf '%s\n' "${menu_line}" | sha256sum -c -)
+  install -m 0755 "${tmp_dir}/mixel_menu.sh" "${CLI_PATH}"
 
   if ! systemctl restart "${SERVICE_NAME}"; then
     log_err "Failed to restart ${SERVICE_NAME}; rolling back..."

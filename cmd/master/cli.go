@@ -355,6 +355,11 @@ func cliResetAdmin(cfg *config.Config, args []string, stdout io.Writer) error {
 		if err := store.UpdateAdminTOTP(ctx, super.ID, "", false); err != nil {
 			return fmt.Errorf("reset 2fa: %w", err)
 		}
+		if newPass == "" {
+			if err := store.BumpAdminTokenVersion(ctx, super.ID); err != nil {
+				return fmt.Errorf("invalidate super-admin sessions: %w", err)
+			}
+		}
 	}
 	if *clearBans {
 		_ = store.SetSetting(ctx, "rate_limit_cleared_at", time.Now().UTC().Format(time.RFC3339), false)

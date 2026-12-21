@@ -85,6 +85,9 @@ func run() error {
 		return fmt.Errorf("bootstrap super admin: %w", err)
 	}
 
+	if cfg.SecureCookiesMode == "false" {
+		log.Printf("SECURITY WARNING: MIXGATE_SECURE_COOKIES=false allows non-Secure session cookies over HTTP; configure HTTPS/TLS with a domain for production deployments")
+	}
 	authMgr, err := auth.NewManager(jwtSecret, 24*time.Hour, cfg.SecureCookies)
 	if err != nil {
 		return fmt.Errorf("init auth manager: %w", err)
@@ -182,7 +185,10 @@ func run() error {
 				errCh <- fmt.Errorf("panel listen: %w", lnErr)
 				return
 			}
-			serveErr = panelHTTP.Serve(tlsmgr.NewHTTPSRedirectListener(ln, activeTLS))
+			serveErr = panelHTTP.Serve(tlsmgr.NewHTTPSRedirectListener(ln, activeTLS, tlsmgr.RedirectConfig{
+				CanonicalHost: cfg.PanelDomain,
+				AllowedHosts:  []string{cfg.PanelDomain, cfg.SubDomain, cfg.PublicIP},
+			}))
 		} else {
 			serveErr = panelHTTP.ListenAndServe()
 		}

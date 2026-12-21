@@ -66,7 +66,7 @@ async def send_config_with_qr_option(*args, **kwargs):
     from routers.configs_view import send_config_with_qr_option as _send
     return await _send(*args, **kwargs)
 from services.panel_api import (
-    xui_create_client_with_inbound,
+    panel_create_client,
     get_user_inbound,
     get_inbound_display_names,
 )
@@ -153,7 +153,7 @@ def create_order(*args, **kwargs):
 
 
 
-from services.panel_api import xui_get_inbounds
+from services.panel_api import panel_get_inbounds
 
 
 async def get_user_info_from_telegram(user_id: int, force_refresh: bool = False) -> dict:
@@ -394,7 +394,7 @@ async def show_inbound_manager(
     
     lang = get_user(admin_id).get('lang', 'fa')
     
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     active_inbounds = [i for i in inbounds if i.get('enable', True)]
     
     if not active_inbounds:
@@ -538,7 +538,7 @@ async def inbound_selectall(callback: CallbackQuery, callback_data: Optional[Inb
     temp_key = f"{prefix}_{callback.from_user.id}"
     lang = get_user(callback.from_user.id).get('lang', 'fa')
 
-    inbounds = await xui_get_inbounds(force_refresh=True)
+    inbounds = await panel_get_inbounds(force_refresh=True)
     active_inbounds = [i for i in inbounds if i.get('enable', True)]
     all_ids = [int(i.get('id')) for i in active_inbounds if i.get('id') is not None]
 
@@ -2400,7 +2400,7 @@ async def get_test_service(callback: CallbackQuery):
         user_info = get_user(user_id)
         user_name = user_info.get('name', f'کاربر_{user_id}')
         
-        sub_link = await xui_create_client_with_inbound(
+        sub_link = await panel_create_client(
             email,
             volume_gb,
             days,

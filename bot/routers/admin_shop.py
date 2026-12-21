@@ -131,9 +131,9 @@ def save_blacklist() -> bool:
 
 
 from services.panel_api import (
-    xui_get_inbounds,
-    xui_get_client_info,
-    xui_get_client_traffic,
+    panel_get_inbounds,
+    panel_get_client_info,
+    panel_get_client_traffic,
     _decode_inbound_settings,
 )
 
@@ -812,7 +812,7 @@ async def admin_inbounds_list(callback: CallbackQuery):
     
     await _safe_edit_inbounds_msg(callback, t('i18n_loading_inbounds', lang), InlineKeyboardMarkup(inline_keyboard=[]))
 
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     default_ids = [int(x) for x in (configs_pool.get('default_inbound_ids') or []) if str(x).lstrip('-').isdigit()]
     
     if not inbounds:
@@ -914,7 +914,7 @@ async def admin_inbound_detail(callback: CallbackQuery):
         await callback.answer(t('i18n_no_valid_inbound_found_bang', lang), show_alert=True)
         return
     
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     inbound = None
     for i in inbounds:
         if i.get('id') == inbound_id:
@@ -1002,7 +1002,7 @@ async def admin_inbound_detail(callback: CallbackQuery):
 async def _render_single_inbound_categories(callback: CallbackQuery, inbound_id: int) -> None:
     """نمایش صفحه ۱-کلیکی افزودن/حذف یک اینباند در تمام دسته‌بندی‌ها"""
     lang = get_user(callback.from_user.id).get('lang', 'fa')
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     inbound = next((i for i in inbounds if i.get('id') == inbound_id), None)
     if not inbound:
         await safe_answer(callback, t('i18n_inbound_not_found', lang), alert=True)
@@ -1219,7 +1219,7 @@ async def _render_bulk_step_inbounds(callback: CallbackQuery) -> None:
     state = _get_bulk_assign_state(admin_id)
     sel_ibs = set(state["inbound_ids"])
 
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     if not inbounds:
         await safe_answer(callback, t('i18n_no_inbounds_found', lang), alert=True)
         return
@@ -1286,7 +1286,7 @@ async def _render_bulk_step_categories(callback: CallbackQuery) -> None:
     sel_ibs = state["inbound_ids"]
     sel_cats = set(state["category_ids"])
 
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     ib_lookup = {ib.get('id'): ib for ib in inbounds}
     selected_lines = []
     for ib_id in sel_ibs[:10]:
@@ -1450,7 +1450,7 @@ async def admin_ib_bulk_toggle_ib(callback: CallbackQuery):
 @router.callback_query(F.data == "admin_ib_bulk_all_ib")
 @admin_only
 async def admin_ib_bulk_all_ib(callback: CallbackQuery):
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     active_ids = [int(i['id']) for i in inbounds if i.get('enable', True) and i.get('id') is not None]
     state = _get_bulk_assign_state(callback.from_user.id)
     state["inbound_ids"] = active_ids
@@ -1590,7 +1590,7 @@ async def admin_inbound_clients(callback: CallbackQuery):
         return
 
     await callback.message.edit_text(t('i18n_loading_info', lang))
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     inbound = None
     for i in inbounds:
         if i.get('id') == inbound_id:
@@ -1745,7 +1745,7 @@ async def admin_inbound_set_default(callback: CallbackQuery):
     
 async def show_inbound_detail(message: types.Message, inbound_id: int, lang: str = "fa"):
     """نمایش جزئیات یک اینباند با استفاده از Message به جای CallbackQuery"""
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     inbound = None
     for i in inbounds:
         if i.get('id') == inbound_id:
@@ -1777,7 +1777,7 @@ async def admin_client_detail(callback: CallbackQuery):
     lang = get_user(callback.from_user.id).get('lang', 'fa')
 
     await callback.message.edit_text(t('i18n_loading_client_info', lang))
-    client = await xui_get_client_info(email)
+    client = await panel_get_client_info(email)
     
     if not client:
         text = t('client_not_found_it_may_have_985403b186', lang, fa_parts=lambda: (f'{email}',), en_parts=lambda: (f'{email}',))
@@ -1789,7 +1789,7 @@ async def admin_client_detail(callback: CallbackQuery):
         
         await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
         return
-    traffic = await xui_get_client_traffic(email)
+    traffic = await panel_get_client_traffic(email)
     total_gb = client.get('totalGB', 0) / (1024**3) if client.get('totalGB') else 0
     enable = client.get('enable', True)
     expiry_time = client.get('expiryTime', 0)
@@ -1831,7 +1831,7 @@ async def admin_inbound_default_setting(callback: CallbackQuery):
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     
-    inbounds = await xui_get_inbounds()
+    inbounds = await panel_get_inbounds()
     
     if not inbounds:
         await callback.answer(t('i18n_no_inbounds_found', lang), show_alert=True)
@@ -1985,7 +1985,7 @@ async def admin_inbound_select_all_defaults(callback: CallbackQuery):
     
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     
-    inbounds = await xui_get_inbounds(force_refresh=True)
+    inbounds = await panel_get_inbounds(force_refresh=True)
     active_inbounds = [i for i in inbounds if i.get('enable', True)]
     all_ids = [int(i.get('id')) for i in active_inbounds if i.get('id') is not None]
     

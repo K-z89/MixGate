@@ -5,6 +5,7 @@ from typing import Any, Callable, Optional, TypeVar, cast
 
 from aiogram.types import CallbackQuery
 
+from config import is_admin_user
 from user_manager import get_admin_id_int
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -32,7 +33,8 @@ def admin_only(
         @wraps(handler)
         async def wrapper(callback: CallbackQuery, *args: Any, **kwargs: Any) -> Any:
             user = getattr(callback, "from_user", None)
-            if not user or user.id != get_admin_id():
+            expected_id = get_admin_id()
+            if not user or not (is_admin_user(user.id) or (expected_id > 0 and user.id == expected_id)):
                 if on_denied is not None:
                     on_denied(callback)
                 if not answer_on_denied:

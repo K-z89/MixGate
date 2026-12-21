@@ -6,7 +6,7 @@ Features:
 - Transactional, ACID-compliant SQLite storage for traffic snapshots & daily aggregations.
 - Service-level granularity (per unique client/email/uuid, supporting multi-config orders).
 - Strict midnight-crossing handling with time-weighted allocation across calendar days.
-- Sanaei counter reset detection: avoids negative usage, records reset events, resets baseline.
+- MixGate counter reset detection: avoids negative usage, records reset events, resets baseline.
 - On-demand live snapshot recording with duplicate/spam debouncing.
 - Counter-baseline recovery that avoids mutating cumulative panel snapshots.
 - Daily collection-coverage tracking so missing samples are not mistaken for zero usage.
@@ -528,7 +528,7 @@ class DailyUsageStore:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """, (
                     service_id, now, baseline_up, baseline_down, baseline_total,
-                    up_bytes, down_bytes, total_bytes, "Counter reset detected in Sanaei panel", now_str
+                    up_bytes, down_bytes, total_bytes, "Counter reset detected in MixGate panel", now_str
                 ))
                 logger.warning(
                     "Counter reset recorded for %s: previous=%d, new=%d",
@@ -1297,8 +1297,8 @@ async def fetch_client_total_traffic(
     get_client_traffic_func=None
 ) -> Optional[Dict[str, int]]:
     """
-    دریافت ترافیک دقیق کلاینت از پنل 3X-UI.
-    در 3X-UI، جدول client_traffics برای هر ایمیل سراسری و یکتا است.
+    دریافت ترافیک دقیق کلاینت از پنل MixGate.
+    در MixGate، جدول client_traffics برای هر ایمیل سراسری و یکتا است.
     این تابع تضمین می‌کند هم تسک پس‌زمینه و هم درخواست لحظه‌ای کاربر،
     دقیقاً از داده همسان استفاده کنند و ترافیک در صورت وجود در چند اینباند ضرب نشود.
     """
@@ -1308,7 +1308,7 @@ async def fetch_client_total_traffic(
     email_str = str(email).strip()
 
     # ۱. اولویت اول: استعلام مستقیم از API ترافیک تک کلاینت (/panel/api/clients/traffic/{email})
-    # این متد منبع اصلی و معتبر داده در 3X-UI است و مقدار واقعی سراسری را بدون ضرب اینباندی برمی‌گرداند.
+    # این متد منبع اصلی و معتبر داده در MixGate است و مقدار واقعی سراسری را بدون ضرب اینباندی برمی‌گرداند.
     if get_client_traffic_func:
         try:
             live_traff = await get_client_traffic_func(email_str)
@@ -1382,7 +1382,7 @@ async def fetch_client_total_traffic(
 
 class DailyUsageCollector:
     """
-    تسک پس‌زمینه جمع‌آوری دوره‌ای ترافیک از پنل Sanaei
+    تسک پس‌زمینه جمع‌آوری دوره‌ای ترافیک از پنل MixGate
     با استفاده از یک درخواست بهینه به inbounds
     """
 
@@ -1532,7 +1532,7 @@ class DailyUsageCollector:
                         self._missing_client_cache.pop(email_str, None)
                         self._missing_cache_warned.discard(email_str)
 
-                        # در 3X-UI هر ایمیل رکورد یکتا در client_traffics دارد.
+                        # در MixGate هر ایمیل رکورد یکتا در client_traffics دارد.
                         # اگر کلاینت در چند اینباند عضو باشد، نباید ترافیک آن ضرب شود.
                         if email_str not in client_traffics:
                             client_traffics[email_str] = {'up': up, 'down': down}
@@ -1540,24 +1540,19 @@ class DailyUsageCollector:
                             client_traffics[email_str]['up'] = max(client_traffics[email_str]['up'], up)
                             client_traffics[email_str]['down'] = max(client_traffics[email_str]['down'], down)
 
-            # جمع‌آوری مصرف کلاینت‌های پنل دوم (وایرگارد Azumi) به صورت ایزوله
+            # جمع‌آوری مصرف کلاینت‌های پنل دوم (وایرگارد MixGate) به صورت ایزوله
             try:
                 from database import orders as _all_orders
-                from services.wg_panel_api import wg_get_all_peers, wg_is_enabled as _wg_is_enabled
-                from services.wg_panel_service import (
-                    get_order_wg_config_file,
-                    get_order_wg_peer_name,
-                    is_wg_panel_order,
-                    wg_peer_to_xui_models,
-                )
-                if _wg_is_enabled():
+                pass
+                pass
+                if False:
                     wg_cfgs_needed = set()
                     wg_approved_peers = set()
                     for _o in list(_all_orders.values()):
                         if (
                             isinstance(_o, dict)
                             and _o.get("status") == "approved"
-                            and is_wg_panel_order(_o)
+                            and False
                         ):
                             _pname = get_order_wg_peer_name(_o)
                             if _pname and _pname in approved_emails:

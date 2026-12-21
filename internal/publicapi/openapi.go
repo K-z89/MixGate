@@ -95,21 +95,21 @@ func BuildOpenAPISpec() map[string]any {
 						"name":        "X-MixGate-Event-ID",
 						"in":          "header",
 						"required":    true,
-						"description": "Unique UUIDv4 event delivery identifier for replay protection",
+						"description": "Unique UUIDv4 event delivery identifier; store seen IDs in a TTL replay cache (>= 300s) and reject duplicates",
 						"schema":      map[string]any{"type": "string", "format": "uuid"},
 					},
 					{
 						"name":        "X-MixGate-Timestamp",
 						"in":          "header",
 						"required":    true,
-						"description": "Unix timestamp in seconds when the webhook was signed",
+						"description": "Unix timestamp in seconds when the webhook was signed; reject deliveries where abs(now - timestamp) > 300",
 						"schema":      map[string]any{"type": "string", "example": "1735689600"},
 					},
 					{
 						"name":        "X-MixGate-Signature-256",
 						"in":          "header",
 						"required":    true,
-						"description": "Replay-protected HMAC-SHA256 signature over '<timestamp>.<event_id>.<raw_body>' formatted as sha256=<hex>",
+						"description": "Replay-protected HMAC-SHA256 signature over '<timestamp>.<event_id>.<raw_body>' formatted as sha256=<hex>; compare in constant time",
 						"schema":      map[string]any{"type": "string", "example": "sha256=8f4b2e..."},
 					},
 					{
@@ -635,6 +635,19 @@ func BuildOpenAPISpec() map[string]any {
 					}),
 				},
 			},
+			"/api/v1/groups": map[string]any{
+				"get": map[string]any{
+					"tags":        []string{"Public Bot API v1"},
+					"summary":     "List client groups",
+					"operationId": "listClientGroupsPublic",
+					"x-scope":     ScopeClientsRead,
+					"responses": withStd(map[string]any{
+						"200": okJSON("Client group list", objSchema(map[string]any{
+							"groups": map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+						}, "groups")),
+					}),
+				},
+			},
 			"/api/v1/clients": map[string]any{
 				"get": map[string]any{
 					"tags":        []string{"Public Bot API v1"},
@@ -723,6 +736,28 @@ func BuildOpenAPISpec() map[string]any {
 					"parameters":  []map[string]any{idParam},
 					"responses": withStd(map[string]any{
 						"200": okJSON("Client deleted", objSchema(map[string]any{"status": map[string]any{"type": "string", "example": "deleted"}})),
+						"404": errResp("Client not found"),
+					}),
+				},
+			},
+			"/api/v1/clients/{id}/renew": map[string]any{
+				"post": map[string]any{
+					"tags":        []string{"Public Bot API v1"},
+					"summary":     "Renew a client by adding traffic, extending expiry days, and optionally resetting usage",
+					"operationId": "renewClient",
+					"x-scope":     ScopeClientsWrite,
+					"parameters":  []map[string]any{idParam},
+					"requestBody": jsonBody(objSchema(map[string]any{
+						"add_traffic_bytes":   map[string]any{"type": "integer", "format": "int64"},
+						"traffic_limit_bytes": map[string]any{"type": "integer", "format": "int64"},
+						"add_days":            map[string]any{"type": "integer"},
+						"expiry_time":         map[string]any{"type": "string", "format": "date-time"},
+						"reset_traffic":       map[string]any{"type": "boolean"},
+						"enabled":             map[string]any{"type": "boolean"},
+					})),
+					"responses": withStd(map[string]any{
+						"200": okJSON("Renewed client", objSchema(map[string]any{"client": map[string]any{"$ref": "#/components/schemas/Client"}}, "client")),
+						"400": errResp("Invalid renew payload"),
 						"404": errResp("Client not found"),
 					}),
 				},

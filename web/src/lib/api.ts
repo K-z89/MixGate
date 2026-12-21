@@ -7,6 +7,8 @@ import type {
   AutoConfigPlan,
   AutoConfigProfile,
   BotAPIKey,
+  BotLauncherStatus,
+  BotLogsResponse,
   ClientExportResponse,
   ClientGroup,
   ClientItem,
@@ -1327,4 +1329,43 @@ export const api = {
     }),
 
   getOpenAPISpec: () => request<OpenAPISpec>('/api/openapi.json'),
+
+  getBotStatus: () => request<BotLauncherStatus>('/api/bot/status'),
+
+  installBot: (payload: {
+    bot_token: string;
+    admin_ids: string;
+    gemini_api_key?: string;
+    log_channel_id?: string;
+    bot_lang: 'fa' | 'en';
+  }) =>
+    request<{ status: string; bot: BotLauncherStatus }>('/api/bot/install', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateBotConfig: (payload: {
+    bot_token?: string;
+    admin_ids?: string;
+    gemini_api_key?: string;
+    log_channel_id?: string;
+    bot_lang?: 'fa' | 'en';
+    rotate_api_key?: boolean;
+  }) =>
+    request<{ status: string; rotated: boolean; bot: BotLauncherStatus }>('/api/bot/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  botAction: (payload: {
+    action: 'start' | 'stop' | 'restart' | 'update' | 'uninstall';
+    keep_data?: boolean;
+  }) =>
+    request<{ status: string; bot: BotLauncherStatus }>('/api/bot/action', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getBotLogs: (lines = 100) =>
+    request<BotLogsResponse>(`/api/bot/logs?lines=${encodeURIComponent(String(lines))}`),
 };

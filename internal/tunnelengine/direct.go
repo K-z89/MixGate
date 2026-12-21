@@ -290,6 +290,7 @@ func (r *directRunner) startTCPForwarder() error {
 						return
 					}
 				}
+				r.stats.setError("")
 				done := make(chan struct{}, 2)
 				go func() {
 					n, _ := io.Copy(remote, c)
