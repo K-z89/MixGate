@@ -137,6 +137,17 @@ export interface TrafficPoint {
   udp_connections?: number;
 }
 
+export interface TopTrafficClient {
+  id: number;
+  email_or_name: string;
+  upload_bytes: number;
+  download_bytes: number;
+  total_traffic_bytes: number;
+  traffic_limit_bytes: number;
+  online: boolean;
+  enabled: boolean;
+}
+
 export interface DashboardInfo {
   master_version: string;
   db_engine?: string;
@@ -154,6 +165,7 @@ export interface DashboardInfo {
   nodes: NodeServer[];
   node_panels?: NodePanel[];
   tunnels: TunnelItem[];
+  top_clients?: TopTrafficClient[];
   traffic_timeline: TrafficPoint[];
   live_metrics?: TrafficPoint[];
 }

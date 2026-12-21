@@ -433,6 +433,11 @@ func (s *Server) handleDashboardInfo(w http.ResponseWriter, r *http.Request) {
 		timeline = []models.TrafficPoint{}
 	}
 
+	topClients, err := s.store.ListTopTrafficClients(r.Context(), scopeAdminID, 5)
+	if err != nil {
+		topClients = []models.TopTrafficClient{}
+	}
+
 	writeJSON(w, http.StatusOK, models.DashboardInfo{
 		MasterVersion:    version.Version,
 		DBEngine:         s.store.Engine(),
@@ -450,6 +455,7 @@ func (s *Server) handleDashboardInfo(w http.ResponseWriter, r *http.Request) {
 		Nodes:            nodes,
 		NodePanels:       nodePanels,
 		Tunnels:          tunnels,
+		TopClients:       topClients,
 		TrafficTimeline:  timeline,
 		LiveMetrics:      liveMetrics,
 	})

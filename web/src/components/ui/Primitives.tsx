@@ -21,7 +21,7 @@ export function Button({
   };
   const sizes = {
     sm: 'h-8 px-3 text-xs',
-    md: 'h-9 px-3.5 text-[13px]',
+    md: 'h-9 px-3.5 text-sm',
   };
   return (
     <button
@@ -44,7 +44,7 @@ export function Input({ className, ...props }: React.InputHTMLAttributes<HTMLInp
   return (
     <input
       className={cn(
-        'h-9 w-full rounded-lg border border-hairline bg-inset px-3 text-[13px] text-ink placeholder:text-inkMuted transition-colors duration-150 hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-50',
+        'h-9 w-full rounded-lg border border-hairline bg-inset px-3 text-sm text-ink placeholder:text-inkMuted transition-colors duration-150 hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-50',
         className,
       )}
       {...props}
@@ -159,7 +159,7 @@ export function Modal({
       >
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-hairline px-4 py-3 sm:px-5">
           <div className="flex min-w-0 items-center gap-2">
-            <h3 className="truncate text-sm font-semibold text-ink">{title}</h3>
+            <h3 className="truncate text-[15px] font-semibold text-ink">{title}</h3>
             {headerExtra}
           </div>
           <button

@@ -133,7 +133,7 @@ func (s *Server) handleCreateHost(w http.ResponseWriter, r *http.Request) {
 
 	host := &models.InboundHost{
 		InboundID:        inboundID,
-		Remark:           strings.TrimSpace(req.Remark),
+		Remark:           stripControlChars(req.Remark),
 		Address:          req.Address,
 		Port:             port,
 		Security:         security,
@@ -210,7 +210,7 @@ func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Address) != "" {
 		existing.Address = strings.TrimSpace(req.Address)
 	}
-	existing.Remark = strings.TrimSpace(req.Remark)
+	existing.Remark = stripControlChars(req.Remark)
 	if req.Port != nil {
 		if *req.Port < 0 || *req.Port > 65535 {
 			writeError(w, http.StatusBadRequest, "port must be between 0 and 65535")

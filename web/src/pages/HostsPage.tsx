@@ -15,6 +15,7 @@ import {
 import { api, ApiError } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
+import { usePrivacy } from '../theme/PrivacyContext';
 import { cn } from '../lib/utils';
 import type { Admin, HostSecurityMode, Inbound, InboundHost } from '../types';
 import { Badge, Button, Card, Input, Modal } from '../components/ui/Primitives';
@@ -177,6 +178,7 @@ function buildLivePreview(
 
 export function HostsPage({ currentAdmin }: HostsPageProps) {
   const { t } = useI18n();
+  const { privacyClass } = usePrivacy();
   const queryClient = useQueryClient();
 
   const [inboundFilter, setInboundFilter] = useState('');
@@ -532,8 +534,8 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
                             </Badge>
                           )}
                         </div>
-                        <div dir="ltr" className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-inkSecondary">
-                          <span className="text-emerald-600 dark:text-emerald-400">
+                        <div dir="ltr" className={cn('flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs text-inkSecondary', privacyClass)}>
+                          <span className="text-accent">
                             {h.address}:{h.port > 0 ? h.port : inbound.listen_port}
                           </span>
                           {h.port === 0 && (

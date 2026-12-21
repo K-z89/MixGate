@@ -174,7 +174,7 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid client payload")
 		return
 	}
-	req.EmailOrName = strings.TrimSpace(req.EmailOrName)
+	req.EmailOrName = stripControlChars(req.EmailOrName)
 	targetInboundIDs := make([]int64, 0, len(req.InboundIDs)+1)
 	seenInb := make(map[int64]bool)
 	for _, id := range req.InboundIDs {

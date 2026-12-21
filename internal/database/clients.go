@@ -564,6 +564,81 @@ func (s *Store) GetDashboardTotals(ctx context.Context, adminID int64) (totalUse
 	return
 }
 
+func (s *Store) ListTopTrafficClients(ctx context.Context, adminID int64, limit int) ([]models.TopTrafficClient, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if adminID > 0 {
+		rows, err = s.query(ctx, `
+			SELECT
+				id,
+				email_or_name,
+				upload_bytes,
+				download_bytes,
+				CASE WHEN (upload_bytes + download_bytes) > traffic_used_bytes THEN (upload_bytes + download_bytes) ELSE traffic_used_bytes END AS total_traffic,
+				traffic_limit_bytes,
+				online,
+				enabled
+			FROM clients
+			WHERE deleted_at IS NULL
+			  AND admin_id = ?
+			  AND (upload_bytes + download_bytes > 0 OR traffic_used_bytes > 0)
+			ORDER BY total_traffic DESC, id ASC
+			LIMIT ?
+		`, adminID, limit)
+	} else {
+		rows, err = s.query(ctx, `
+			SELECT
+				id,
+				email_or_name,
+				upload_bytes,
+				download_bytes,
+				CASE WHEN (upload_bytes + download_bytes) > traffic_used_bytes THEN (upload_bytes + download_bytes) ELSE traffic_used_bytes END AS total_traffic,
+				traffic_limit_bytes,
+				online,
+				enabled
+			FROM clients
+			WHERE deleted_at IS NULL
+			  AND (upload_bytes + download_bytes > 0 OR traffic_used_bytes > 0)
+			ORDER BY total_traffic DESC, id ASC
+			LIMIT ?
+		`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []models.TopTrafficClient{}
+	for rows.Next() {
+		var (
+			item      models.TopTrafficClient
+			onlineInt int
+			enableInt int
+		)
+		if err := rows.Scan(
+			&item.ID,
+			&item.EmailOrName,
+			&item.UploadBytes,
+			&item.DownloadBytes,
+			&item.TotalTrafficBytes,
+			&item.TrafficLimitBytes,
+			&onlineInt,
+			&enableInt,
+		); err != nil {
+			return nil, err
+		}
+		item.Online = onlineInt != 0
+		item.Enabled = enableInt != 0
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 const clientSelectQuery = `
 	SELECT
 		c.id, c.admin_id, a.username, c.inbound_id, i.tag, i.protocol,

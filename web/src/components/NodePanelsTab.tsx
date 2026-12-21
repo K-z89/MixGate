@@ -23,7 +23,8 @@ import {
 import { api, ApiError } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
-import { formatBytes, gbToBytes } from '../lib/utils';
+import { usePrivacy } from '../theme/PrivacyContext';
+import { cn, formatBytes, gbToBytes } from '../lib/utils';
 import type {
   FederationPermissionLevel,
   NodePanel,
@@ -45,6 +46,7 @@ interface NodePanelsTabProps {
 
 export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
   const { t } = useI18n();
+  const { privacyClass } = usePrivacy();
   const queryClient = useQueryClient();
 
   const meQuery = useQuery({ queryKey: ['me'], queryFn: api.me });
@@ -465,7 +467,7 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
                           </Badge>
                           {permBadge(panel.permission_level)}
                         </div>
-                        <div dir="ltr" className="truncate font-mono text-xs text-inkMuted">
+                        <div dir="ltr" className={cn('truncate font-mono text-xs text-inkMuted', privacyClass)}>
                           {panel.base_url}
                           {panel.base_path}
                         </div>

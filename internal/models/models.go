@@ -436,25 +436,37 @@ type TrafficPoint struct {
 	UDPConnections int    `json:"udp_connections"`
 }
 
+type TopTrafficClient struct {
+	ID                int64  `json:"id"`
+	EmailOrName       string `json:"email_or_name"`
+	UploadBytes       int64  `json:"upload_bytes"`
+	DownloadBytes     int64  `json:"download_bytes"`
+	TotalTrafficBytes int64  `json:"total_traffic_bytes"`
+	TrafficLimitBytes int64  `json:"traffic_limit_bytes"`
+	Online            bool   `json:"online"`
+	Enabled           bool   `json:"enabled"`
+}
+
 type DashboardInfo struct {
-	MasterVersion    string         `json:"master_version"`
-	DBEngine         string         `json:"db_engine"`
-	XrayVersion      string         `json:"xray_version,omitempty"`
-	PanelUptimeSec   int64          `json:"panel_uptime_sec"`
-	AutoUpdateAgents bool           `json:"auto_update_agents"`
-	TotalUsers       int64          `json:"total_users"`
-	OnlineUsers      int64          `json:"online_users"`
-	DeletedClients   int64          `json:"deleted_clients"`
-	TotalTraffic     int64          `json:"total_traffic_bytes"`
-	OnlineNodes      int            `json:"online_nodes"`
-	TotalNodes       int            `json:"total_nodes"`
-	TCPConnections   int            `json:"tcp_connections"`
-	UDPConnections   int            `json:"udp_connections"`
-	Nodes            []Node         `json:"nodes"`
-	NodePanels       []NodePanel    `json:"node_panels"`
-	Tunnels          []Tunnel       `json:"tunnels"`
-	TrafficTimeline  []TrafficPoint `json:"traffic_timeline"`
-	LiveMetrics      []TrafficPoint `json:"live_metrics"`
+	MasterVersion    string             `json:"master_version"`
+	DBEngine         string             `json:"db_engine"`
+	XrayVersion      string             `json:"xray_version,omitempty"`
+	PanelUptimeSec   int64              `json:"panel_uptime_sec"`
+	AutoUpdateAgents bool               `json:"auto_update_agents"`
+	TotalUsers       int64              `json:"total_users"`
+	OnlineUsers      int64              `json:"online_users"`
+	DeletedClients   int64              `json:"deleted_clients"`
+	TotalTraffic     int64              `json:"total_traffic_bytes"`
+	OnlineNodes      int                `json:"online_nodes"`
+	TotalNodes       int                `json:"total_nodes"`
+	TCPConnections   int                `json:"tcp_connections"`
+	UDPConnections   int                `json:"udp_connections"`
+	Nodes            []Node             `json:"nodes"`
+	NodePanels       []NodePanel        `json:"node_panels"`
+	Tunnels          []Tunnel           `json:"tunnels"`
+	TopClients       []TopTrafficClient `json:"top_clients"`
+	TrafficTimeline  []TrafficPoint     `json:"traffic_timeline"`
+	LiveMetrics      []TrafficPoint     `json:"live_metrics"`
 }
 
 type Outbound struct {

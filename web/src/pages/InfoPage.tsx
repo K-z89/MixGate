@@ -43,6 +43,7 @@ import {
 import { api, ApiError } from '../lib/api';
 import { useI18n } from '../i18n/I18nContext';
 import { useTheme } from '../theme/ThemeContext';
+import { usePrivacy } from '../theme/PrivacyContext';
 import { cn, formatBytes } from '../lib/utils';
 import type { Admin, NodeServer, ReleaseEntry, TunnelItem } from '../types';
 import { Badge, Button, Card, Input, Modal, StatusDot } from '../components/ui/Primitives';
@@ -94,6 +95,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
   const { lang, t } = useI18n();
   const isFa = lang === 'fa';
   const { theme } = useTheme();
+  const { privacyClass } = usePrivacy();
   const queryClient = useQueryClient();
   const isSuper = !currentAdmin || currentAdmin.role === 'super_admin';
   const [expandedNode, setExpandedNode] = useState<number | null>(null);
@@ -417,7 +419,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                 )}
               </div>
               <div dir="ltr" className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-inkMuted">
-                <span>{node.host}</span>
+                <span className={privacyClass}>{node.host}</span>
                 {node.agent_version && <span>· {node.agent_version}</span>}
                 {eng?.uptime_sec ? (
                   <span className="inline-flex items-center gap-1 text-inkSecondary">
@@ -755,7 +757,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                   </span>
                   <Icon className="h-3.5 w-3.5 shrink-0" />
                 </div>
-                <div dir="ltr" className="mt-2 truncate text-start font-mono text-2xl font-semibold tabular-nums text-ink">
+                <div dir="ltr" className="mt-2 truncate text-start font-mono text-[26px] font-semibold leading-tight tabular-nums text-ink">
                   {kpi.value}
                 </div>
               </div>
@@ -767,7 +769,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
         <Card className="min-w-0 p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-ink">{t.info.trafficChartTitle}</h2>
+            <h2 className="text-[15px] font-semibold text-ink">{t.info.trafficChartTitle}</h2>
             <div className="flex flex-wrap items-center gap-3 text-[11px] text-inkMuted">
               <span className="flex items-center gap-1.5">
                 <span className="h-2 w-2 rounded-full bg-[#10B981]" />
@@ -835,7 +837,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
 
         <Card className="min-w-0 p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-ink">
+            <h2 className="text-[15px] font-semibold text-ink">
               {lang === 'fa' ? 'اتصالات فعال (TCP و UDP)' : 'Active Connections (TCP & UDP)'}
             </h2>
             <div className="flex flex-wrap items-center gap-3 text-[11px] text-inkMuted">
@@ -905,7 +907,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
 
         <Card className="min-w-0 p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-ink">{t.info.onlineUsers}</h2>
+            <h2 className="text-[15px] font-semibold text-ink">{t.info.onlineUsers}</h2>
             <div className="flex items-center gap-2 text-[11px] text-inkMuted">
               <span className="h-2 w-2 rounded-full bg-[#10B981]" />
               <span>{data?.online_users ?? 0}</span>
@@ -952,6 +954,75 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
           </div>
         </Card>
       </div>
+
+      <Card className="p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Users className="h-4 w-4 text-accent" />
+            <h2 className="text-[15px] font-semibold text-ink">
+              {isFa ? 'پرمصرف‌ترین کاربران' : 'Top Traffic Users'}
+            </h2>
+          </div>
+          <span className="text-xs text-inkMuted">
+            {isFa ? '۵ کاربر برتر بر اساس مجموع ترافیک' : 'Top 5 by total traffic'}
+          </span>
+        </div>
+        {(data?.top_clients?.length ?? 0) === 0 ? (
+          <div className="rounded-lg border border-hairline bg-inset px-4 py-6 text-center text-sm text-inkMuted">
+            {isFa ? 'هنوز ترافیکی برای کاربران ثبت نشده است.' : 'No client traffic has been recorded yet.'}
+          </div>
+        ) : (
+          <div className="divide-y divide-hairline overflow-hidden rounded-xl border border-hairline bg-inset">
+            {(data?.top_clients ?? []).map((client, idx) => {
+              const total = client.total_traffic_bytes || client.upload_bytes + client.download_bytes;
+              const limit = client.traffic_limit_bytes || 0;
+              const pct = limit > 0 ? Math.min(100, Math.round((total / limit) * 100)) : 0;
+              const barTone = pct >= 90 ? 'bg-bad' : pct >= 75 ? 'bg-warn' : 'bg-accent';
+              const dotTone = !client.enabled ? 'bad' : client.online ? 'ok' : 'muted';
+              return (
+                <div
+                  key={client.id}
+                  className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 px-3.5 py-2.5 text-sm"
+                >
+                  <span
+                    dir="ltr"
+                    className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-hairline bg-surface font-mono text-xs font-semibold tabular-nums text-inkSecondary"
+                  >
+                    {idx + 1}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <StatusDot tone={dotTone} />
+                      <span className={cn('truncate font-medium text-ink', privacyClass)}>
+                        {client.email_or_name}
+                      </span>
+                    </div>
+                    {limit > 0 && (
+                      <div className="mt-1.5 flex items-center gap-2">
+                        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-hairline">
+                          <div
+                            className={cn('h-full rounded-full transition-all', barTone)}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <span dir="ltr" className="shrink-0 font-mono text-[11px] tabular-nums text-inkMuted">
+                          {pct}%
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  <div dir="ltr" className="text-end font-mono tabular-nums">
+                    <div className="text-sm font-semibold text-ink">{formatBytes(total)}</div>
+                    {limit > 0 && (
+                      <div className="text-[11px] text-inkMuted">/ {formatBytes(limit)}</div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Card>
 
       {tunnels.length > 0 && (
         <div className="space-y-3">
@@ -1095,7 +1166,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                             {is3xui ? t.info.roleNodePanel3xui : t.info.roleNodePanelMixGate}
                           </Badge>
                         </div>
-                        <div dir="ltr" className="truncate font-mono text-xs text-inkMuted">
+                        <div dir="ltr" className={cn('truncate font-mono text-xs text-inkMuted', privacyClass)}>
                           {panel.base_url}
                           {panel.detected_version ? ` · ${panel.detected_version}` : ''}
                         </div>

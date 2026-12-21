@@ -34,6 +34,7 @@ import {
 import { api, ApiError } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
+import { usePrivacy } from '../theme/PrivacyContext';
 import { bytesToGB, cn, formatBytes, gbToBytes } from '../lib/utils';
 import type { Admin, ClientExportResponse, ClientGroup, ClientItem, Inbound } from '../types';
 import { Badge, Button, Card, Input, Modal, UnitInput } from '../components/ui/Primitives';
@@ -155,6 +156,7 @@ function InboundMultiPicker({
 
 export function ClientsPage({ currentAdmin }: ClientsPageProps) {
   const { lang, t } = useI18n();
+  const { privacyClass } = usePrivacy();
   const isFa = lang === 'fa';
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -828,7 +830,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                         <button
                           type="button"
                           onClick={() => setInfoClientId(cl.id)}
-                          className="truncate text-start font-medium text-ink hover:text-accent"
+                          className={cn('truncate text-start font-medium text-ink hover:text-accent', privacyClass)}
                         >
                           {cl.email_or_name}
                         </button>
@@ -1045,7 +1047,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                         <button
                           type="button"
                           onClick={() => setInfoClientId(cl.id)}
-                          className="truncate text-start text-sm font-semibold text-ink hover:text-emerald-600 dark:hover:text-emerald-400"
+                          className={cn('truncate text-start text-sm font-semibold text-ink hover:text-accent', privacyClass)}
                         >
                           {cl.email_or_name}
                         </button>
@@ -1813,14 +1815,19 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
             <div className="border-t border-hairline pt-3">
               <label className="mb-1 block text-xs font-medium text-inkSecondary">{t.clients.subLink}</label>
               <div className="flex flex-wrap gap-2">
-                <Input dir="ltr" readOnly value={exportData.sub_url} className="min-w-[220px] flex-1 font-mono text-xs" />
+                <Input
+                  dir="ltr"
+                  readOnly
+                  value={exportData.sub_url}
+                  className={cn('min-w-[220px] flex-1 font-mono text-xs', privacyClass)}
+                />
                 <Button
                   size="sm"
                   variant="secondary"
                   onClick={() => handleCopy('sub', exportData.sub_url)}
                 >
                   {copiedKey === 'sub' ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                    <Check className="h-3.5 w-3.5 text-accent" />
                   ) : (
                     <Copy className="h-3.5 w-3.5" />
                   )}
@@ -1830,7 +1837,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                   href={exportData.sub_page_url || `${exportData.sub_url}?format=html`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-emerald-600/20 bg-accent px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accentHover"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-md border border-transparent bg-accent px-2.5 py-1.5 text-xs font-medium text-accentFg transition-colors hover:bg-accentHover"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
                   {t.clients.openSubPage}

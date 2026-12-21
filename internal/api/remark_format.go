@@ -20,6 +20,25 @@ type RemarkSettings struct {
 	Preset string
 }
 
+func stripControlChars(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for _, r := range trimmed {
+		if r == utf8.RuneError {
+			continue
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func NormalizeRemarkModel(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {

@@ -8,6 +8,8 @@ import {
   BookOpen,
   Bot,
   CornerDownLeft,
+  Eye,
+  EyeOff,
   GitBranch,
   Globe,
   LogOut,
@@ -17,7 +19,6 @@ import {
   Search,
   Server,
   Settings,
-  Shield,
   Sun,
   Users,
   UserCog,
@@ -26,8 +27,10 @@ import {
 import type { Admin } from '../types';
 import { useI18n } from '../i18n/I18nContext';
 import { useTheme } from '../theme/ThemeContext';
+import { usePrivacy } from '../theme/PrivacyContext';
 import { canAccessSection, type SectionKey } from '../lib/permissions';
 import { cn } from '../lib/utils';
+import { BrandLogo } from './BrandLogo';
 
 interface LayoutProps {
   admin: Admin;
@@ -178,6 +181,7 @@ export function Layout({ admin, onLogout, children }: LayoutProps) {
   const [searchOpen, setSearchOpen] = useState(false);
   const { lang, toggleLang, t } = useI18n();
   const { theme, toggleTheme } = useTheme();
+  const { privacyMode, togglePrivacyMode } = usePrivacy();
   const location = useLocation();
 
   useEffect(() => {
@@ -218,10 +222,10 @@ export function Layout({ admin, onLogout, children }: LayoutProps) {
     <div className="flex h-full flex-col">
       <div className="flex h-14 shrink-0 items-center justify-between border-b border-hairline px-4">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-accent text-accentFg">
-            <Shield className="h-4 w-4" />
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-hairline bg-surface">
+            <BrandLogo className="h-5 w-5" />
           </div>
-          <span className="text-sm font-semibold text-ink">{t.appName}</span>
+          <span className="text-[15px] font-semibold tracking-tight text-ink">{t.appName}</span>
         </div>
         <button
           type="button"
@@ -335,7 +339,7 @@ export function Layout({ admin, onLogout, children }: LayoutProps) {
             >
               <Menu className="h-4 w-4" />
             </button>
-            <h1 className="truncate text-sm font-semibold text-ink">
+            <h1 className="truncate text-[16px] font-semibold tracking-tight text-ink">
               {activeNavItem ? t.nav[activeNavItem.key] : t.appName}
             </h1>
           </div>
@@ -350,6 +354,28 @@ export function Layout({ admin, onLogout, children }: LayoutProps) {
               <Search className="h-3.5 w-3.5" />
               <span className="hidden flex-1 text-start sm:inline">{t.search}</span>
               <kbd className="hidden rounded border border-hairline px-1 font-mono text-[10px] sm:inline">⌘K</kbd>
+            </button>
+            <button
+              type="button"
+              onClick={togglePrivacyMode}
+              title={
+                privacyMode
+                  ? lang === 'fa'
+                    ? 'غیرفعال کردن حالت حریم خصوصی (نمایش اطلاعات حساس)'
+                    : 'Disable Privacy Mode (Show sensitive data)'
+                  : lang === 'fa'
+                    ? 'حالت حریم خصوصی (تار کردن IP و اطلاعات حساس برای اسکرین‌شات)'
+                    : 'Privacy Mode (Blur IPs & sensitive info for screenshots)'
+              }
+              aria-label={lang === 'fa' ? 'حالت حریم خصوصی' : 'Privacy Mode'}
+              aria-pressed={privacyMode}
+              className={cn(
+                utilityBtn,
+                'w-8 px-0',
+                privacyMode && 'border-accent bg-accent/15 text-accent hover:border-accent hover:text-accent',
+              )}
+            >
+              {privacyMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
             </button>
             <button
               type="button"

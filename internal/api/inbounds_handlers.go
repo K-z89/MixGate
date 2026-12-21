@@ -193,7 +193,7 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	}
 	remark := ""
 	if req.Remark != nil {
-		remark = strings.TrimSpace(*req.Remark)
+		remark = stripControlChars(*req.Remark)
 	}
 	var totalBytes int64
 	if req.TotalBytes != nil && *req.TotalBytes > 0 {
@@ -318,7 +318,7 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 		existing.AcceptProxyProtocol = *req.AcceptProxyProtocol
 	}
 	if req.Remark != nil {
-		existing.Remark = strings.TrimSpace(*req.Remark)
+		existing.Remark = stripControlChars(*req.Remark)
 	}
 	if req.TotalBytes != nil {
 		if *req.TotalBytes < 0 {

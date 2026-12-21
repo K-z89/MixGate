@@ -31,6 +31,8 @@ import {
 import { api, ApiError } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
+import { ACCENT_PRESETS, useTheme } from '../theme/ThemeContext';
+import { usePrivacy } from '../theme/PrivacyContext';
 import { cn } from '../lib/utils';
 import type { Admin, SSLMode, SubTheme, TelegramSettings } from '../types';
 import { Badge, Button, Card, Input, Modal } from '../components/ui/Primitives';
@@ -92,7 +94,7 @@ function SettingsSection({
   return (
     <div className="grid gap-3 border-b border-hairline pb-6 last:border-b-0 last:pb-0 lg:grid-cols-[240px_minmax(0,1fr)] lg:gap-8">
       <div className="space-y-1.5">
-        <h2 className="text-[13px] font-semibold text-ink">{title}</h2>
+        <h2 className="text-[15px] font-semibold text-ink">{title}</h2>
         {hint && <p className="text-xs leading-relaxed text-inkMuted">{hint}</p>}
         {action && <div className="pt-1">{action}</div>}
       </div>
@@ -103,6 +105,8 @@ function SettingsSection({
 
 export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps) {
   const { lang, t } = useI18n();
+  const { theme, accent, setAccent } = useTheme();
+  const { privacyClass } = usePrivacy();
   const isFa = lang === 'fa';
   const queryClient = useQueryClient();
   const isSuper = currentAdmin.role === 'super_admin';
@@ -1014,6 +1018,53 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       {activeTab === 'general' && isSuper && (
         <form onSubmit={submitCoreSettings} className="space-y-6">
           <SettingsSection
+            title={isFa ? 'ظاهر و رنگ تاکیدی پنل' : 'Appearance & Accent Color'}
+            hint={
+              isFa
+                ? 'رنگ تاکیدی دکمه‌ها، تب‌های فعال، سوئیچ‌ها و نشانگر برند را شخصی‌سازی کنید.'
+                : 'Customize the accent color used for primary buttons, active tabs, switches, progress bars, and the brand mark.'
+            }
+          >
+            <Card className="p-4 sm:p-5">
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+                {ACCENT_PRESETS.map((preset) => {
+                  const selected = accent === preset.id;
+                  const swatchColor = theme === 'dark' ? preset.darkSwatch : preset.lightSwatch;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => setAccent(preset.id)}
+                      aria-pressed={selected}
+                      className={cn(
+                        'flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-start transition-colors duration-150',
+                        selected
+                          ? 'border-accent bg-subtle text-ink ring-1 ring-accent'
+                          : 'border-hairline bg-inset text-inkSecondary hover:border-hairlineHover hover:text-ink',
+                      )}
+                    >
+                      <span
+                        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-black/15 dark:border-white/15"
+                        style={{ backgroundColor: swatchColor }}
+                      >
+                        {selected && (
+                          <Check
+                            className="h-3 w-3 stroke-[2.75]"
+                            style={{ color: 'var(--accent-primary-fg)' }}
+                          />
+                        )}
+                      </span>
+                      <span className="truncate text-xs font-medium">
+                        {isFa ? preset.labelFa : preset.labelEn}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </Card>
+          </SettingsSection>
+
+          <SettingsSection
             title={isFa ? 'دامنه، Nginx خودکار و SSL' : 'Domain, Auto-Nginx & SSL'}
             hint={
               isFa
@@ -1036,6 +1087,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                   </label>
                   <Input
                     dir="ltr"
+                    className={privacyClass}
                     value={panelDomain}
                     onChange={(e) => setPanelDomain(e.target.value)}
                     placeholder="panel.example.com"
@@ -1047,6 +1099,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                   </label>
                   <Input
                     dir="ltr"
+                    className={privacyClass}
                     value={subDomain}
                     onChange={(e) => setSubDomain(e.target.value)}
                     placeholder={t.settings.subDomainPlaceholder}
@@ -1218,7 +1271,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                   <span className="font-mono text-xs text-inkMuted">/</span>
                   <Input
                     dir="ltr"
-                    className="font-mono"
+                    className={cn('font-mono', privacyClass)}
                     value={panelPathDraft}
                     onChange={(e) => setPanelPathDraft(e.target.value.replace(/^\/+/, ''))}
                     placeholder="my-secret-panel"
@@ -1239,7 +1292,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                   </Button>
                 </div>
               </div>
-              <div dir="ltr" className="break-all font-mono text-[11px] text-inkMuted">
+              <div dir="ltr" className={cn('break-all font-mono text-[11px] text-inkMuted', privacyClass)}>
                 {window.location.origin}/{panelPathDraft.trim().replace(/^\/+|\/+$/g, '') || 'mg-panel'}
               </div>
             </Card>
@@ -1305,7 +1358,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
           >
             <Card className="p-4 sm:p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-inset px-3 py-2.5 text-xs">
-                <div dir="ltr" className="flex flex-wrap items-center gap-3 font-mono">
+                <div dir="ltr" className={cn('flex flex-wrap items-center gap-3 font-mono', privacyClass)}>
                   <span className="text-ink">Host: {liveResolvedHost}</span>
                   {settings && (
                     <span className="text-inkSecondary">
@@ -2125,7 +2178,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                   {(apiKeysQuery.data?.keys ?? []).map((k) => (
                     <tr key={k.id} className="hover:bg-subtle">
                       <td className="px-3 py-2.5 font-medium text-ink">{k.name}</td>
-                      <td dir="ltr" className="px-3 py-2.5 font-mono text-emerald-600 dark:text-emerald-400">
+                      <td dir="ltr" className={cn('px-3 py-2.5 font-mono text-accent', privacyClass)}>
                         {k.key_prefix}...
                       </td>
                       <td className="px-3 py-2.5 text-inkSecondary">{k.admin_username || `#${k.admin_id}`}</td>

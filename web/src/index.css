@@ -14,11 +14,15 @@
   --border-hover: 212 212 216;
   --divider: 238 238 241;
   --text-primary: 9 9 11;
-  --text-secondary: 82 82 91;
-  --text-muted: 113 113 122;
+  --text-secondary: 63 63 70;
+  --text-muted: 96 96 106;
   --accent: 5 150 105;
   --accent-hover: 4 120 87;
   --accent-fg: 255 255 255;
+  --accent-primary: #059669;
+  --accent-primary-hover: #047857;
+  --accent-primary-fg: #FFFFFF;
+  --accent-soft: rgba(5, 150, 105, 0.12);
   --status-ok: 34 197 94;
   --status-warn: 245 158 11;
   --status-bad: 239 68 68;
@@ -42,15 +46,119 @@
   --divider: 30 30 35;
   --text-primary: 244 244 245;
   --text-secondary: 161 161 170;
-  --text-muted: 113 113 122;
+  --text-muted: 139 139 148;
   --accent: 16 185 129;
   --accent-hover: 52 211 153;
   --accent-fg: 4 24 16;
+  --accent-primary: #10B981;
+  --accent-primary-hover: #34D399;
+  --accent-primary-fg: #041810;
+  --accent-soft: rgba(16, 185, 129, 0.14);
   --grid-line: rgba(255, 255, 255, 0.035);
   --overlay: rgba(0, 0, 0, 0.6);
   --pop-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
-  --scrollbar-thumb: rgba(161, 161, 170, 0.22);
-  --scrollbar-thumb-hover: rgba(161, 161, 170, 0.38);
+  --scrollbar-thumb: rgba(161, 161, 170, 0.26);
+  --scrollbar-thumb-hover: rgba(161, 161, 170, 0.44);
+}
+
+:root[data-accent="emerald"] {
+  --accent: 5 150 105;
+  --accent-hover: 4 120 87;
+  --accent-fg: 255 255 255;
+  --accent-primary: #059669;
+  --accent-primary-hover: #047857;
+  --accent-primary-fg: #FFFFFF;
+  --accent-soft: rgba(5, 150, 105, 0.12);
+}
+
+.dark[data-accent="emerald"] {
+  --accent: 16 185 129;
+  --accent-hover: 52 211 153;
+  --accent-fg: 4 24 16;
+  --accent-primary: #10B981;
+  --accent-primary-hover: #34D399;
+  --accent-primary-fg: #041810;
+  --accent-soft: rgba(16, 185, 129, 0.14);
+}
+
+:root[data-accent="blue"] {
+  --accent: 37 99 235;
+  --accent-hover: 29 78 216;
+  --accent-fg: 255 255 255;
+  --accent-primary: #2563EB;
+  --accent-primary-hover: #1D4ED8;
+  --accent-primary-fg: #FFFFFF;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+}
+
+.dark[data-accent="blue"] {
+  --accent: 59 130 246;
+  --accent-hover: 96 165 250;
+  --accent-fg: 255 255 255;
+  --accent-primary: #3B82F6;
+  --accent-primary-hover: #60A5FA;
+  --accent-primary-fg: #FFFFFF;
+  --accent-soft: rgba(59, 130, 246, 0.15);
+}
+
+:root[data-accent="violet"] {
+  --accent: 124 58 237;
+  --accent-hover: 109 40 217;
+  --accent-fg: 255 255 255;
+  --accent-primary: #7C3AED;
+  --accent-primary-hover: #6D28D9;
+  --accent-primary-fg: #FFFFFF;
+  --accent-soft: rgba(124, 58, 237, 0.12);
+}
+
+.dark[data-accent="violet"] {
+  --accent: 139 92 246;
+  --accent-hover: 167 139 250;
+  --accent-fg: 255 255 255;
+  --accent-primary: #8B5CF6;
+  --accent-primary-hover: #A78BFA;
+  --accent-primary-fg: #FFFFFF;
+  --accent-soft: rgba(139, 92, 246, 0.15);
+}
+
+:root[data-accent="amber"] {
+  --accent: 217 119 6;
+  --accent-hover: 180 83 9;
+  --accent-fg: 255 255 255;
+  --accent-primary: #D97706;
+  --accent-primary-hover: #B45309;
+  --accent-primary-fg: #FFFFFF;
+  --accent-soft: rgba(217, 119, 6, 0.12);
+}
+
+.dark[data-accent="amber"] {
+  --accent: 245 158 11;
+  --accent-hover: 251 191 36;
+  --accent-fg: 24 14 2;
+  --accent-primary: #F59E0B;
+  --accent-primary-hover: #FBBF24;
+  --accent-primary-fg: #180E02;
+  --accent-soft: rgba(245, 158, 11, 0.15);
+}
+
+:root[data-accent="mono"] {
+  --accent: 24 24 27;
+  --accent-hover: 39 39 42;
+  --accent-fg: 250 250 250;
+  --accent-primary: #18181B;
+  --accent-primary-hover: #27272A;
+  --accent-primary-fg: #FAFAFA;
+  --accent-soft: rgba(24, 24, 27, 0.08);
+}
+
+.dark[data-accent="mono"] {
+  --accent: 228 228 231;
+  --accent-hover: 244 244 245;
+  --accent-fg: 9 9 11;
+  --accent-primary: #E4E4E7;
+  --accent-primary-hover: #F4F4F5;
+  --accent-primary-fg: #09090B;
+  --accent-soft: rgba(228, 228, 231, 0.12);
 }
 
 @layer base {
@@ -69,9 +177,10 @@
     max-width: 100vw;
     background-color: rgb(var(--bg-canvas));
     color: rgb(var(--text-primary));
-    font-family: "Inter Variable", "Inter", "Vazirmatn", -apple-system, BlinkMacSystemFont, sans-serif;
-    font-size: 13px;
-    letter-spacing: -0.003em;
+    font-family: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    letter-spacing: -0.004em;
     font-feature-settings: "cv11", "ss03";
   }
 
@@ -97,6 +206,8 @@
   }
 
   table,
+  td,
+  th,
   input[type="number"],
   time {
     font-variant-numeric: tabular-nums;
@@ -229,6 +340,12 @@
     height: 6px;
     border-radius: 9999px;
     flex-shrink: 0;
+  }
+
+  .privacy-blur {
+    filter: blur(5px);
+    user-select: none;
+    transition: filter 150ms ease;
   }
 }
 
