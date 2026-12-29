@@ -480,7 +480,6 @@ func (r *rawUDPReverseRunner) startForeign() error {
 					go func(sessionID uint32, fs *rawUDPForeignSess) {
 						defer r.wg.Done()
 						rb := make([]byte, maxDatagramSize)
-						out := make([]byte, maxDatagramSize+8)
 						for {
 							_ = fs.conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
 							rn, err := fs.conn.Read(rb)
@@ -488,14 +487,8 @@ func (r *rawUDPReverseRunner) startForeign() error {
 								return
 							}
 							fs.lastActive.Store(time.Now().UnixNano())
-							out[0] = authMagic0
-							out[1] = authMagic1
-							out[2] = authVer
-							out[3] = udpDataToIran
-							binary.BigEndian.PutUint32(out[4:8], sessionID)
-							copy(out[8:8+rn], rb[:rn])
 							r.stats.txBytes.Add(int64(rn))
-							_, _ = conn.Write(out[:8+rn])
+							_, _ = conn.Write(encodeUDPDataFrame(r.cfg.PSK, udpDataToIran, sessionID, rb[:rn]))
 						}
 					}(sid, sess)
 				}
