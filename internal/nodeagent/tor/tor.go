@@ -316,23 +316,31 @@ func (m *Manager) waitForPortLocked(inst *instance) error {
 	}
 	deadline := time.Now().Add(timeout)
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(inst.port))
+	exitedErr := func(err error) error {
+		inst.done <- err
+		msg := fmt.Sprintf("tor outbound on socks port %d exited before listening", inst.port)
+		if err != nil {
+			msg += ": " + err.Error()
+		}
+		if tail := inst.stderr.String(); tail != "" {
+			msg += ": " + tail
+		}
+		return errors.New(msg)
+	}
 	for {
 		select {
 		case err := <-inst.done:
-			inst.done <- err
-			msg := fmt.Sprintf("tor outbound on socks port %d exited before listening", inst.port)
-			if err != nil {
-				msg += ": " + err.Error()
-			}
-			if tail := inst.stderr.String(); tail != "" {
-				msg += ": " + tail
-			}
-			return errors.New(msg)
+			return exitedErr(err)
 		default:
 		}
 		conn, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
 		if err == nil {
 			_ = conn.Close()
+			select {
+			case err := <-inst.done:
+				return exitedErr(err)
+			default:
+			}
 			return nil
 		}
 		if time.Now().After(deadline) {

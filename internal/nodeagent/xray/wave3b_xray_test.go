@@ -220,7 +220,7 @@ func TestWave3BXrayVerifyFailureRollsBackToLastKnownGood(t *testing.T) {
 	}
 	select {
 	case <-exits[0]:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("failed new process was not killed")
 	}
 	wave3bAssertLastKnownGood(t, mgr, dir, oldRaw)

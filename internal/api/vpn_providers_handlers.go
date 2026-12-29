@@ -68,7 +68,15 @@ var (
 	vpnProvidersClientOverride *vpnproviders.Client
 )
 
+func setVPNProvidersClientOverride(client *vpnproviders.Client) {
+	sharedVPNProvidersClientMu.Lock()
+	defer sharedVPNProvidersClientMu.Unlock()
+	vpnProvidersClientOverride = client
+}
+
 func (s *Server) vpnProvidersClient() *vpnproviders.Client {
+	sharedVPNProvidersClientMu.Lock()
+	defer sharedVPNProvidersClientMu.Unlock()
 	if vpnProvidersClientOverride != nil {
 		return vpnProvidersClientOverride
 	}
@@ -78,8 +86,6 @@ func (s *Server) vpnProvidersClient() *vpnproviders.Client {
 			Timeout:       20 * time.Second,
 		})
 	}
-	sharedVPNProvidersClientMu.Lock()
-	defer sharedVPNProvidersClientMu.Unlock()
 	if sharedVPNProvidersClient == nil {
 		sharedVPNProvidersClient = vpnproviders.NewClient(vpnproviders.ClientOptions{
 			NetsecOptions: s.netsecOptions(),

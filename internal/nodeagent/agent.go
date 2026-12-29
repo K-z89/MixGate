@@ -274,6 +274,7 @@ func NewAgent(dataDir string) (*Agent, error) {
 		wgMgr:             wg.NewManager(nil),
 		xrayMgr:           xrayMgr,
 		torMgr:            tor.NewManager(dataDir),
+		testSem:           make(chan struct{}, 2),
 		mtMgr:             mtproto.NewManager(),
 		classicMgr:        classicvpn.NewManager(dataDir, nil),
 		tunnelMgr:         tunMgr,
@@ -566,19 +567,20 @@ func (a *Agent) reconcileEngines(state agenthub.SyncStatePayload) error {
 }
 
 func (a *Agent) torManager() *tor.Manager {
-	if a.torMgr == nil {
-		a.torMgr = tor.NewManager(a.dataDir)
+	if a.torMgr != nil {
+		return a.torMgr
 	}
-	return a.torMgr
+	return tor.NewManager(a.dataDir)
 }
 
 func (a *Agent) handleTestOutbound(ctx context.Context, req agenthub.TestOutboundRequestPayload) agenthub.TestOutboundResponsePayload {
-	if a.testSem == nil {
-		a.testSem = make(chan struct{}, 2)
+	testSem := a.testSem
+	if testSem == nil {
+		testSem = make(chan struct{}, 2)
 	}
 	select {
-	case a.testSem <- struct{}{}:
-		defer func() { <-a.testSem }()
+	case testSem <- struct{}{}:
+		defer func() { <-testSem }()
 	case <-ctx.Done():
 		return agenthub.TestOutboundResponsePayload{RequestID: req.RequestID, Status: "error", Error: "outbound test cancelled while waiting for a test slot"}
 	default:
@@ -601,8 +603,9 @@ func (a *Agent) handleTestOutbound(ctx context.Context, req agenthub.TestOutboun
 			Settings:   req.Settings,
 		}
 		if strings.EqualFold(strings.TrimSpace(req.Protocol), "tor") {
-			defer a.torManager().ReleaseEphemeral(ob.OutboundID)
-			if err := a.torManager().EnsureOutbound(ob); err != nil {
+			torMgr := a.torManager()
+			defer torMgr.ReleaseEphemeral(ob.OutboundID)
+			if err := torMgr.EnsureOutbound(ob); err != nil {
 				res = netprobe.OutboundProbeResult{Status: "error", Error: err.Error()}
 			}
 		}

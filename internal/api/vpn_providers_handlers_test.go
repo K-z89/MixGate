@@ -135,11 +135,11 @@ func TestVPNProviderCatalogAndBatchCreateMocked(t *testing.T) {
 		}
 	}))
 	defer providerServer.Close()
-	vpnProvidersClientOverride = vpnproviders.NewClient(vpnproviders.ClientOptions{
+	setVPNProvidersClientOverride(vpnproviders.NewClient(vpnproviders.ClientOptions{
 		NetsecOptions: netsec.Options{AllowLoopbackForTest: true},
 		NordBaseURL:   providerServer.URL,
-	})
-	defer func() { vpnProvidersClientOverride = nil }()
+	}))
+	defer func() { setVPNProvidersClientOverride(nil) }()
 
 	rec := doAuthedJSON(env.handler, http.MethodPost, env.superPath+"/api/vpn-providers/nordvpn/catalog", cookies, csrf, map[string]any{
 		"secret":       "test-token",

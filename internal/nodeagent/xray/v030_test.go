@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"mixgate/internal/agenthub"
 )
@@ -218,15 +219,29 @@ func TestReconcileUsesTmpJSONAndFormatFlag(t *testing.T) {
 		t.Fatalf("Reconcile failed: %v", err)
 	}
 
-	rawLog, err := os.ReadFile(logFile)
-	if err != nil {
-		t.Fatalf("read invocation log: %v", err)
+	wantTestLine := "run -test -format json -c " + filepath.Join(dir, "xray.tmp.json")
+	wantRunLine := "run -format json -c " + filepath.Join(dir, "xray.json")
+	var text string
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		rawLog, readErr := os.ReadFile(logFile)
+		if readErr == nil {
+			text = string(rawLog)
+			if strings.Contains(text, wantTestLine) && strings.Contains(text, wantRunLine) {
+				break
+			}
+		} else if time.Now().After(deadline) {
+			t.Fatalf("read invocation log: %v", readErr)
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	text := string(rawLog)
-	if !strings.Contains(text, "run -test -format json -c "+filepath.Join(dir, "xray.tmp.json")) {
+	if !strings.Contains(text, wantTestLine) {
 		t.Fatalf("missing expected test invocation in log: %s", text)
 	}
-	if !strings.Contains(text, "run -format json -c "+filepath.Join(dir, "xray.json")) {
+	if !strings.Contains(text, wantRunLine) {
 		t.Fatalf("missing expected run invocation in log: %s", text)
 	}
 }

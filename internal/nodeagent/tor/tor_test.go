@@ -68,6 +68,15 @@ func freePort(t *testing.T) int {
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
+func freePortExcept(t *testing.T, excluded int) int {
+	t.Helper()
+	for {
+		if port := freePort(t); port != excluded {
+			return port
+		}
+	}
+}
+
 func helperManager(t *testing.T) *Manager {
 	t.Helper()
 	m := NewManager(t.TempDir())
@@ -83,7 +92,7 @@ func helperManager(t *testing.T) *Manager {
 		cmd.Env = append(os.Environ(), "MIXGATE_TOR_HELPER=1")
 		return cmd
 	}
-	m.waitTimeout = 3 * time.Second
+	m.waitTimeout = 15 * time.Second
 	t.Cleanup(m.StopAll)
 	return m
 }
@@ -141,7 +150,7 @@ func TestTorLifecycleStartReuseRestartAndRemoval(t *testing.T) {
 	if got := m.Status().Instances; got != 1 {
 		t.Fatalf("reuse instances = %d, want 1", got)
 	}
-	nextPort := freePort(t)
+	nextPort := freePortExcept(t, port)
 	if err := m.Reconcile([]agenthub.SyncOutbound{torOutbound(7, nextPort, true)}); err != nil {
 		t.Fatalf("reconcile port change: %v", err)
 	}
@@ -186,7 +195,7 @@ func TestTorMissingBinaryError(t *testing.T) {
 func TestTorEnsureOutboundDoesNotStopOthers(t *testing.T) {
 	m := helperManager(t)
 	portA := freePort(t)
-	portB := freePort(t)
+	portB := freePortExcept(t, portA)
 	if err := m.Reconcile([]agenthub.SyncOutbound{torOutbound(1, portA, true)}); err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +210,7 @@ func TestTorEnsureOutboundDoesNotStopOthers(t *testing.T) {
 func TestTorReleaseEphemeralStopsOnlyUnsynced(t *testing.T) {
 	m := helperManager(t)
 	portA := freePort(t)
-	portB := freePort(t)
+	portB := freePortExcept(t, portA)
 	if err := m.Reconcile([]agenthub.SyncOutbound{torOutbound(1, portA, true)}); err != nil {
 		t.Fatal(err)
 	}

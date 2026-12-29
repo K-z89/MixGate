@@ -70,7 +70,12 @@ func TestMTProtoManagerIsolatesBadInbound(t *testing.T) {
 		t.Fatalf("alloc free port: %v", err)
 	}
 	freePort := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("alloc second free port: %v", err)
+	}
+	secondFreePort := ln2.Addr().(*net.TCPAddr).Port
 
 	ddSecret := "dd0123456789abcdef0123456789abcdef"
 	validSettings, _ := json.Marshal(InboundSettings{
@@ -86,13 +91,15 @@ func TestMTProtoManagerIsolatesBadInbound(t *testing.T) {
 	mgr := NewManager()
 	defer mgr.StopAll()
 
+	_ = ln.Close()
+	_ = ln2.Close()
 	err = mgr.Reconcile([]agenthub.SyncInbound{
 		{
 			InboundID:  101,
 			Tag:        "mt-bad",
 			Protocol:   "mtproto",
 			Engine:     "mtproto",
-			ListenPort: freePort + 1,
+			ListenPort: secondFreePort,
 			Enabled:    true,
 			Settings:   badSettings,
 		},

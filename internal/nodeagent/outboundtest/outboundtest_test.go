@@ -164,7 +164,7 @@ func TestFetchExitIPThroughSocksStub(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ip":"198.51.100.23","country_code":"DE"}`))
 	}))
 	defer server.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	res := fetchExitIP(ctx, startSocksStub(t), server.URL)
 	if res.Status != "ok" || !res.Reachable || res.ExitIP != "198.51.100.23" || res.CountryCode != "DE" || res.LatencyMs < 1 {

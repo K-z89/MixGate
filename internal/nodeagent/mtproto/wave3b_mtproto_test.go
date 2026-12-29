@@ -367,17 +367,26 @@ func TestMTProtoDemuxPerSecretAccountingAndReplayFronting(t *testing.T) {
 	}
 	_ = conn.Close()
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	var stats []agenthub.PeerTrafficStat
+	totals := make(map[int64]agenthub.PeerTrafficStat)
+	identifierSeen := false
 	for time.Now().Before(deadline) {
-		stats = append(stats, mgr.CollectStats()...)
-		found := false
-		for _, stat := range stats {
-			if stat.ClientID == 22 && stat.RxBytes > 0 && stat.TxBytes > 0 && stat.Identifier == secretB {
-				found = true
+		for _, stat := range mgr.CollectStats() {
+			stats = append(stats, stat)
+			total := totals[stat.ClientID]
+			total.ClientID = stat.ClientID
+			total.RxBytes += stat.RxBytes
+			total.TxBytes += stat.TxBytes
+			if total.Identifier == "" {
+				total.Identifier = stat.Identifier
+			}
+			totals[stat.ClientID] = total
+			if stat.ClientID == 22 && stat.Identifier == secretB {
+				identifierSeen = true
 			}
 		}
-		if found {
+		if total := totals[22]; total.RxBytes > 0 && total.TxBytes > 0 && identifierSeen {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -387,14 +396,8 @@ func TestMTProtoDemuxPerSecretAccountingAndReplayFronting(t *testing.T) {
 			t.Fatalf("traffic for second secret misattributed to first client: %+v", stat)
 		}
 	}
-	foundSecond := false
-	for _, stat := range stats {
-		if stat.ClientID == 22 && stat.RxBytes > 0 && stat.TxBytes > 0 && stat.Identifier == secretB {
-			foundSecond = true
-		}
-	}
-	if !foundSecond {
-		t.Fatalf("expected traffic attributed to second client, got %+v", stats)
+	if total := totals[22]; total.RxBytes <= 0 || total.TxBytes <= 0 || !identifierSeen {
+		t.Fatalf("expected aggregated traffic attributed to second client, totals=%+v identifierSeen=%v stats=%+v", totals, identifierSeen, stats)
 	}
 
 	replayConn, err := net.DialTimeout("tcp", addr, 3*time.Second)

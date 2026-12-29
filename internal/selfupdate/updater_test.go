@@ -164,7 +164,7 @@ func TestApplyUpdateMasterRelayFirstAndStallRetry(t *testing.T) {
 			if ok {
 				flusher.Flush()
 			}
-			time.Sleep(350 * time.Millisecond)
+			time.Sleep(2 * time.Second)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -193,7 +193,7 @@ func TestApplyUpdateMasterRelayFirstAndStallRetry(t *testing.T) {
 		MasterHTTPClient:  masterSrv.Client(),
 		HTTPClient:        directSrv.Client(),
 		GOARCH:            "amd64",
-		StallTimeout:      120 * time.Millisecond,
+		StallTimeout:      600 * time.Millisecond,
 		RetryBaseDelay:    20 * time.Millisecond,
 	})
 	if err != nil {
@@ -227,7 +227,7 @@ func TestApplyUpdateMasterRelayFirstAndStallRetry(t *testing.T) {
 		MasterHTTPClient:  failMaster.Client(),
 		HTTPClient:        directSrv.Client(),
 		GOARCH:            "amd64",
-		StallTimeout:      200 * time.Millisecond,
+		StallTimeout:      1 * time.Second,
 		RetryBaseDelay:    10 * time.Millisecond,
 	})
 	if err != nil {
