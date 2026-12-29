@@ -30,6 +30,9 @@ const (
 	DefaultStagingDir      = "/var/lib/mixgate/tmp"
 	DefaultApplyHelperPath = "/usr/local/libexec/mixgate-apply-update"
 
+	ApplyHelperSudoersUser       = "mixgate"
+	ApplyHelperSudoersArgPattern = "v[0-9]*"
+
 	StatusIdle        = "idle"
 	StatusDownloading = "downloading"
 	StatusVerifying   = "verifying"
@@ -473,6 +476,46 @@ type UpdateOptions struct {
 	ExecCommand       func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
+func ApplyHelperSudoersCommand() string {
+	return DefaultApplyHelperPath + " " + ApplyHelperSudoersArgPattern
+}
+
+func privilegedHelperArgs(helperPath, tag string) []string {
+	return []string{"-n", helperPath, tag}
+}
+
+func privilegedHelperError(helperPath string, out []byte, helperErr error) error {
+	msg := strings.TrimSpace(string(out))
+	var err error
+	if msg != "" {
+		err = fmt.Errorf("privileged apply helper %s failed: %w (%s)", helperPath, helperErr, msg)
+	} else {
+		err = fmt.Errorf("privileged apply helper %s failed: %w", helperPath, helperErr)
+	}
+	haystack := strings.ToLower(msg + " " + helperErr.Error())
+	for _, marker := range []string{
+		"a password is required",
+		"password is required",
+		"password for",
+		"incorrect password",
+		"a terminal is required",
+		"is not allowed to execute",
+		"not in the sudoers",
+		"sudoers",
+		"usage: mixgate-apply-update",
+		"invalid release tag",
+		"must run as root",
+		"helper version",
+		"version mismatch",
+		"command not found",
+	} {
+		if strings.Contains(haystack, marker) {
+			return fmt.Errorf("%w; the privileged update helper or sudoers rule is stale or mismatched: run `mix` -> Option 2 (Install / Update) once as root to refresh the privileged update helper and sudoers rule, then retry the Web UI update", err)
+		}
+	}
+	return err
+}
+
 func defaultIsNonRoot() bool {
 	return runtime.GOOS == "linux" && os.Geteuid() != 0
 }
@@ -586,14 +629,9 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 			execCmd = defaultExecCommand
 		}
 		report(StatusDownloading, fmt.Sprintf("applying %s via privileged helper", tag))
-		out, helperErr := execCmd(ctx, "sudo", "-n", helperPath, tag)
+		out, helperErr := execCmd(ctx, "sudo", privilegedHelperArgs(helperPath, tag)...)
 		if helperErr != nil {
-			msg := strings.TrimSpace(string(out))
-			if msg != "" {
-				err = fmt.Errorf("privileged apply helper %s failed: %w (%s)", helperPath, helperErr, msg)
-			} else {
-				err = fmt.Errorf("privileged apply helper %s failed: %w", helperPath, helperErr)
-			}
+			err = privilegedHelperError(helperPath, out, helperErr)
 			report(StatusFailed, err.Error())
 			return err
 		}

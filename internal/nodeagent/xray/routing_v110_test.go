@@ -38,17 +38,21 @@ func settingsOf(t *testing.T, entry map[string]any) map[string]any {
 	return settings
 }
 
-func firstServer(t *testing.T, entry map[string]any) map[string]any {
+func flatSettings(t *testing.T, entry map[string]any) map[string]any {
 	t.Helper()
-	servers, ok := settingsOf(t, entry)["servers"].([]any)
-	if !ok || len(servers) != 1 {
-		t.Fatalf("servers missing in %+v", entry)
+	settings := settingsOf(t, entry)
+	for _, removed := range []string{"servers", "vnext", "users"} {
+		if _, ok := settings[removed]; ok {
+			t.Fatalf("settings must not contain %q in %+v", removed, entry)
+		}
 	}
-	server, ok := servers[0].(map[string]any)
-	if !ok {
-		t.Fatalf("server malformed in %+v", entry)
+	if _, ok := settings["address"]; !ok {
+		t.Fatalf("settings.address missing in %+v", entry)
 	}
-	return server
+	if _, ok := settings["port"]; !ok {
+		t.Fatalf("settings.port missing in %+v", entry)
+	}
+	return settings
 }
 
 func TestBuildOutboundEntryWireGuardMTUAndPresharedKey(t *testing.T) {
@@ -75,12 +79,18 @@ func TestBuildOutboundEntryTorRendersLoopbackSocks(t *testing.T) {
 	if entry["protocol"] != "socks" {
 		t.Fatalf("tor protocol = %v, want socks", entry["protocol"])
 	}
-	server := firstServer(t, entry)
-	if server["address"] != "127.0.0.1" || server["port"] != float64(agenthub.TorSocksPort(12, 0)) {
-		t.Fatalf("tor server = %+v", server)
+	settings := flatSettings(t, entry)
+	if settings["address"] != "127.0.0.1" || settings["port"] != float64(agenthub.TorSocksPort(12, 0)) {
+		t.Fatalf("tor settings = %+v", settings)
+	}
+	if _, ok := settings["user"]; ok {
+		t.Fatalf("tor settings must not contain user: %+v", settings)
+	}
+	if _, ok := settings["pass"]; ok {
+		t.Fatalf("tor settings must not contain pass: %+v", settings)
 	}
 	custom := buildEntry(t, 12, "tor", `{"socksPort":19999,"provider":"tor"}`)
-	if got := firstServer(t, custom)["port"]; got != float64(19999) {
+	if got := flatSettings(t, custom)["port"]; got != float64(19999) {
 		t.Fatalf("custom tor port = %v", got)
 	}
 }
@@ -102,18 +112,59 @@ func TestBuildOutboundEntrySocksAndHTTP(t *testing.T) {
 		if entry["protocol"] != protocol {
 			t.Fatalf("%s protocol = %v", protocol, entry["protocol"])
 		}
-		server := firstServer(t, entry)
-		if server["address"] != "proxy.example.com" || server["port"] != float64(8080) {
-			t.Fatalf("%s server = %+v", protocol, server)
+		settings := flatSettings(t, entry)
+		if settings["address"] != "proxy.example.com" || settings["port"] != float64(8080) {
+			t.Fatalf("%s settings = %+v", protocol, settings)
 		}
-		users, ok := server["users"].([]any)
-		if !ok || len(users) != 1 {
-			t.Fatalf("%s users = %+v", protocol, server["users"])
+		if settings["user"] != "user" || settings["pass"] != "pass" {
+			t.Fatalf("%s auth = %+v", protocol, settings)
 		}
-		user := users[0].(map[string]any)
-		if user["user"] != "user" || user["pass"] != "pass" {
-			t.Fatalf("%s user = %+v", protocol, user)
+	}
+}
+
+func TestBuildOutboundEntrySocksAndHTTPNoAuthAndHTTPHeaders(t *testing.T) {
+	for _, protocol := range []string{"socks", "http"} {
+		entry := buildEntry(t, 3, protocol, `{"address":"proxy.example.com","port":8080}`)
+		settings := flatSettings(t, entry)
+		if _, ok := settings["user"]; ok {
+			t.Fatalf("%s settings must not contain user without auth: %+v", protocol, settings)
 		}
+		if _, ok := settings["pass"]; ok {
+			t.Fatalf("%s settings must not contain pass without auth: %+v", protocol, settings)
+		}
+		if _, ok := settings["headers"]; ok {
+			t.Fatalf("%s settings must not contain headers when unset: %+v", protocol, settings)
+		}
+	}
+	partial := buildEntry(t, 3, "socks", `{"address":"proxy.example.com","port":1080,"username":"only-user","udp":true}`)
+	settings := flatSettings(t, partial)
+	if settings["user"] != "only-user" || settings["udp"] != true {
+		t.Fatalf("socks partial auth settings = %+v", settings)
+	}
+	if _, ok := settings["pass"]; ok {
+		t.Fatalf("socks settings must not contain pass when unset: %+v", settings)
+	}
+	withHeaders := buildEntry(t, 3, "http", `{"address":"proxy.example.com","port":8080,"username":"user","password":"pass","headers":{"X-Custom":"value","Proxy-Authorization":"Basic abc"}}`)
+	settings = flatSettings(t, withHeaders)
+	headers, ok := settings["headers"].(map[string]any)
+	if !ok || headers["X-Custom"] != "value" || headers["Proxy-Authorization"] != "Basic abc" {
+		t.Fatalf("http headers = %+v", settings["headers"])
+	}
+	if settings["user"] != "user" || settings["pass"] != "pass" {
+		t.Fatalf("http auth with headers = %+v", settings)
+	}
+}
+
+func TestBuildOutboundEntryVLESSAndVMessFlat(t *testing.T) {
+	vless := buildEntry(t, 10, "vless", `{"address":"vless.example.com","port":443,"uuid":"11111111-2222-3333-4444-555555555555","flow":"xtls-rprx-vision","encryption":"none","transport":"raw","security":"reality","sni":"vless.example.com","publicKey":"pub","shortId":"abcd"}`)
+	settings := flatSettings(t, vless)
+	if settings["address"] != "vless.example.com" || settings["port"] != float64(443) || settings["id"] != "11111111-2222-3333-4444-555555555555" || settings["flow"] != "xtls-rprx-vision" || settings["encryption"] != "none" {
+		t.Fatalf("vless settings = %+v", settings)
+	}
+	vmess := buildEntry(t, 11, "vmess", `{"address":"vmess.example.com","port":443,"uuid":"11111111-2222-3333-4444-555555555555","alterId":0,"security":"auto","transport":"ws","path":"/ws","tls":true,"sni":"vmess.example.com"}`)
+	settings = flatSettings(t, vmess)
+	if settings["address"] != "vmess.example.com" || settings["port"] != float64(443) || settings["id"] != "11111111-2222-3333-4444-555555555555" || settings["alterId"] != float64(0) || settings["security"] != "auto" {
+		t.Fatalf("vmess settings = %+v", settings)
 	}
 }
 
@@ -122,9 +173,9 @@ func TestBuildOutboundEntryTrojan(t *testing.T) {
 	if entry["protocol"] != "trojan" {
 		t.Fatalf("trojan = %+v", entry)
 	}
-	server := firstServer(t, entry)
-	if server["address"] != "trojan.example.com" || server["password"] != "secret" {
-		t.Fatalf("trojan server = %+v", server)
+	settings := flatSettings(t, entry)
+	if settings["address"] != "trojan.example.com" || settings["port"] != float64(443) || settings["password"] != "secret" {
+		t.Fatalf("trojan settings = %+v", settings)
 	}
 	stream, ok := entry["streamSettings"].(map[string]any)
 	if !ok || stream["network"] != "ws" || stream["security"] != "tls" {
@@ -146,13 +197,13 @@ func TestBuildOutboundEntryTrojan(t *testing.T) {
 }
 
 func TestBuildOutboundEntryShadowsocks(t *testing.T) {
-	entry := buildEntry(t, 6, "shadowsocks", `{"address":"ss.example.com","port":8388,"method":"aes-256-gcm","password":"secret"}`)
+	entry := buildEntry(t, 6, "shadowsocks", `{"address":"ss.example.com","port":8388,"method":"aes-256-gcm","password":"secret","udp":true}`)
 	if entry["protocol"] != "shadowsocks" {
 		t.Fatalf("shadowsocks = %+v", entry)
 	}
-	server := firstServer(t, entry)
-	if server["method"] != "aes-256-gcm" || server["password"] != "secret" || server["port"] != float64(8388) {
-		t.Fatalf("shadowsocks server = %+v", server)
+	settings := flatSettings(t, entry)
+	if settings["address"] != "ss.example.com" || settings["method"] != "aes-256-gcm" || settings["password"] != "secret" || settings["port"] != float64(8388) || settings["network"] != "tcp,udp" {
+		t.Fatalf("shadowsocks settings = %+v", settings)
 	}
 }
 

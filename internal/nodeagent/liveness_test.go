@@ -233,3 +233,189 @@ func TestNodeAgentRunReconnectBackoffCappedAndEnginesUntouched(t *testing.T) {
 		t.Fatalf("reconnect must not stop engines")
 	}
 }
+
+func TestNodeAgentSyncTunnelsFloodCoalescesWithoutBlockingHeartbeat(t *testing.T) {
+	server, client := dialTestServer(t)
+	a := newLivenessAgent(t)
+	release := make(chan struct{})
+	persistStarted := make(chan struct{}, 1)
+	var persistCalls atomic.Int32
+	a.persistTunnelStateFn = func(agenthub.SyncTunnelsPayload) error {
+		persistCalls.Add(1)
+		select {
+		case persistStarted <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil
+	}
+	a.enqueueTunnelReconcileFn = func(_ []agenthub.SyncTunnelItem, onDone func(error)) {
+		onDone(nil)
+	}
+	a.activeTunnelCountFn = func() int { return 1 }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- a.serveWS(ctx, client) }()
+	defer func() {
+		cancel()
+		select {
+		case <-serveDone:
+		case <-time.After(2 * time.Second):
+			t.Errorf("serveWS did not exit after cancel")
+		}
+	}()
+
+	received := make(chan agenthub.Envelope, 512)
+	go func() {
+		for {
+			var env agenthub.Envelope
+			if err := server.ReadJSON(&env); err != nil {
+				return
+			}
+			received <- env
+		}
+	}()
+
+	sendSync := func(version int64) {
+		raw, _ := json.Marshal(agenthub.SyncTunnelsPayload{Version: version})
+		if err := server.WriteJSON(agenthub.Envelope{Type: agenthub.TypeSyncTunnels, Seq: version, Payload: raw}); err != nil {
+			t.Fatalf("send sync tunnels %d: %v", version, err)
+		}
+	}
+	sendSync(1)
+	select {
+	case <-persistStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("persist did not start")
+	}
+	for v := int64(2); v <= 12; v++ {
+		sendSync(v)
+	}
+
+	heartbeats := 0
+	acks := 0
+	deadline := time.After(5 * time.Second)
+collect:
+	for heartbeats < 20 {
+		select {
+		case env := <-received:
+			switch env.Type {
+			case agenthub.TypeHeartbeatTelemetry:
+				heartbeats++
+			case agenthub.TypeSyncAck:
+				acks++
+			}
+		case <-deadline:
+			break collect
+		}
+	}
+	if heartbeats < 20 {
+		t.Fatalf("heartbeat must keep flowing while tunnel persist blocked and dispatch flooded, got %d", heartbeats)
+	}
+	if acks != 0 {
+		t.Fatalf("ack must wait for persist+reconcile, got %d acks early", acks)
+	}
+	select {
+	case err := <-serveDone:
+		t.Fatalf("connection must stay alive via ping/pong during flooded dispatch, got %v", err)
+	default:
+	}
+
+	close(release)
+	ackVersions := map[int64]bool{}
+	ackDeadline := time.After(3 * time.Second)
+	for len(ackVersions) < 12 {
+		select {
+		case env := <-received:
+			if env.Type != agenthub.TypeSyncAck {
+				continue
+			}
+			var ack agenthub.SyncAckPayload
+			if err := json.Unmarshal(env.Payload, &ack); err != nil {
+				t.Fatalf("ack unmarshal: %v", err)
+			}
+			if !ack.Success {
+				t.Fatalf("ack for version %d must succeed: %+v", ack.Version, ack)
+			}
+			ackVersions[ack.Version] = true
+		case <-ackDeadline:
+			t.Fatalf("timed out waiting acks, got %v", ackVersions)
+		}
+	}
+	if got := persistCalls.Load(); got != 2 {
+		t.Fatalf("flooded sync tunnels must coalesce to first+latest persist, got %d persists", got)
+	}
+}
+
+func TestNodeAgentSyncStateTimeoutSurfacesErrorAndAckWaitsForCompletion(t *testing.T) {
+	a := newLivenessAgent(t)
+	a.syncStateTimeout = 50 * time.Millisecond
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	a.reconcileStateFn = func(agenthub.SyncStatePayload) error {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil
+	}
+	acks := make(chan agenthub.Envelope, 8)
+	send := func(env agenthub.Envelope) error {
+		acks <- env
+		return nil
+	}
+	raw, _ := json.Marshal(agenthub.SyncStatePayload{Version: 9})
+	a.enqueueSyncState(agenthub.Envelope{Type: agenthub.TypeSyncState, Seq: 9, Payload: raw}, send)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("reconcile did not start")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		found := false
+		a.errMu.Lock()
+		for _, msg := range a.recentErrs {
+			if strings.Contains(msg, "sync state reconcile exceeded") {
+				found = true
+			}
+		}
+		a.errMu.Unlock()
+		if found {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("watchdog timeout must surface in heartbeat error log")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case env := <-acks:
+		t.Fatalf("ack must not be sent before reconcile completes, got %+v", env)
+	default:
+	}
+
+	close(release)
+	ackDeadline := time.After(3 * time.Second)
+	for {
+		select {
+		case env := <-acks:
+			if env.Type != agenthub.TypeSyncAck {
+				continue
+			}
+			var ack agenthub.SyncAckPayload
+			if err := json.Unmarshal(env.Payload, &ack); err != nil {
+				t.Fatalf("ack unmarshal: %v", err)
+			}
+			if !ack.Success || ack.Version != 9 {
+				t.Fatalf("unexpected ack after late reconcile completion: %+v", ack)
+			}
+			return
+		case <-ackDeadline:
+			t.Fatalf("timed out waiting ack after reconcile completion")
+		}
+	}
+}

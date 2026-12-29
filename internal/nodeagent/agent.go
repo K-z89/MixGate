@@ -213,8 +213,10 @@ type Agent struct {
 	syncSignal  chan struct{}
 	syncOnce    sync.Once
 
-	tunnelQueue chan syncStateWaiter
-	tunnelOnce  sync.Once
+	tunnelMu      sync.Mutex
+	tunnelPending *syncStateJob
+	tunnelSignal  chan struct{}
+	tunnelOnce    sync.Once
 }
 
 type syncStateWaiter struct {
@@ -742,7 +744,9 @@ func (a *Agent) runSyncStateJob(job *syncStateJob) {
 	case success = <-done:
 		timer.Stop()
 	case <-timer.C:
-		log.Printf("node_mix sync state reconcile exceeded %s; heartbeat and ping continue, ack still sent only after reconcile completes", timeout)
+		msg := fmt.Sprintf("sync state reconcile exceeded %s; heartbeat and ping continue, ack still sent only after reconcile completes", timeout)
+		log.Printf("node_mix %s", msg)
+		a.recordError(msg)
 		success = <-done
 	}
 	for _, waiter := range job.waiters {
@@ -796,57 +800,115 @@ func (a *Agent) handleSyncState(env agenthub.Envelope, sendEnvelope func(agenthu
 	return applyErr == nil
 }
 
+func (a *Agent) reconcileTimeout() time.Duration {
+	if a.syncStateTimeout > 0 {
+		return a.syncStateTimeout
+	}
+	return 2 * time.Minute
+}
+
 func (a *Agent) dispatchSyncTunnels(env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) {
 	a.tunnelOnce.Do(func() {
-		a.tunnelQueue = make(chan syncStateWaiter, 8)
-		go func() {
-			for job := range a.tunnelQueue {
-				a.handleSyncTunnels(job.env, job.send)
-			}
-		}()
+		a.tunnelSignal = make(chan struct{}, 1)
+		go a.tunnelDispatchWorker()
 	})
+	a.tunnelMu.Lock()
+	if a.tunnelPending == nil {
+		a.tunnelPending = &syncStateJob{env: env, send: sendEnvelope}
+	} else {
+		a.tunnelPending.waiters = append(a.tunnelPending.waiters, syncStateWaiter{env: a.tunnelPending.env, send: a.tunnelPending.send})
+		a.tunnelPending.env = env
+		a.tunnelPending.send = sendEnvelope
+	}
+	a.tunnelMu.Unlock()
 	select {
-	case a.tunnelQueue <- syncStateWaiter{env: env, send: sendEnvelope}:
+	case a.tunnelSignal <- struct{}{}:
 	default:
-		log.Printf("node_mix sync tunnels dispatch queue full, handling inline")
-		a.handleSyncTunnels(env, sendEnvelope)
+	}
+}
+
+func (a *Agent) tunnelDispatchWorker() {
+	for range a.tunnelSignal {
+		for {
+			a.tunnelMu.Lock()
+			job := a.tunnelPending
+			a.tunnelPending = nil
+			a.tunnelMu.Unlock()
+			if job == nil {
+				break
+			}
+			a.handleSyncTunnelsJob(job)
+		}
+	}
+}
+
+func (a *Agent) ackSyncTunnelsJob(job *syncStateJob, version int64, success bool, message string) {
+	sendSyncAck(job.send, version, agenthub.SyncAckPayload{
+		Version: version,
+		Success: success,
+		Message: message,
+	})
+	for _, waiter := range job.waiters {
+		var superseded agenthub.SyncTunnelsPayload
+		waiterVersion := waiter.env.Seq
+		if err := json.Unmarshal(waiter.env.Payload, &superseded); err == nil && superseded.Version != 0 {
+			waiterVersion = superseded.Version
+		}
+		waiterMessage := "superseded by newer sync tunnels; latest tunnels applied"
+		if !success {
+			waiterMessage = "superseded by newer sync tunnels; latest tunnel reconcile failed: " + message
+		}
+		sendSyncAck(waiter.send, waiterVersion, agenthub.SyncAckPayload{
+			Version: waiterVersion,
+			Success: success,
+			Message: waiterMessage,
+		})
 	}
 }
 
 func (a *Agent) handleSyncTunnels(env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) {
+	a.handleSyncTunnelsJob(&syncStateJob{env: env, send: sendEnvelope})
+}
+
+func (a *Agent) handleSyncTunnelsJob(job *syncStateJob) {
+	env := job.env
+	sendEnvelope := job.send
 	var tunState agenthub.SyncTunnelsPayload
 	if err := json.Unmarshal(env.Payload, &tunState); err != nil {
 		msg := "invalid sync tunnels payload: " + err.Error()
 		a.recordError(msg)
-		sendSyncAck(sendEnvelope, env.Seq, agenthub.SyncAckPayload{
-			Version: env.Seq,
-			Success: false,
-			Message: msg,
-		})
+		a.ackSyncTunnelsJob(job, env.Seq, false, msg)
 		return
 	}
 	if err := a.persistTunnelState(tunState); err != nil {
 		msg := "persist tunnel state: " + err.Error()
 		a.recordError(msg)
-		sendSyncAck(sendEnvelope, tunState.Version, agenthub.SyncAckPayload{
-			Version: tunState.Version,
-			Success: false,
-			Message: msg,
-		})
+		a.ackSyncTunnelsJob(job, tunState.Version, false, msg)
 		return
 	}
-	a.enqueueTunnelReconcile(tunState.Tunnels, func(applyErr error) {
-		ack := agenthub.SyncAckPayload{
-			Version: tunState.Version,
-			Success: applyErr == nil,
+	done := make(chan struct{})
+	var doneOnce sync.Once
+	finish := func() { doneOnce.Do(func() { close(done) }) }
+	timeout := a.reconcileTimeout()
+	go func() {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			msg := fmt.Sprintf("tunnel reconcile exceeded %s; heartbeat and ping continue, ack still sent only after reconcile completes", timeout)
+			log.Printf("node_mix %s", msg)
+			a.recordError(msg)
 		}
+	}()
+	a.enqueueTunnelReconcile(tunState.Tunnels, func(applyErr error) {
+		finish()
 		if applyErr != nil {
 			a.recordError("tunnel: " + applyErr.Error())
-			ack.Message = fmt.Sprintf("tunnel reconcile failed: %s active_tunnels=%d", applyErr.Error(), a.activeTunnelCount())
+			a.ackSyncTunnelsJob(job, tunState.Version, false, fmt.Sprintf("tunnel reconcile failed: %s active_tunnels=%d", applyErr.Error(), a.activeTunnelCount()))
 		} else {
-			ack.Message = fmt.Sprintf("tunnel reconcile complete active_tunnels=%d", a.activeTunnelCount())
+			a.ackSyncTunnelsJob(job, tunState.Version, true, fmt.Sprintf("tunnel reconcile complete active_tunnels=%d", a.activeTunnelCount()))
 		}
-		sendSyncAck(sendEnvelope, tunState.Version, ack)
 		_ = sendEnvelope(a.heartbeatEnvelope())
 	})
 }
@@ -962,6 +1024,7 @@ func (a *Agent) connectAndServe(ctx context.Context) (bool, error) {
 }
 
 func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
+	defer ws.Close()
 	liveness := a.controlLiveness()
 	refreshReadDeadline := agenthub.InstallControlLiveness(ws, liveness)
 
