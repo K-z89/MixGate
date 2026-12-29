@@ -84,6 +84,7 @@ func EnsureCAWithBits(ctx context.Context, store *database.Store, bits int, extr
 	srvCertPEM, _, errSC := store.GetSetting(ctx, SettingServerCertPEM)
 	srvKeyPEM, _, errSK := store.GetSetting(ctx, SettingServerKeyPEM)
 	if errSC == nil && errSK == nil && srvCertPEM != "" && srvKeyPEM != "" {
+		srvCertPEM = string(appendChainPEM([]byte(srvCertPEM), ca.CertPEM))
 		pair, err := tls.X509KeyPair([]byte(srvCertPEM), []byte(srvKeyPEM))
 		if err == nil && len(pair.Certificate) > 0 {
 			if leaf, parseErr := x509.ParseCertificate(pair.Certificate[0]); parseErr == nil {
@@ -243,8 +244,61 @@ func (c *CA) IssueServerCert(bits int, extraHosts ...string) ([]byte, []byte, er
 		return nil, nil, fmt.Errorf("sign server cert: %w", err)
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	certPEM = appendChainPEM(certPEM, c.CertPEM)
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 	return certPEM, keyPEM, nil
+}
+
+func appendChainPEM(certPEM, chainPEM []byte) []byte {
+	if len(chainPEM) == 0 {
+		return certPEM
+	}
+	chainBlock, _ := pem.Decode(chainPEM)
+	if chainBlock == nil {
+		return certPEM
+	}
+	rest := certPEM
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type == "CERTIFICATE" && subtle.ConstantTimeCompare(block.Bytes, chainBlock.Bytes) == 1 {
+			return certPEM
+		}
+	}
+	out := make([]byte, 0, len(certPEM)+len(chainPEM)+1)
+	out = append(out, certPEM...)
+	if len(out) > 0 && out[len(out)-1] != '\n' {
+		out = append(out, '\n')
+	}
+	out = append(out, chainPEM...)
+	return out
+}
+
+func parseCertPEM(certPEM []byte) ([]*x509.Certificate, error) {
+	var certs []*x509.Certificate
+	rest := certPEM
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse certificate PEM: %w", err)
+		}
+		certs = append(certs, cert)
+	}
+	if len(certs) == 0 {
+		return nil, errors.New("no certificate found in PEM")
+	}
+	return certs, nil
 }
 
 func (c *CA) SignAgentCSR(csrPEM []byte, nodeUUID string, ttl time.Duration) ([]byte, string, error) {
@@ -373,6 +427,15 @@ func (c *CA) ServerTLSConfig() *tls.Config {
 	}
 }
 
+func (c *CA) ControlPlaneTLSConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		ClientAuth:   tls.VerifyClientCertIfGiven,
+		ClientCAs:    c.CertPool(),
+		Certificates: []tls.Certificate{c.ServerCert},
+	}
+}
+
 func ClientTLSConfig(caPEM, certPEM, keyPEM []byte, serverName string) (*tls.Config, error) {
 	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
@@ -492,43 +555,126 @@ func ValidateEnrollURL(rawURL string) (*url.URL, error) {
 	}
 }
 
+var systemCertPool = x509.SystemCertPool
+
+func mergedEnrollRootPool(caPEM []byte) (*x509.CertPool, []*x509.Certificate, error) {
+	pool, err := systemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	var anchors []*x509.Certificate
+	if len(caPEM) > 0 {
+		parsed, parseErr := parseCertPEM(caPEM)
+		if parseErr != nil {
+			return nil, nil, errors.New("invalid CA certificate PEM")
+		}
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, nil, errors.New("invalid CA certificate PEM")
+		}
+		anchors = parsed
+	}
+	return pool, anchors, nil
+}
+
+func NormalizePinSHA256(pin string) string {
+	cleaned := strings.ToLower(strings.TrimSpace(pin))
+	cleaned = strings.ReplaceAll(cleaned, ":", "")
+	cleaned = strings.ReplaceAll(cleaned, " ", "")
+	return cleaned
+}
+
 func BuildEnrollTLSConfig(caPEM []byte, caPinSHA256 string) (*tls.Config, error) {
+	pool, anchors, err := mergedEnrollRootPool(caPEM)
+	if err != nil {
+		return nil, err
+	}
 	cfg := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: false,
+		RootCAs:            pool,
 	}
-	if len(caPEM) > 0 {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(caPEM) {
-			return nil, errors.New("invalid CA certificate PEM")
-		}
-		cfg.RootCAs = pool
+	pin := NormalizePinSHA256(caPinSHA256)
+	if pin == "" {
+		return cfg, nil
 	}
-	pin := strings.ToLower(strings.TrimSpace(caPinSHA256))
-	if pin != "" {
-		pinBytes, err := hex.DecodeString(pin)
-		if err != nil || len(pinBytes) != sha256.Size {
-			return nil, errors.New("ca_pin must be a 64-character hex SHA-256 fingerprint")
+	pinBytes, err := hex.DecodeString(pin)
+	if err != nil || len(pinBytes) != sha256.Size {
+		return nil, errors.New("ca_pin must be a 64-character hex SHA-256 fingerprint")
+	}
+	cfg.InsecureSkipVerify = true
+	cfg.VerifyConnection = func(state tls.ConnectionState) error {
+		return verifyPinnedEnrollPeer(state, pool, anchors, pinBytes)
+	}
+	return cfg, nil
+}
+
+func fingerprintMatches(cert *x509.Certificate, pinBytes []byte) bool {
+	if cert == nil {
+		return false
+	}
+	sum := sha256.Sum256(cert.Raw)
+	return subtle.ConstantTimeCompare(sum[:], pinBytes) == 1
+}
+
+func verifyPinnedEnrollPeer(state tls.ConnectionState, roots *x509.CertPool, anchors []*x509.Certificate, pinBytes []byte) error {
+	if len(state.PeerCertificates) == 0 {
+		return errors.New("peer presented no TLS certificates")
+	}
+	leaf := state.PeerCertificates[0]
+	pinMatchesLeaf := fingerprintMatches(leaf, pinBytes)
+	pinMatchesPresented := false
+	for _, cert := range state.PeerCertificates {
+		if fingerprintMatches(cert, pinBytes) {
+			pinMatchesPresented = true
 		}
-		cfg.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-			for _, raw := range rawCerts {
-				sum := sha256.Sum256(raw)
-				if subtle.ConstantTimeCompare(sum[:], pinBytes) == 1 {
+	}
+	pinMatchesAnchor := false
+	for _, cert := range anchors {
+		if fingerprintMatches(cert, pinBytes) {
+			pinMatchesAnchor = true
+		}
+	}
+	if !pinMatchesPresented && !pinMatchesAnchor {
+		return errors.New("peer certificate does not match pinned SHA-256 fingerprint")
+	}
+	intermediates := x509.NewCertPool()
+	for _, cert := range state.PeerCertificates[1:] {
+		intermediates.AddCert(cert)
+	}
+	chains, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	})
+	if err == nil {
+		for _, chain := range chains {
+			for _, cert := range chain {
+				if fingerprintMatches(cert, pinBytes) {
 					return nil
 				}
 			}
-			for _, chain := range verifiedChains {
-				for _, cert := range chain {
-					sum := sha256.Sum256(cert.Raw)
-					if subtle.ConstantTimeCompare(sum[:], pinBytes) == 1 {
-						return nil
-					}
+		}
+		return errors.New("verified chain does not contain pinned SHA-256 fingerprint")
+	}
+	if pinMatchesLeaf {
+		now := time.Now().UTC()
+		if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+			return errors.New("pinned peer certificate is expired or not yet valid")
+		}
+		if len(leaf.ExtKeyUsage) > 0 {
+			serverAuth := false
+			for _, usage := range leaf.ExtKeyUsage {
+				if usage == x509.ExtKeyUsageServerAuth || usage == x509.ExtKeyUsageAny {
+					serverAuth = true
 				}
 			}
-			return errors.New("peer certificate does not match pinned SHA-256 fingerprint")
+			if !serverAuth {
+				return errors.New("pinned peer certificate is not valid for server authentication")
+			}
 		}
+		return nil
 	}
-	return cfg, nil
+	return fmt.Errorf("pinned peer certificate chain verification failed: %w", err)
 }
 
 func HashToken(token string) string {

@@ -11,7 +11,11 @@ CLI_ALIAS="/usr/local/bin/mixgate"
 DATA_DIR="/var/lib/mixgate"
 ENV_FILE="/etc/mixgate/master.env"
 CONFIG_ENV_FILE="/etc/mixgate/config.env"
-NODE_CRED_DIR="/etc/mixgate/node_mix"
+NODE_DATA_DIR="/var/lib/mixgate/node_mix"
+NODE_LEGACY_CRED_DIR="/etc/mixgate/node_mix"
+NODE_CRED_DIR="${NODE_DATA_DIR}"
+CONTROL_PORT=""
+CONTROL_PORT_OVERRIDE="${MIXGATE_CONTROL_PORT:-}"
 SERVICE_FILE="/etc/systemd/system/mixgate.service"
 NODE_SERVICE_FILE="/etc/systemd/system/node_mix.service"
 BOT_DIR="/opt/mixgate-bot"
@@ -77,11 +81,16 @@ is_reserved_port() {
 }
 
 pick_random_port() {
-  local exclude="${1:-0}"
-  local attempt port
+  local attempt port excluded skip
   for attempt in $(seq 1 200); do
     port="$(( (RANDOM * 32768 + RANDOM) % 50001 + 10000 ))"
-    if [[ "${port}" -eq "${exclude}" ]] || is_reserved_port "${port}"; then
+    skip=0
+    for excluded in "$@"; do
+      if [[ -n "${excluded}" && "${port}" -eq "${excluded}" ]]; then
+        skip=1
+      fi
+    done
+    if [[ "${skip}" -eq 1 ]] || is_reserved_port "${port}"; then
       continue
     fi
     if ! is_port_in_use "${port}"; then
@@ -105,6 +114,82 @@ validate_port_input() {
     return 1
   fi
   return 0
+}
+
+validate_control_port_input() {
+  local val="$1"
+  if [[ ! "${val}" =~ ^[0-9]+$ ]] || (( val < 1024 || val > 65535 )); then
+    return 1
+  fi
+  if [[ "${val}" -eq 80 || "${val}" -eq 443 ]]; then
+    return 1
+  fi
+  if is_port_in_use "${val}"; then
+    return 1
+  fi
+  return 0
+}
+
+resolve_node_data_dir() {
+  if [[ -f "${NODE_LEGACY_CRED_DIR}/agent.json" ]]; then
+    printf "%s" "${NODE_LEGACY_CRED_DIR}"
+  else
+    printf "%s" "${NODE_DATA_DIR}"
+  fi
+}
+
+existing_control_port() {
+  if [[ -f "${ENV_FILE}" ]]; then
+    grep -E '^MIXGATE_CONTROL_PORT=' "${ENV_FILE}" | tail -n 1 | cut -d= -f2- || true
+  fi
+}
+
+sync_local_agent_control_port() {
+  local port="$1"
+  local dir agent_file tmp_file
+  for dir in "${NODE_DATA_DIR}" "${NODE_LEGACY_CRED_DIR}"; do
+    agent_file="${dir}/agent.json"
+    if [[ -f "${agent_file}" ]]; then
+      tmp_file="$(mktemp)"
+      sed -E "s/\"control_port\"[[:space:]]*:[[:space:]]*[0-9]+/\"control_port\": ${port}/" "${agent_file}" > "${tmp_file}"
+      cat "${tmp_file}" > "${agent_file}"
+      rm -f "${tmp_file}"
+    fi
+  done
+}
+
+allow_control_port_firewall() {
+  local port="$1"
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    ufw allow "${port}/tcp" >/dev/null 2>&1 || log_warn "Could not allow control port ${port}/tcp in ufw; open it manually."
+  fi
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1 || log_warn "Could not allow control port ${port}/tcp in firewalld; open it manually."
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+}
+
+parse_install_args() {
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --control-port)
+        if [[ "$#" -lt 2 ]]; then
+          log_err "--control-port requires a port number."
+          exit 1
+        fi
+        CONTROL_PORT_OVERRIDE="$2"
+        shift 2
+        ;;
+      --control-port=*)
+        CONTROL_PORT_OVERRIDE="${1#--control-port=}"
+        shift
+        ;;
+      *)
+        log_err "Unknown installer argument: $1 (supported: --control-port <port>)"
+        exit 1
+        ;;
+    esac
+  done
 }
 
 generate_random_password() {
@@ -279,14 +364,20 @@ install_and_enroll_local_node() {
   verify_sha256_strict "${tmp_dir}" "node_mix_menu.sh"
   install -m 0755 "${tmp_dir}/node_mix_menu.sh" "${NODE_MENU_PATH}"
 
+  NODE_CRED_DIR="$(resolve_node_data_dir)"
+  mkdir -p "${NODE_CRED_DIR}"
+  chmod 0700 "${NODE_CRED_DIR}"
   log_info "Pre-authorizing Local Server mTLS credentials..."
   local enroll_args=(enroll-local-node --name "Local Server" --output-dir "${NODE_CRED_DIR}")
   if [[ -n "${pub_ip}" ]]; then
     enroll_args+=(--public-ip "${pub_ip}")
   fi
-  DB_TYPE="${DB_TYPE}" DB_DSN="${DB_DSN}" MIXGATE_DATA_DIR="${DATA_DIR}" MIXGATE_CONFIG_ENV="${CONFIG_ENV_FILE}" "${BIN_PATH}" "${enroll_args[@]}"
+  DB_TYPE="${DB_TYPE}" DB_DSN="${DB_DSN}" MIXGATE_DATA_DIR="${DATA_DIR}" MIXGATE_CONFIG_ENV="${CONFIG_ENV_FILE}" MIXGATE_CONTROL_PORT="${CONTROL_PORT}" "${BIN_PATH}" "${enroll_args[@]}"
+  sync_local_agent_control_port "${CONTROL_PORT}"
   chown -R mixgate:mixgate "${DATA_DIR}"
   chmod 0700 "${DATA_DIR}"
+  chown -R root:root "${NODE_CRED_DIR}"
+  chmod 0700 "${NODE_CRED_DIR}"
 
   cat > "${NODE_SERVICE_FILE}" <<EOF
 [Unit]
@@ -619,7 +710,7 @@ MIXGATE_DATA_DIR=${DATA_DIR}
 MIXGATE_CONFIG_ENV=${CONFIG_ENV_FILE}
 MIXGATE_PANEL_PORT=${PANEL_PORT}
 MIXGATE_SUB_PORT=${SUB_PORT}
-MIXGATE_CONTROL_PORT=2083
+MIXGATE_CONTROL_PORT=${CONTROL_PORT}
 MIXGATE_PUBLIC_IP=${public_ip}
 MIXGATE_SECURE_COOKIES=auto
 TRUSTED_PROXIES=
@@ -656,6 +747,7 @@ EOF
 }
 
 main() {
+  parse_install_args "$@"
   require_root
   local arch tmp_dir
   arch="$(detect_os_arch)"
@@ -667,14 +759,20 @@ main() {
 
   prompt_database_engine
 
+  local preset_control_port=""
+  if [[ -n "${CONTROL_PORT_OVERRIDE}" ]]; then
+    preset_control_port="${CONTROL_PORT_OVERRIDE}"
+  else
+    preset_control_port="$(existing_control_port)"
+  fi
   PANEL_PORT=""
   while true; do
     read -r -p "Enter Panel Port (1024-65535, excluding 2083; press Enter for random): " input_panel || true
     if [[ -z "${input_panel}" ]]; then
-      PANEL_PORT="$(pick_random_port 0)"
+      PANEL_PORT="$(pick_random_port "${preset_control_port}")"
       log_ok "Assigned random Panel Port: ${PANEL_PORT}"
       break
-    elif validate_port_input "${input_panel}"; then
+    elif validate_port_input "${input_panel}" && [[ "${input_panel}" != "${preset_control_port}" ]]; then
       PANEL_PORT="${input_panel}"
       break
     else
@@ -686,10 +784,10 @@ main() {
   while true; do
     read -r -p "Enter Sub Link Port (1024-65535, excluding 2083 & ${PANEL_PORT}; press Enter for random): " input_sub || true
     if [[ -z "${input_sub}" ]]; then
-      SUB_PORT="$(pick_random_port "${PANEL_PORT}")"
+      SUB_PORT="$(pick_random_port "${PANEL_PORT}" "${preset_control_port}")"
       log_ok "Assigned random Sub Link Port: ${SUB_PORT}"
       break
-    elif validate_port_input "${input_sub}" && [[ "${input_sub}" -ne "${PANEL_PORT}" ]] && [[ "${input_sub}" -ne 2083 ]]; then
+    elif validate_port_input "${input_sub}" && [[ "${input_sub}" -ne "${PANEL_PORT}" ]] && [[ "${input_sub}" != "${preset_control_port}" ]] && [[ "${input_sub}" -ne 2083 ]]; then
       SUB_PORT="${input_sub}"
       break
     else
@@ -697,17 +795,47 @@ main() {
     fi
   done
 
+  CONTROL_PORT=""
+  if [[ -n "${preset_control_port}" ]]; then
+    if [[ "${preset_control_port}" =~ ^[0-9]+$ ]] && (( preset_control_port >= 1024 && preset_control_port <= 65535 )) && [[ "${preset_control_port}" -ne 80 && "${preset_control_port}" -ne 443 && "${preset_control_port}" -ne "${PANEL_PORT}" && "${preset_control_port}" -ne "${SUB_PORT}" ]]; then
+      if [[ -n "${CONTROL_PORT_OVERRIDE}" && "${preset_control_port}" != "$(existing_control_port)" ]] && is_port_in_use "${preset_control_port}"; then
+        log_err "Requested control port ${preset_control_port} is already in use."
+        exit 1
+      fi
+      CONTROL_PORT="${preset_control_port}"
+      log_ok "Using Control Port: ${CONTROL_PORT}"
+    else
+      log_err "Invalid or conflicting control port: ${preset_control_port} (must be 1024-65535 and differ from Panel/Sub ports)."
+      exit 1
+    fi
+  else
+    while true; do
+      read -r -p "Enter Control Port (1024-65535, excluding ${PANEL_PORT} & ${SUB_PORT}; press Enter for random): " input_control || true
+      if [[ -z "${input_control}" ]]; then
+        CONTROL_PORT="$(pick_random_port "${PANEL_PORT}" "${SUB_PORT}")"
+        log_ok "Assigned random Control Port: ${CONTROL_PORT}"
+        break
+      elif validate_control_port_input "${input_control}" && [[ "${input_control}" -ne "${PANEL_PORT}" && "${input_control}" -ne "${SUB_PORT}" ]]; then
+        CONTROL_PORT="${input_control}"
+        break
+      else
+        log_warn "Invalid, reserved (80/443), in-use, or conflicts with Panel/Sub Port. Enter an available port between 1024 and 65535, or press Enter."
+      fi
+    done
+  fi
+
   DETECTED_PUBLIC_IP=""
   enable_bbr
   write_systemd_unit
 
   log_info "Initializing encrypted MixGate database (${DB_TYPE}) and configuration..."
-  INIT_OUTPUT="$(DB_TYPE="${DB_TYPE}" DB_DSN="${DB_DSN}" MIXGATE_DATA_DIR="${DATA_DIR}" MIXGATE_CONFIG_ENV="${CONFIG_ENV_FILE}" MIXGATE_PUBLIC_IP="${DETECTED_PUBLIC_IP}" "${BIN_PATH}" init-config --panel-port "${PANEL_PORT}" --sub-port "${SUB_PORT}")"
+  INIT_OUTPUT="$(DB_TYPE="${DB_TYPE}" DB_DSN="${DB_DSN}" MIXGATE_DATA_DIR="${DATA_DIR}" MIXGATE_CONFIG_ENV="${CONFIG_ENV_FILE}" MIXGATE_CONTROL_PORT="${CONTROL_PORT}" MIXGATE_PUBLIC_IP="${DETECTED_PUBLIC_IP}" "${BIN_PATH}" init-config --panel-port "${PANEL_PORT}" --sub-port "${SUB_PORT}")"
   chown -R mixgate:mixgate "${DATA_DIR}"
   chown mixgate:mixgate "${CONFIG_ENV_FILE}" "${ENV_FILE}"
   chmod 0640 "${CONFIG_ENV_FILE}" "${ENV_FILE}"
   printf "%s\n" "${INIT_OUTPUT}"
 
+  allow_control_port_firewall "${CONTROL_PORT}"
   log_info "Starting mixgate.service..."
   systemctl restart mixgate.service
   sleep 1
@@ -734,7 +862,7 @@ main() {
   printf "  DB Engine    : %s\n" "${DB_TYPE}"
   printf "  Panel Port   : %s\n" "${PANEL_PORT}"
   printf "  Sub Port     : %s\n" "${SUB_PORT}"
-  printf "  Control Port : 2083 (mTLS)\n"
+  printf "  Control Port : %s (mTLS)\n" "${CONTROL_PORT}"
   printf "  Server IP    : %s\n" "${display_host}"
   printf "  CLI Command  : ${BOLD}mix${RESET} (or ${BOLD}mixgate${RESET})\n\n"
 }

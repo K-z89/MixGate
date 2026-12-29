@@ -137,6 +137,11 @@ func TestBootstrapScriptEndpoints(t *testing.T) {
 	authMgr, _ := auth.NewManager("0123456789abcdef0123456789abcdef", time.Hour, false)
 	limiter := auth.NewRateLimiter(5, 15*time.Minute, 15*time.Minute)
 	srv := api.NewServer(cfg, store, authMgr, limiter, nil)
+	ca, err := pki.EnsureCA(context.Background(), store, "", cfg.PublicIP)
+	if err != nil {
+		t.Fatalf("ensure CA: %v", err)
+	}
+	srv.SetControlPlane(ca, nil)
 	handler := srv.Handler()
 
 	ctx := context.Background()
@@ -159,7 +164,7 @@ func TestBootstrapScriptEndpoints(t *testing.T) {
 		t.Fatalf("bootstrap node expected 200, got %d (%s)", recNode.Code, recNode.Body.String())
 	}
 	bodyNode := recNode.Body.String()
-	if !strings.HasPrefix(bodyNode, "#!/usr/bin/env bash") || !strings.Contains(bodyNode, nodeToken) || !strings.Contains(bodyNode, "sha256sum -c -") {
+	if !strings.HasPrefix(bodyNode, "#!/usr/bin/env bash") || !strings.Contains(bodyNode, nodeToken) || !strings.Contains(bodyNode, "sha256sum -c -") || !strings.Contains(bodyNode, "MASTER_URL='https://example.com:2083'") || !strings.Contains(bodyNode, "CA_PIN='") || strings.Contains(bodyNode, "MASTER_URL='http://") {
 		t.Fatalf("unexpected node bootstrap script content")
 	}
 

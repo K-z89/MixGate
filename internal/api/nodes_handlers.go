@@ -235,6 +235,12 @@ func (s *Server) handleCreateEnrollToken(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	plan, planErr := s.resolveBootstrapPlan(r)
+	if planErr != nil {
+		writeError(w, http.StatusServiceUnavailable, planErr.Error())
+		return
+	}
+
 	rawToken, err := crypto.RandomTokenHex(24)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to generate enrollment token")
@@ -247,12 +253,19 @@ func (s *Server) handleCreateEnrollToken(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	masterURL := s.resolveMasterEnrollURL(r)
 	bootstrapKind := "node"
 	if targetType == models.NodeRoleMixel {
 		bootstrapKind = "mixel"
 	}
-	cmd := "bash <(curl -fsSL " + shellSingleQuote(masterURL+"/api/bootstrap/"+bootstrapKind+"/"+rawToken) + ")"
+	curlPin := plan.curlPin
+	if plan.viaControl {
+		curlPin = s.ControlPinnedPubkey()
+	}
+	curlArgs := "-fsSL"
+	if curlPin != "" {
+		curlArgs += " --pinnedpubkey " + shellSingleQuote(curlPin)
+	}
+	cmd := "bash <(curl " + curlArgs + " " + shellSingleQuote(plan.masterURL+"/api/bootstrap/"+bootstrapKind+"/"+rawToken) + ")"
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":       rawToken,

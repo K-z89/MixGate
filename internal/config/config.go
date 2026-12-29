@@ -20,22 +20,22 @@ const Version = "0.4.0"
 const DefaultConfigEnvPath = "/etc/mixgate/config.env"
 
 type Config struct {
-	DataDir       string
-	DBType        string
-	DBDSN         string
-	DBPath        string
-	ConfigEnvPath string
-	MasterKeyPath string
-	MasterKeyHex  string
-	JWTSecret     string
-	PanelHost     string
-	PanelPort     int
-	SubHost       string
-	SubPort       int
-	ControlHost   string
-	ControlPort   int
-	PanelDomain   string
-	SubDomain     string
+	DataDir           string
+	DBType            string
+	DBDSN             string
+	DBPath            string
+	ConfigEnvPath     string
+	MasterKeyPath     string
+	MasterKeyHex      string
+	JWTSecret         string
+	PanelHost         string
+	PanelPort         int
+	SubHost           string
+	SubPort           int
+	ControlHost       string
+	ControlPort       int
+	PanelDomain       string
+	SubDomain         string
 	PublicIP          string
 	SecureCookies     bool
 	SecureCookiesMode string
@@ -50,19 +50,22 @@ type PersistedDBConfig struct {
 
 func Load() (*Config, error) {
 	configEnvPath := getEnv("MIXGATE_CONFIG_ENV", DefaultConfigEnvPath)
-	fileEnv := readEnvFile(configEnvPath)
+	fileEnv := readEnvFile(filepath.Join(filepath.Dir(configEnvPath), "master.env"))
+	for k, v := range readEnvFile(configEnvPath) {
+		fileEnv[k] = v
+	}
 
 	dataDir := getEnvWithFallback("MIXGATE_DATA_DIR", fileEnv, "./data")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 
-	panelPort, err := getPortEnv("MIXGATE_PANEL_PORT", 2053)
+	panelPort, err := getPortEnv("MIXGATE_PANEL_PORT", fileEnv, 2053)
 	if err != nil {
 		return nil, err
 	}
 
-	subPort, err := getPortEnv("MIXGATE_SUB_PORT", 2096)
+	subPort, err := getPortEnv("MIXGATE_SUB_PORT", fileEnv, 2096)
 	if err != nil {
 		return nil, err
 	}
@@ -74,9 +77,12 @@ func Load() (*Config, error) {
 		}
 	}
 
-	controlPort, err := getPortEnv("MIXGATE_CONTROL_PORT", 2083)
+	controlPort, err := getPortEnv("MIXGATE_CONTROL_PORT", fileEnv, 2083)
 	if err != nil {
 		return nil, err
+	}
+	if controlPort == panelPort || controlPort == subPort {
+		return nil, fmt.Errorf("MIXGATE_CONTROL_PORT %d must differ from panel port %d and subscription port %d", controlPort, panelPort, subPort)
 	}
 
 	dbPath := getEnvWithFallback("MIXGATE_DB_PATH", fileEnv, filepath.Join(dataDir, "mixgate.db"))
@@ -357,8 +363,11 @@ func getBoolEnv(key string, fallback bool) bool {
 	return v == "1" || v == "true" || v == "yes"
 }
 
-func getPortEnv(key string, fallback int) (int, error) {
+func getPortEnv(key string, fileEnv map[string]string, fallback int) (int, error) {
 	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		v = strings.TrimSpace(fileEnv[key])
+	}
 	if v == "" {
 		return fallback, nil
 	}

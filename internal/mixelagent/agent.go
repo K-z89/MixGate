@@ -207,6 +207,21 @@ type Agent struct {
 	probeNowFn               func(context.Context)
 	stopFn                   func()
 	heartbeatFn              func() agenthub.Envelope
+	connectFn                func(context.Context) (bool, error)
+
+	liveness          agenthub.ControlLiveness
+	heartbeatInterval time.Duration
+	reconnectBase     time.Duration
+	reconnectMax      time.Duration
+
+	tunnelQueue chan tunnelDispatchJob
+	tunnelOnce  sync.Once
+}
+
+type tunnelDispatchJob struct {
+	ctx  context.Context
+	env  agenthub.Envelope
+	send func(agenthub.Envelope) error
 }
 
 func NewAgent(dataDir string) (*Agent, error) {
@@ -248,45 +263,80 @@ func NewAgent(dataDir string) (*Agent, error) {
 	}
 
 	return &Agent{
-		dataDir:        dataDir,
-		cfg:            &cfg,
-		tlsConfig:      tlsCfg,
-		tunnelMgr:      tunMgr,
-		telemetry:      telemetry.NewCollector(),
-		statusPath:     filepath.Join(dataDir, "mixel.sock"),
-		releaseBaseURL: selfupdate.DefaultReleaseBaseURL,
-		exitFn:         os.Exit,
-		restartDelay:   200 * time.Millisecond,
+		dataDir:           dataDir,
+		cfg:               &cfg,
+		tlsConfig:         tlsCfg,
+		tunnelMgr:         tunMgr,
+		telemetry:         telemetry.NewCollector(),
+		statusPath:        filepath.Join(dataDir, "mixel.sock"),
+		releaseBaseURL:    selfupdate.DefaultReleaseBaseURL,
+		exitFn:            os.Exit,
+		restartDelay:      200 * time.Millisecond,
+		liveness:          agenthub.DefaultControlLiveness(),
+		heartbeatInterval: 10 * time.Second,
+		reconnectBase:     2 * time.Second,
+		reconnectMax:      10 * time.Second,
 	}, nil
 }
 
-func (a *Agent) Run(ctx context.Context) error {
-	if err := a.tunnelMgr.LoadPersistedState(); err != nil {
-		log.Printf("mixel persisted tunnel state warning: %v", err)
+func (a *Agent) controlLiveness() agenthub.ControlLiveness {
+	return a.liveness.Normalized()
+}
+
+func (a *Agent) heartbeatPeriod() time.Duration {
+	if a.heartbeatInterval > 0 {
+		return a.heartbeatInterval
 	}
-	a.tunnelMgr.StartHealthLoop()
+	return 10 * time.Second
+}
+
+func (a *Agent) Run(ctx context.Context) error {
+	if a.tunnelMgr != nil {
+		if err := a.tunnelMgr.LoadPersistedState(); err != nil {
+			log.Printf("mixel persisted tunnel state warning: %v", err)
+		}
+		a.tunnelMgr.StartHealthLoop()
+	}
 	defer a.Stop()
 
 	if err := a.startStatusSocket(); err != nil {
 		log.Printf("mixel status socket warning: %v", err)
 	}
 
-	backoff := 2 * time.Second
+	base := a.reconnectBase
+	if base <= 0 {
+		base = 2 * time.Second
+	}
+	maxBackoff := a.reconnectMax
+	if maxBackoff <= 0 {
+		maxBackoff = 10 * time.Second
+	}
+	if base > maxBackoff {
+		base = maxBackoff
+	}
+	backoff := base
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err := a.connectAndServe(ctx)
+		var connected bool
+		var err error
+		if a.connectFn != nil {
+			connected, err = a.connectFn(ctx)
+		} else {
+			connected, err = a.connectAndServe(ctx)
+		}
+		if connected {
+			backoff = base
+		}
 		if err != nil && ctx.Err() == nil {
-			log.Printf("mixel control connection closed: %v (reconnecting in %s)", err, backoff)
+			log.Printf("mixel control connection closed: %s (reconnecting in %s; running tunnels left untouched)", agenthub.ControlCloseReason(err), backoff)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(backoff):
-			if backoff < 30*time.Second {
-				backoff *= 2
-			}
+			backoff = agenthub.NextReconnectBackoff(backoff, maxBackoff)
 		}
 	}
 }
@@ -398,6 +448,23 @@ func sendSyncAck(sendEnvelope func(agenthub.Envelope) error, seq int64, ack agen
 		Seq:     seq,
 		Payload: ackRaw,
 	})
+}
+
+func (a *Agent) dispatchSyncTunnels(ctx context.Context, env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) {
+	a.tunnelOnce.Do(func() {
+		a.tunnelQueue = make(chan tunnelDispatchJob, 8)
+		go func() {
+			for job := range a.tunnelQueue {
+				a.handleSyncTunnels(job.ctx, job.env, job.send)
+			}
+		}()
+	})
+	select {
+	case a.tunnelQueue <- tunnelDispatchJob{ctx: ctx, env: env, send: sendEnvelope}:
+	default:
+		log.Printf("mixel sync tunnels dispatch queue full, handling inline")
+		a.handleSyncTunnels(ctx, env, sendEnvelope)
+	}
 }
 
 func (a *Agent) handleSyncTunnels(ctx context.Context, env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) {
@@ -557,7 +624,7 @@ func (a *Agent) startStatusSocket() error {
 	return nil
 }
 
-func (a *Agent) connectAndServe(ctx context.Context) error {
+func (a *Agent) connectAndServe(ctx context.Context) (bool, error) {
 	wsURL := fmt.Sprintf("wss://%s:%d/agent/ws", a.cfg.MasterHost, a.cfg.ControlPort)
 	dialer := websocket.Dialer{
 		TLSClientConfig:  a.tlsConfig,
@@ -565,7 +632,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 	}
 	ws, resp, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer ws.Close()
 	if resp != nil {
@@ -576,6 +643,13 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 			}
 		}
 	}
+
+	return true, a.serveWS(ctx, ws)
+}
+
+func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
+	liveness := a.controlLiveness()
+	refreshReadDeadline := agenthub.InstallControlLiveness(ws, liveness)
 
 	a.mu.Lock()
 	a.connected = true
@@ -589,18 +663,36 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 	var writeMu sync.Mutex
 	sendEnvelope := func(env agenthub.Envelope) error {
 		writeMu.Lock()
-		defer writeMu.Unlock()
-		_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		return ws.WriteJSON(env)
+		_ = ws.SetWriteDeadline(time.Now().Add(liveness.WriteTimeout))
+		err := ws.WriteJSON(env)
+		writeMu.Unlock()
+		if err != nil {
+			log.Printf("mixel control write failed, closing dead connection for reconnect: %v", err)
+			_ = ws.Close()
+		}
+		return err
 	}
 
 	hbStop := make(chan struct{})
 	defer close(hbStop)
 
+	go agenthub.RunControlPingLoop(hbStop, ws, liveness, func(err error) {
+		log.Printf("mixel control ping write failed, closing dead connection for reconnect: %v", err)
+		_ = ws.Close()
+	})
 	go func() {
-		ticker := time.NewTicker(10 * time.Second)
+		select {
+		case <-ctx.Done():
+			_ = ws.Close()
+		case <-hbStop:
+		}
+	}()
+	go func() {
+		ticker := time.NewTicker(a.heartbeatPeriod())
 		defer ticker.Stop()
-		_ = sendEnvelope(a.buildHeartbeatEnvelope())
+		if err := sendEnvelope(a.heartbeatEnvelope()); err != nil {
+			return
+		}
 		for {
 			select {
 			case <-hbStop:
@@ -608,7 +700,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := sendEnvelope(a.buildHeartbeatEnvelope()); err != nil {
+				if err := sendEnvelope(a.heartbeatEnvelope()); err != nil {
 					return
 				}
 			}
@@ -620,12 +712,13 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 		if err := ws.ReadJSON(&env); err != nil {
 			return err
 		}
+		refreshReadDeadline()
 		if !agenthub.IsAllowedMessageType(env.Type) {
 			continue
 		}
 		switch env.Type {
 		case agenthub.TypeSyncTunnels:
-			a.handleSyncTunnels(ctx, env, sendEnvelope)
+			a.dispatchSyncTunnels(ctx, env, sendEnvelope)
 
 		case agenthub.TypeInstallEngine:
 			var instReq agenthub.InstallEngineRequestPayload

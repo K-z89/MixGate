@@ -39,6 +39,9 @@ func runCLI(cfg *config.Config, args []string, stdout io.Writer) error {
 	}
 
 	switch args[0] {
+	case "-h", "--help", "help":
+		printMasterUsage(stdout)
+		return nil
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "mixgate-master %s\n", version.Info())
 		return nil
@@ -67,6 +70,34 @@ func runCLI(cfg *config.Config, args []string, stdout io.Writer) error {
 	default:
 		return fmt.Errorf("unknown subcommand %q", args[0])
 	}
+}
+
+func isHelpArg(arg string) bool {
+	return arg == "-h" || arg == "--help" || arg == "help"
+}
+
+func printMasterUsage(stdout io.Writer) {
+	_, _ = fmt.Fprint(stdout, "Usage: mixgate-master [serve] | <subcommand> [args]\n\n"+
+		"With no arguments (or \"serve\"), starts the panel, subscription server, and mTLS agent control plane.\n\n"+
+		"Subcommands:\n"+
+		"  serve              Start the master services (default)\n"+
+		"  version            Print version\n"+
+		"  init-config        Initialize panel/subscription ports and super-admin\n"+
+		"  set-panel-port     Set panel port (0 for random)\n"+
+		"  set-sub-port       Set subscription port (0 for random)\n"+
+		"  set-panel-domain   Set panel domain\n"+
+		"  set-sub-domain     Set subscription domain\n"+
+		"  issue-ssl          Issue SSL certificate via ACME\n"+
+		"  reset-admin        Reset super-admin credentials\n"+
+		"  show-info          Show panel and service information\n"+
+		"  debug-check        Run diagnostic checks\n"+
+		"  migrate-db         Migrate database between engines\n"+
+		"  enroll-local-node  Enroll the local node_mix agent\n"+
+		"  help               Show this usage\n\n"+
+		"Environment:\n"+
+		"  MIXGATE_CONTROL_PORT  mTLS control plane port (process env, then config.env, then master.env, default 2083)\n"+
+		"  MIXGATE_PANEL_PORT    Panel port (process env, then config.env, then master.env, default 2053)\n"+
+		"  MIXGATE_SUB_PORT      Subscription port (process env, then config.env, then master.env, default 2096)\n")
 }
 
 func openStoreForCLI(cfg *config.Config) (*database.Store, error) {

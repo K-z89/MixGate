@@ -7,12 +7,35 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
 	"mixgate/internal/nodeagent"
 	"mixgate/internal/version"
 )
+
+const (
+	defaultDataDir = "/var/lib/mixgate/node_mix"
+	legacyDataDir  = "/etc/mixgate/node_mix"
+)
+
+func resolveRunDataDir(dataDir string) string {
+	return resolveRunDataDirFrom(dataDir, defaultDataDir, legacyDataDir)
+}
+
+func resolveRunDataDirFrom(dataDir, standardDir, legacyDir string) string {
+	if dataDir != standardDir {
+		return dataDir
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "agent.json")); err == nil {
+		return dataDir
+	}
+	if _, err := os.Stat(filepath.Join(legacyDir, "agent.json")); err == nil {
+		return legacyDir
+	}
+	return dataDir
+}
 
 func resolveArgs(args []string) (string, []string) {
 	if len(args) == 0 {
@@ -39,7 +62,7 @@ func main() {
 		fs := flag.NewFlagSet("enroll", flag.ExitOnError)
 		masterURL := fs.String("master", "", "Master panel base URL")
 		token := fs.String("token", "", "Single-use enrollment token")
-		dataDir := fs.String("data-dir", "/var/lib/mixgate/node_mix", "Agent data directory")
+		dataDir := fs.String("data-dir", defaultDataDir, "Agent data directory")
 		host := fs.String("host", "", "Public host/IP to advertise")
 		caCert := fs.String("ca-cert", "", "Path to Master CA certificate PEM for verified HTTPS enrollment")
 		caPin := fs.String("ca-pin", "", "Optional SHA-256 hex fingerprint pin for Master TLS certificate")
@@ -53,10 +76,10 @@ func main() {
 
 	case "run":
 		fs := flag.NewFlagSet("run", flag.ExitOnError)
-		dataDir := fs.String("data-dir", "/var/lib/mixgate/node_mix", "Agent data directory")
+		dataDir := fs.String("data-dir", defaultDataDir, "Agent data directory")
 		_ = fs.Parse(subArgs)
 
-		agent, err := nodeagent.NewAgent(*dataDir)
+		agent, err := nodeagent.NewAgent(resolveRunDataDir(*dataDir))
 		if err != nil {
 			log.Fatalf("init agent failed: %v", err)
 		}
@@ -70,10 +93,10 @@ func main() {
 
 	case "doctor":
 		fs := flag.NewFlagSet("doctor", flag.ExitOnError)
-		dataDir := fs.String("data-dir", "/var/lib/mixgate/node_mix", "Agent data directory")
+		dataDir := fs.String("data-dir", defaultDataDir, "Agent data directory")
 		_ = fs.Parse(subArgs)
 
-		checks := nodeagent.RunDoctor(*dataDir)
+		checks := nodeagent.RunDoctor(resolveRunDataDir(*dataDir))
 		allOK := true
 		for _, c := range checks {
 			mark := "OK"
@@ -95,7 +118,7 @@ func main() {
 
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "Usage:")
-	fmt.Fprintln(os.Stderr, "  node_mix enroll --master <url> --token <token> --data-dir <dir> [--host <ip>]")
+	fmt.Fprintln(os.Stderr, "  node_mix enroll --master <url> --token <token> --data-dir <dir> [--host <ip>] [--ca-cert <pem>] [--ca-pin <sha256>]")
 	fmt.Fprintln(os.Stderr, "  node_mix run --data-dir <dir>")
 	fmt.Fprintln(os.Stderr, "  node_mix doctor --data-dir <dir>")
 	fmt.Fprintln(os.Stderr, "  node_mix version")

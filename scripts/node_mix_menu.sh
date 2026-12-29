@@ -40,6 +40,14 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+require_service_unit() {
+  if ! systemctl cat "${SERVICE_NAME}" >/dev/null 2>&1; then
+    log_err "Node is not enrolled yet; run the bootstrap command from Master"
+    return 1
+  fi
+  return 0
+}
+
 detect_arch() {
   local m
   m="$(uname -m)"
@@ -112,6 +120,7 @@ ensure_mg_engine() {
 }
 
 option_update_sync() {
+  require_service_unit || return 0
   local arch target_ver base_url asset tmp_dir backup_bin
   arch="$(detect_arch)"
   target_ver="$(detect_master_version)"
@@ -175,6 +184,7 @@ option_update_sync() {
 }
 
 option_toggle_service() {
+  require_service_unit || return 0
   if systemctl is-active --quiet "${SERVICE_NAME}"; then
     systemctl stop "${SERVICE_NAME}"
     log_warn "node_mix agent stopped."
@@ -186,6 +196,7 @@ option_toggle_service() {
 }
 
 option_restart_service() {
+  require_service_unit || return 0
   log_info "Restarting ${SERVICE_NAME}..."
   systemctl restart "${SERVICE_NAME}"
   sleep 1
