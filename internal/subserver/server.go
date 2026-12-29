@@ -21,6 +21,7 @@ import (
 	"mixgate/internal/middleware"
 	"mixgate/internal/models"
 	"mixgate/internal/tlsmgr"
+	"mixgate/internal/wgconf"
 )
 
 type Exporter interface {
@@ -481,13 +482,18 @@ func sendAttachment(w http.ResponseWriter, filename string, contentType string, 
 	safeName := sanitizeAttachmentFilename(filename)
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", safeName))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(content))
 }
 
+func sendWireGuardAttachment(w http.ResponseWriter, item models.ExportedConfigItem, clientID int64) {
+	sendAttachment(w, wgconf.Filename(item.Filename, strconv.FormatInt(clientID, 10)), "application/octet-stream", item.Content)
+}
+
 func (s *Server) handleWireGuardDownload(w http.ResponseWriter, r *http.Request) {
-	_, items, ok := s.activeItems(w, r)
+	client, items, ok := s.activeItems(w, r)
 	if !ok {
 		return
 	}
@@ -503,7 +509,7 @@ func (s *Server) handleWireGuardDownload(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 		if n == index {
-			sendAttachment(w, item.Filename, "text/plain; charset=utf-8", item.Content)
+			sendWireGuardAttachment(w, item, client.ID)
 			return
 		}
 		n++
@@ -526,7 +532,7 @@ func (s *Server) handleOpenVPNDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
-	_, items, ok := s.activeItems(w, r)
+	client, items, ok := s.activeItems(w, r)
 	if !ok {
 		return
 	}
@@ -536,6 +542,10 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	item := items[index]
+	if isWireGuardItem(item) {
+		sendWireGuardAttachment(w, item, client.ID)
+		return
+	}
 	sendAttachment(w, item.Filename, "application/octet-stream", item.Content)
 }
 
@@ -564,6 +574,7 @@ func (s *Server) handleJSON(w http.ResponseWriter, r *http.Request) {
 				"remote":    item.IsRemote,
 			}
 			if isWireGuardItem(item) {
+				entry["filename"] = wgconf.Filename(item.Filename, strconv.FormatInt(client.ID, 10))
 				entry["download_url"] = fmt.Sprintf("%s/wg/%d.conf", subURL, wgIndex)
 				wgIndex++
 			} else if isOpenVPNItem(item) {

@@ -28,6 +28,7 @@ import (
 	"mixgate/internal/nodeagent/wg"
 	"mixgate/internal/nodeagent/xray"
 	"mixgate/internal/subserver"
+	"mixgate/internal/wgconf"
 )
 
 type createClientRequest struct {
@@ -1331,7 +1332,7 @@ func buildClientExportForTarget(client *models.Client, inb *models.Inbound, host
 				Label:    p.DeviceName,
 				Address:  host,
 				Port:     port,
-				Filename: fmt.Sprintf("%s-%s.conf", sanitizeFilename(remark), p.DeviceName),
+				Filename: wgconf.Filename(remark+"-"+p.DeviceName, strconv.FormatInt(client.ID, 10)),
 				Content:  confText,
 			})
 		}

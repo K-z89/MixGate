@@ -56,6 +56,7 @@ from qr_file_system import (
     delete_downloaded_files as _delete_downloaded_files_impl,
     track_downloaded_file,
 )
+from wireguard_filename import sanitize_wireguard_filename
 from wireguard_system import build_wireguard_config
 from wireguard_card_generator import generate_wireguard_qr_code
 from emoji_sticker_system import send_sticker as _send_sticker_impl
@@ -1723,10 +1724,9 @@ async def send_wireguard_config_file(callback: CallbackQuery):
         )
         return
 
-    wg_stem = f"wg-{order_id}"[:15]
     document = BufferedInputFile(
         config_text.encode("utf-8"),
-        filename=f"{wg_stem}.conf",
+        filename=sanitize_wireguard_filename("", order_id),
     )
     bot = get_bot()
     if bot:

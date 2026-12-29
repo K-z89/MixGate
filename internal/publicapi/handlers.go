@@ -17,6 +17,7 @@ import (
 	"mixgate/internal/events"
 	"mixgate/internal/models"
 	"mixgate/internal/subserver"
+	"mixgate/internal/wgconf"
 )
 
 type ExportResult struct {
@@ -575,6 +576,11 @@ func (h *Handler) handleClientAction(w http.ResponseWriter, r *http.Request, p *
 	confFiles := make([]map[string]string, 0)
 	qrs := make([]map[string]string, 0)
 	wgConf := ""
+	for i := range res.Configs {
+		if strings.HasSuffix(strings.ToLower(res.Configs[i].Filename), ".conf") {
+			res.Configs[i].Filename = wgconf.Filename(res.Configs[i].Filename, strconv.FormatInt(c.ID, 10))
+		}
+	}
 	for _, item := range res.Configs {
 		switch {
 		case item.ShareURI != "":

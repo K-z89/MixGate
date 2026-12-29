@@ -23,6 +23,7 @@ import { copyToClipboard } from '../lib/clipboard';
 import { cn, formatBytes } from '../lib/utils';
 import { useI18n } from '../i18n/I18nContext';
 import { Badge, Button, StatusDot } from './ui/Primitives';
+import { sanitizeWireGuardFilename } from '../utils/wireguardFilename';
 
 interface ClientInfoDrawerProps {
   client: ClientItem | null;
@@ -174,12 +175,21 @@ function buildAllConfigsPayload(configs: ExportedConfigItem[]): string {
   return otherBlocks.join('\n\n');
 }
 
-function triggerFileDownload(filename: string, content: string) {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+function triggerFileDownload(
+  filename: string,
+  content: string,
+  wireGuard: boolean,
+  fallbackId?: number,
+) {
+  const blob = new Blob([content], {
+    type: wireGuard ? 'application/octet-stream' : 'text/plain;charset=utf-8',
+  });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename || 'config.conf';
+  a.download = wireGuard
+    ? sanitizeWireGuardFilename(filename, fallbackId)
+    : filename || 'config.txt';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
@@ -748,8 +758,10 @@ export function ClientInfoDrawer({
                                         variant="secondary"
                                         onClick={() =>
                                           triggerFileDownload(
-                                            item.filename || (wg ? 'wireguard.conf' : 'config.txt'),
+                                            item.filename || (wg ? 'mixgate-wg.conf' : 'config.txt'),
                                             item.content,
+                                            wg,
+                                            client?.id,
                                           )
                                         }
                                       >
