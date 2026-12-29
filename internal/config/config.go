@@ -40,6 +40,7 @@ type Config struct {
 	SecureCookies     bool
 	SecureCookiesMode string
 	TLSMode           string
+	CORSOrigins       string
 }
 
 type PersistedDBConfig struct {
@@ -131,6 +132,7 @@ func Load() (*Config, error) {
 		SecureCookies:     secureCookies,
 		SecureCookiesMode: secureCookiesMode,
 		TLSMode:           tlsMode,
+		CORSOrigins:       getEnvWithFallback("MIXGATE_CORS_ALLOWED_ORIGINS", fileEnv, ""),
 	}
 
 	return cfg, nil

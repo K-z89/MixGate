@@ -20,6 +20,7 @@ Architecture & Security Guarantee:
 ====================================================================
 """
 
+import ipaddress
 import os
 import re
 import hmac
@@ -1116,12 +1117,40 @@ class SMSWebhookServer:
         return True
 
     @staticmethod
+    def _is_trusted_proxy(remote: str) -> bool:
+        try:
+            addr = ipaddress.ip_address(remote.strip("[]"))
+        except ValueError:
+            return False
+        if addr.is_loopback:
+            return True
+        raw = os.environ.get("TRUSTED_PROXIES", "").strip() or os.environ.get(
+            "MIXGATE_TRUSTED_PROXIES", ""
+        ).strip()
+        if not raw:
+            return False
+        try:
+            networks = [
+                ipaddress.ip_network(entry.strip(), strict=False)
+                for entry in raw.split(",")
+                if entry.strip()
+            ]
+        except ValueError:
+            return False
+        if any(network.prefixlen == 0 for network in networks):
+            return False
+        return any(addr in network for network in networks)
+
+    @staticmethod
     def _extract_client_ip(request: web.Request) -> str:
         remote = (request.remote or "").strip()
-        if remote in ("127.0.0.1", "::1"):
+        if SMSWebhookServer._is_trusted_proxy(remote):
+            forwarded_for = request.headers.get("X-Forwarded-For", "")
+            last_forwarded = forwarded_for.split(",")[-1].strip() if forwarded_for else ""
             return (
-                request.headers.get("CF-Connecting-IP")
-                or request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+                request.headers.get("X-Real-IP", "").strip()
+                or request.headers.get("CF-Connecting-IP", "").strip()
+                or last_forwarded
                 or remote
             )
         return remote or "unknown"

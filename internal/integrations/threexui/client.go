@@ -32,16 +32,16 @@ var (
 )
 
 type Config struct {
-	BaseURL       string
-	BasePath      string
-	PublicHost    string
-	AuthMode      string
-	BearerToken   string
-	Username      string
-	Password      string
-	TOTPSecret    string
-	TLSMode       string
-	PinnedSHA256  string
+	BaseURL              string
+	BasePath             string
+	PublicHost           string
+	AuthMode             string
+	BearerToken          string
+	Username             string
+	Password             string
+	TOTPSecret           string
+	TLSMode              string
+	PinnedSHA256         string
 	APIGeneration        string
 	Timeout              time.Duration
 	RetryBaseWait        time.Duration
@@ -71,8 +71,8 @@ type apiEnvelope struct {
 }
 
 type ServerStatus struct {
-	CPU     float64 `json:"cpu"`
-	Mem     struct {
+	CPU float64 `json:"cpu"`
+	Mem struct {
 		Current uint64 `json:"current"`
 		Total   uint64 `json:"total"`
 	} `json:"mem"`
@@ -448,7 +448,7 @@ func (c *Client) doSingleRequest(ctx context.Context, method string, endpoint st
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return nil, ErrEmptyResponse
 		}
-		return nil, err
+		return nil, netsec.SanitizeOutboundError(err)
 	}
 	defer resp.Body.Close()
 

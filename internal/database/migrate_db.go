@@ -10,6 +10,9 @@ import (
 var TopologicalTables = []string{
 	"settings",
 	"admins",
+	"revoked_tokens",
+	"token_revocation_epochs",
+	"webhook_replay_events",
 	"nodes",
 	"enrollment_tokens",
 	"node_panels",

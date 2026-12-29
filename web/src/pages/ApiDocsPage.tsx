@@ -350,46 +350,89 @@ function generateCodeSnippet(
 
 const PYTHON_WEBHOOK_VERIFY = `import hashlib
 import hmac
+import time
 from fastapi import FastAPI, Header, HTTPException, Request
 
-WEBHOOK_SECRET = "whsec_your_signing_secret"
+WEBHOOK_SECRET=<redacted>
 app = FastAPI()
+seen_event_ids = {}
 
 @app.post("/mixgate/webhook")
 async def mixgate_webhook(
     request: Request,
     x_mixgate_event: str = Header(...),
-    x_mixgate_signature: str = Header(...),
+    x_mixgate_event_id: str = Header(...),
+    x_mixgate_timestamp: str = Header(...),
+    x_mixgate_signature_256: str = Header(...),
 ):
+    now = time.time()
+    try:
+        ts = int(x_mixgate_timestamp)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid timestamp")
+    if abs(now - ts) > 300:
+        raise HTTPException(status_code=401, detail="Timestamp outside allowed window")
     raw_body = await request.body()
-    expected = "sha256=" + hmac.new(
-        WEBHOOK_SECRET.encode("utf-8"),
-        raw_body,
-        hashlib.sha256,
-    ).hexdigest()
-    if not hmac.compare_digest(expected, x_mixgate_signature):
+    ts_b = x_mixgate_timestamp.strip().encode("utf-8")
+    id_b = x_mixgate_event_id.strip().encode("utf-8")
+    canonical = f"{len(ts_b)}:".encode() + ts_b + f"{len(id_b)}:".encode() + id_b + f"{len(raw_body)}:".encode() + raw_body
+    expected = hmac.new(WEBHOOK_SECRET.encode("utf-8"), canonical, hashlib.sha256).digest()
+    try:
+        provided = bytes.fromhex(x_mixgate_signature_256.removeprefix("sha256="))
+    except ValueError:
         raise HTTPException(status_code=401, detail="Invalid signature")
+    if len(provided) != 32 or not hmac.compare_digest(expected, provided):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+    for eid, exp in list(seen_event_ids.items()):
+        if exp <= now:
+            seen_event_ids.pop(eid, None)
+    if x_mixgate_event_id in seen_event_ids:
+        raise HTTPException(status_code=409, detail="Duplicate event delivery")
+    seen_event_ids[x_mixgate_event_id] = now + 660
     payload = await request.json()
     return {"received": x_mixgate_event, "timestamp": payload.get("timestamp")}`;
 
 const NODE_WEBHOOK_VERIFY = `import crypto from "node:crypto";
 import express from "express";
 
-const WEBHOOK_SECRET = "whsec_your_signing_secret";
+const WEBHOOK_SECRET=<redacted>
 const app = express();
+const seenEventIds = new Map();
 
 app.post("/mixgate/webhook", express.raw({ type: "application/json" }), (req, res) => {
-  const signature = String(req.header("X-MixGate-Signature") || "");
   const event = String(req.header("X-MixGate-Event") || "");
-  const expected =
-    "sha256=" +
-    crypto.createHmac("sha256", WEBHOOK_SECRET).update(req.body).digest("hex");
-
-  const sigBuf = Buffer.from(signature);
-  const expBuf = Buffer.from(expected);
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+  const eventId = String(req.header("X-MixGate-Event-ID") || "").trim();
+  const timestampRaw = String(req.header("X-MixGate-Timestamp") || "").trim();
+  const signature = String(req.header("X-MixGate-Signature-256") || "");
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ts = Number.parseInt(timestampRaw, 10);
+  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > 300) {
+    return res.status(401).json({ error: "invalid or stale timestamp" });
+  }
+  const tsBuf = Buffer.from(timestampRaw, "utf8");
+  const idBuf = Buffer.from(eventId, "utf8");
+  const canonical = Buffer.concat([
+    Buffer.from(tsBuf.length + ":", "utf8"), tsBuf,
+    Buffer.from(idBuf.length + ":", "utf8"), idBuf,
+    Buffer.from(req.body.length + ":", "utf8"), req.body,
+  ]);
+  const expected = crypto.createHmac("sha256", WEBHOOK_SECRET).update(canonical).digest();
+  let provided;
+  try {
+    provided = Buffer.from(signature.replace(/^sha256=/, ""), "hex");
+  } catch {
     return res.status(401).json({ error: "invalid signature" });
   }
+  if (provided.length !== 32 || !crypto.timingSafeEqual(expected, provided)) {
+    return res.status(401).json({ error: "invalid signature" });
+  }
+  for (const [id, exp] of seenEventIds.entries()) {
+    if (exp <= nowSec) seenEventIds.delete(id);
+  }
+  if (!eventId || seenEventIds.has(eventId)) {
+    return res.status(409).json({ error: "duplicate event delivery" });
+  }
+  seenEventIds.set(eventId, nowSec + 660);
   const payload = JSON.parse(req.body.toString("utf8"));
   return res.json({ received: event, timestamp: payload.timestamp });
 });`;

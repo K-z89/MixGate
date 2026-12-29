@@ -242,11 +242,15 @@ func TestAllSixSubThemesAndCustomHTMLTemplateLifecycle(t *testing.T) {
 		"{{.Username}}", "{{.Status}}", "{{.TrafficUsed}}", "{{.TrafficLimit}}",
 		"{{.TrafficRemaining}}", "{{.TrafficPercent}}", "{{.UploadBytes}}", "{{.DownloadBytes}}",
 		"{{.ExpiryDate}}", "{{.DaysLeft}}", "{{.SubURL}}", "{{.PanelTitle}}",
-		"{{.Lang}}", "{{.Dir}}", "{{range .Configs}}", "{{.ConfigsJSON}}",
+		"{{.Lang}}", "{{.Dir}}", "{{range .Configs}}",
 	} {
 		if !strings.Contains(starterBody, tplVar) {
 			t.Fatalf("starter HTML missing variable %q", tplVar)
 		}
+	}
+
+	if strings.Contains(starterBody, "<script") {
+		t.Fatalf("starter HTML must not contain scripts, they are stripped from custom templates")
 	}
 
 	badRec := doAuthedJSON(handler, http.MethodPost, superPath+"/api/settings/sub-template", cookies, csrf, map[string]any{

@@ -24,8 +24,7 @@ func ParseMarzbanSQLite(ctx context.Context, dbPath, sourceLabel string) (*Parse
 	if sourceLabel == "" {
 		sourceLabel = SourceMarzban
 	}
-	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", dbPath)
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openReadOnlySQLite(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open %s sqlite: %w", sourceLabel, err)
 	}
@@ -58,7 +57,7 @@ func ParseMarzbanSQLite(ctx context.Context, dbPath, sourceLabel string) (*Parse
 		if inbCols["tag"] {
 			tagCol = "COALESCE(tag, '')"
 		}
-		q := fmt.Sprintf("SELECT %s, %s, %s FROM inbounds", tagCol, protoCol, portCol)
+		q := "SELECT " + tagCol + ", " + protoCol + ", " + portCol + " FROM inbounds"
 		if rows, qErr := db.QueryContext(ctx, q); qErr == nil {
 			idx := 1
 			for rows.Next() {
@@ -130,8 +129,9 @@ func ParseMarzbanSQLite(ctx context.Context, dbPath, sourceLabel string) (*Parse
 		}
 	}
 	addOptInt := func(col string) {
-		if userCols[col] {
-			selCols = append(selCols, fmt.Sprintf("COALESCE(%s, 0)", col))
+		expr, allowed := marzbanIntColumnExprs[col]
+		if allowed && userCols[col] {
+			selCols = append(selCols, expr)
 		} else {
 			selCols = append(selCols, "0")
 		}
@@ -265,7 +265,7 @@ func ParseMarzbanJSON(raw []byte, sourceLabel string) (*ParseResult, error) {
 	}
 
 	var envelope struct {
-		Users    []marzbanUserJSON          `json:"users"`
+		Users    []marzbanUserJSON           `json:"users"`
 		Inbounds map[string][]map[string]any `json:"inbounds"`
 	}
 	var users []marzbanUserJSON
@@ -567,7 +567,11 @@ func parseMarzbanProxyMap(raw string) []MigratedClientInbound {
 
 func sqliteTableColumns(ctx context.Context, db *sql.DB, table string) map[string]bool {
 	cols := make(map[string]bool)
-	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	query, allowed := sqliteTableInfoQueries[table]
+	if !allowed {
+		return cols
+	}
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return cols
 	}

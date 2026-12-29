@@ -18,7 +18,6 @@ import (
 	"sync"
 	"time"
 
-	"mixgate/internal/pki"
 	"mixgate/internal/selfupdate"
 	"mixgate/internal/version"
 )
@@ -191,14 +190,14 @@ func normalizeArtifactVersion(kind, rawVer string) (string, error) {
 }
 
 type resolvedArtifactSpec struct {
-	kind           string
-	version        string
-	arch           string
-	assetName      string
-	downloadURL    string
-	checksumsURL   string
-	cacheFileName  string
-	contentType    string
+	kind          string
+	version       string
+	arch          string
+	assetName     string
+	downloadURL   string
+	checksumsURL  string
+	cacheFileName string
+	contentType   string
 }
 
 func (c *ArtifactCache) resolveSpec(ctx context.Context, kind, ver, arch, hubReleaseBase string) (*resolvedArtifactSpec, error) {
@@ -693,23 +692,11 @@ func (h *Hub) SetArtifactCacheDir(dir string) {
 }
 
 func (h *Hub) handleAgentArtifact(w http.ResponseWriter, r *http.Request) {
-	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		http.Error(w, "client certificate required", http.StatusUnauthorized)
+	node, ok := h.authenticateAgentCert(w, r)
+	if !ok {
 		return
 	}
-	clientCert := r.TLS.PeerCertificates[0]
-	nodeUUID := clientCert.Subject.CommonName
-	fingerprint := pki.CertFingerprint(clientCert)
-
-	node, err := h.store.GetNodeByUUID(r.Context(), nodeUUID)
-	if err != nil {
-		http.Error(w, "unknown or revoked node", http.StatusForbidden)
-		return
-	}
-	if node.CertFingerprint != fingerprint {
-		http.Error(w, "certificate fingerprint mismatch", http.StatusForbidden)
-		return
-	}
+	nodeUUID := node.NodeUUID
 
 	rawKind := r.PathValue("kind")
 	rawVer := r.PathValue("version")
@@ -720,6 +707,18 @@ func (h *Hub) handleAgentArtifact(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if kind == "mixgate-master" {
+		http.Error(w, "artifact kind not available to agents", http.StatusForbidden)
+		return
+	}
+	if kind == "node_mix" && node.NodeRole != "node_mix" {
+		http.Error(w, "artifact kind not available for this node role", http.StatusForbidden)
+		return
+	}
+	if kind == "mixel" && node.NodeRole != "mixel" {
+		http.Error(w, "artifact kind not available for this node role", http.StatusForbidden)
+		return
+	}
 
 	h.updateMu.Lock()
 	relBase := h.releaseBaseURL
@@ -728,7 +727,7 @@ func (h *Hub) handleAgentArtifact(w http.ResponseWriter, r *http.Request) {
 	filePath, shaHex, hit, contentType, err := h.artifactCache.EnsureCached(r.Context(), kind, rawVer, rawArch, relBase)
 	if err != nil {
 		log.Printf("artifact relay 502 kind=%s version=%s arch=%s node=%s err=%v", kind, rawVer, rawArch, nodeUUID, err)
-		http.Error(w, "artifact fetch failed: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, "artifact fetch failed", http.StatusBadGateway)
 		return
 	}
 

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"mixgate/internal/models"
+	"mixgate/internal/netsec"
 	"mixgate/internal/nodeagent/xray"
 	"mixgate/internal/selfupdate"
 	"mixgate/internal/version"
@@ -58,7 +61,7 @@ func newReleaseCacheState() *releaseCacheState {
 		apiBaseURL:   defaultGitHubAPIBaseURL,
 		webBaseURL:   defaultGitHubWebBaseURL,
 		releaseDLURL: selfupdate.DefaultReleaseBaseURL,
-		httpClient:   &http.Client{Timeout: 20 * time.Second},
+		httpClient:   netsec.NewSafeHTTPClient(netsec.Options{Timeout: 20 * time.Second, MaxRedirects: 3}),
 	}
 }
 
@@ -160,6 +163,9 @@ func (rc *releaseCacheState) fetchGitHubBody(ctx context.Context, endpoint, acce
 	rc.mu.Lock()
 	client := rc.httpClient
 	rc.mu.Unlock()
+	if parsed, perr := parseEndpointURL(endpoint); perr == nil && isLoopbackHostname(parsed) {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -478,7 +484,7 @@ func (s *Server) handleChangePanelVersion(w http.ResponseWriter, r *http.Request
 	dlBase := s.relCache.releaseDLURL
 	s.relCache.mu.Unlock()
 
-	streamClient := selfupdate.NewStreamingHTTPClient(nil)
+	streamClient := selfupdate.NewSafeStreamingHTTPClient()
 
 	assetName, err := selfupdate.BinaryAssetName("mixgate-master", runtime.GOARCH)
 	if err != nil {
@@ -603,4 +609,23 @@ func (s *Server) handleSetAllNodesXrayVersion(w http.ResponseWriter, r *http.Req
 		"skipped":        skipped,
 		"errors":         errs,
 	})
+}
+
+func parseEndpointURL(endpoint string) (string, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "", err
+	}
+	return u.Hostname(), nil
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.Unmap().IsLoopback()
+	}
+	return false
 }

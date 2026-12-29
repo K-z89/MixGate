@@ -2,6 +2,7 @@ package telegrambot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"mixgate/internal/events"
 	"mixgate/internal/models"
 )
+
+var ErrBackupPassphraseRequired = errors.New("backup passphrase is required before sending backups to Telegram; set a backup passphrase first")
 
 type Service struct {
 	store    *database.Store
@@ -148,7 +151,16 @@ func (s *Service) SendReport(ctx context.Context, persistSnapshot bool) error {
 
 func (s *Service) SendBackup(ctx context.Context) error {
 	cfg := Load(ctx, s.store)
-	passphrase := s.store.GetSettingOrDefault(ctx, KeyBackupPassphrase, "")
+	passphrase, _, passErr := s.store.GetSetting(ctx, KeyBackupPassphrase)
+	if passErr != nil && !errors.Is(passErr, database.ErrNotFound) {
+		err := fmt.Errorf("stored backup passphrase cannot be decrypted; refusing to send master-key backup to Telegram")
+		s.logResult(ctx, "backup", "encrypted backup skipped", err)
+		return err
+	}
+	if passphrase == "" {
+		s.logResult(ctx, "backup", "encrypted backup skipped", ErrBackupPassphraseRequired)
+		return ErrBackupPassphraseRequired
+	}
 	res, err := backup.Create(ctx, s.store, passphrase)
 	if err != nil {
 		s.logResult(ctx, "backup", "encrypted backup", err)
@@ -190,8 +202,22 @@ func (s *Service) Tick(ctx context.Context) {
 		lastDate := s.store.GetSettingOrDefault(ctx, keyLastBackupDate, "")
 		due, today, err := ShouldTriggerNightlyBackup(now, cfg.BackupTime, cfg.BackupTimezone, lastDate)
 		if err == nil && due {
-			_ = s.store.SetSetting(ctx, keyLastBackupDate, today, false)
-			_ = s.SendBackup(ctx)
+			passphrase, _, passErr := s.store.GetSetting(ctx, KeyBackupPassphrase)
+			if passphrase == "" || (passErr != nil && !errors.Is(passErr, database.ErrNotFound)) {
+				if s.store.GetSettingOrDefault(ctx, keyLastBackupSkip, "") != today {
+					_ = s.store.SetSetting(ctx, keyLastBackupSkip, today, false)
+					_ = s.SendBackup(ctx)
+				}
+			} else {
+				lastTryRaw := s.store.GetSettingOrDefault(ctx, keyLastBackupTry, "")
+				lastTry, parseErr := time.Parse(time.RFC3339, lastTryRaw)
+				if parseErr != nil || now.Sub(lastTry) >= time.Hour {
+					_ = s.store.SetSetting(ctx, keyLastBackupTry, now.UTC().Format(time.RFC3339), false)
+					if sendErr := s.SendBackup(ctx); sendErr == nil {
+						_ = s.store.SetSetting(ctx, keyLastBackupDate, today, false)
+					}
+				}
+			}
 		}
 	}
 }

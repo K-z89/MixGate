@@ -410,33 +410,23 @@ func (s *Store) ListClients(ctx context.Context, f ClientFilter) ([]models.Clien
 	}
 	if rawQ, subTok := ExtractSearchQuery(f.Search); rawQ != "" {
 		if subTok != "" {
-			patTok := "%" + strings.ToLower(subTok) + "%"
-			conds = append(conds, "(LOWER(c.sub_token) = LOWER(?) OR LOWER(c.sub_token) LIKE ?)")
+			patTok := "%" + escapeLikePattern(strings.ToLower(subTok)) + "%"
+			conds = append(conds, `(LOWER(c.sub_token) = LOWER(?) OR LOWER(c.sub_token) LIKE ? ESCAPE '\')`)
 			args = append(args, subTok, patTok)
 		} else {
-			pat := "%" + strings.ToLower(rawQ) + "%"
+			pat := "%" + escapeLikePattern(strings.ToLower(rawQ)) + "%"
 			conds = append(conds, `(
-				LOWER(c.email_or_name) LIKE ?
-				OR LOWER(c.note) LIKE ?
-				OR LOWER(c.sub_token) LIKE ?
-				OR LOWER(i.tag) LIKE ?
-				OR EXISTS (SELECT 1 FROM client_inbounds ci4 WHERE ci4.client_id = c.id AND LOWER(ci4.uuid) LIKE ?)
+				LOWER(c.email_or_name) LIKE ? ESCAPE '\'
+				OR LOWER(c.note) LIKE ? ESCAPE '\'
+				OR LOWER(c.sub_token) LIKE ? ESCAPE '\'
+				OR LOWER(i.tag) LIKE ? ESCAPE '\'
+				OR EXISTS (SELECT 1 FROM client_inbounds ci4 WHERE ci4.client_id = c.id AND LOWER(ci4.uuid) LIKE ? ESCAPE '\')
 			)`)
 			args = append(args, pat, pat, pat, pat, pat)
 		}
 	}
 
-	orderClause := " ORDER BY c.created_at ASC, c.id ASC"
-	switch strings.ToLower(strings.TrimSpace(f.Sort)) {
-	case "newest", "created_desc", "id_desc":
-		orderClause = " ORDER BY c.created_at DESC, c.id DESC"
-	case "name_asc":
-		orderClause = " ORDER BY LOWER(c.email_or_name) ASC, c.id ASC"
-	case "name_desc":
-		orderClause = " ORDER BY LOWER(c.email_or_name) DESC, c.id DESC"
-	case "traffic_desc":
-		orderClause = " ORDER BY c.traffic_used_bytes DESC, c.id ASC"
-	}
+	orderClause, _ := clientSortOrderClause(f.Sort)
 
 	q := clientSelectQuery + " WHERE " + strings.Join(conds, " AND ") + orderClause
 	rows, err := s.query(ctx, q, args...)

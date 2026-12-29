@@ -47,8 +47,8 @@ func (s *Store) SearchAuditLogs(ctx context.Context, search string, limit int, o
 	where := ""
 	countArgs := []any{}
 	if q := strings.ToLower(strings.TrimSpace(search)); q != "" {
-		pat := "%" + q + "%"
-		where = " WHERE LOWER(l.action) LIKE ? OR LOWER(l.target_type) LIKE ? OR LOWER(l.target_id) LIKE ? OR LOWER(l.ip_address) LIKE ? OR LOWER(COALESCE(a.username, 'system')) LIKE ?"
+		pat := "%" + escapeLikePattern(q) + "%"
+		where = ` WHERE LOWER(l.action) LIKE ? ESCAPE '\' OR LOWER(l.target_type) LIKE ? ESCAPE '\' OR LOWER(l.target_id) LIKE ? ESCAPE '\' OR LOWER(l.ip_address) LIKE ? ESCAPE '\' OR LOWER(COALESCE(a.username, 'system')) LIKE ? ESCAPE '\'`
 		countArgs = append(countArgs, pat, pat, pat, pat, pat)
 	}
 

@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,7 +29,9 @@ import (
 const (
 	WebhookSignatureTolerance = 5 * time.Minute
 	DefaultReplayCacheMax     = 10000
-	DefaultReplayCacheTTL     = 10 * time.Minute
+	DefaultReplayCacheTTL     = 11 * time.Minute
+	DefaultWebhookQueueSize   = 256
+	MaxWebhookWorkers         = 16
 )
 
 var (
@@ -121,6 +125,9 @@ type WebhookDispatcher struct {
 	maxRetries int
 	baseDelay  time.Duration
 	queue      chan webhookJob
+	enqueued   atomic.Int64
+	dropped    atomic.Int64
+	delivered  atomic.Int64
 	wg         sync.WaitGroup
 	stopOnce   sync.Once
 	stopCh     chan struct{}
@@ -137,6 +144,9 @@ func NewWebhookDispatcherWithOptions(store *database.Store, workers int, opts ne
 	if workers <= 0 {
 		workers = 2
 	}
+	if workers > MaxWebhookWorkers {
+		workers = MaxWebhookWorkers
+	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = 10 * time.Second
 	}
@@ -147,7 +157,7 @@ func NewWebhookDispatcherWithOptions(store *database.Store, workers int, opts ne
 		netOpts:    opts,
 		maxRetries: 3,
 		baseDelay:  300 * time.Millisecond,
-		queue:      make(chan webhookJob, 256),
+		queue:      make(chan webhookJob, DefaultWebhookQueueSize),
 		stopCh:     make(chan struct{}),
 	}
 	for i := 0; i < workers; i++ {
@@ -174,17 +184,65 @@ func (d *WebhookDispatcher) Attach(bus *events.Bus) {
 	})
 }
 
-func SignPayload(secret string, body []byte) string {
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write(body)
-	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+func canonicalV2(timestamp int64, eventID string, body []byte) []byte {
+	ts := strconv.FormatInt(timestamp, 10)
+	eventID = strings.TrimSpace(eventID)
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "%d:%s%d:%s%d:", len(ts), ts, len(eventID), eventID, len(body))
+	buf.Write(body)
+	return buf.Bytes()
+}
+
+func signPayloadV2Bytes(secret string, timestamp int64, eventID string, body []byte) []byte {
+	mac := hmac.New(sha256.New, []byte(strings.TrimSpace(secret)))
+	_, _ = mac.Write(canonicalV2(timestamp, eventID, body))
+	return mac.Sum(nil)
 }
 
 func SignPayloadV2(secret string, timestamp int64, eventID string, body []byte) string {
-	canonical := fmt.Sprintf("%d.%s.%s", timestamp, eventID, string(body))
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write([]byte(canonical))
-	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	return "sha256=" + hex.EncodeToString(signPayloadV2Bytes(secret, timestamp, eventID, body))
+}
+
+func decodeSignatureHeader(sigHeader string) ([]byte, error) {
+	raw := strings.TrimSpace(sigHeader)
+	raw = strings.TrimPrefix(raw, "sha256=")
+	raw = strings.TrimSpace(raw)
+	decoded, err := hex.DecodeString(raw)
+	if err != nil {
+		return nil, ErrWebhookSignature
+	}
+	if len(decoded) != sha256.Size {
+		return nil, ErrWebhookSignature
+	}
+	return decoded, nil
+}
+
+type ReplayStore interface {
+	CheckAndMark(ctx context.Context, eventID string, now time.Time) (bool, error)
+}
+
+type PersistentReplayStore struct {
+	Store *database.Store
+	TTL   time.Duration
+}
+
+func (p *PersistentReplayStore) CheckAndMark(ctx context.Context, eventID string, now time.Time) (bool, error) {
+	if p == nil || p.Store == nil {
+		return false, ErrWebhookInvalidInput
+	}
+	ttl := p.TTL
+	if ttl <= 0 {
+		ttl = DefaultReplayCacheTTL
+	}
+	return p.Store.CheckAndMarkWebhookEvent(ctx, eventID, ttl, now)
+}
+
+type memoryReplayStore struct {
+	cache *WebhookReplayCache
+}
+
+func (m memoryReplayStore) CheckAndMark(_ context.Context, eventID string, now time.Time) (bool, error) {
+	return m.cache.CheckAndMark(eventID, now), nil
 }
 
 func VerifyWebhookSignature(
@@ -196,10 +254,27 @@ func VerifyWebhookSignature(
 	replayStore *WebhookReplayCache,
 	now time.Time,
 ) error {
+	var store ReplayStore
+	if replayStore != nil {
+		store = memoryReplayStore{cache: replayStore}
+	}
+	return VerifyWebhookSignatureWithStore(context.Background(), secret, timestamp, eventID, sigHeader, body, store, now)
+}
+
+func VerifyWebhookSignatureWithStore(
+	ctx context.Context,
+	secret string,
+	timestamp int64,
+	eventID string,
+	sigHeader string,
+	body []byte,
+	replayStore ReplayStore,
+	now time.Time,
+) error {
 	secret = strings.TrimSpace(secret)
 	eventID = strings.TrimSpace(eventID)
 	sigHeader = strings.TrimSpace(sigHeader)
-	if secret == "" || eventID == "" || sigHeader == "" || timestamp <= 0 {
+	if secret == "" || eventID == "" || len(eventID) > 256 || sigHeader == "" || timestamp <= 0 {
 		return ErrWebhookInvalidInput
 	}
 	if now.IsZero() {
@@ -212,12 +287,22 @@ func VerifyWebhookSignature(
 	if diff > WebhookSignatureTolerance {
 		return ErrWebhookTimestampSkew
 	}
-	expected := SignPayloadV2(secret, timestamp, eventID, body)
-	if !hmac.Equal([]byte(expected), []byte(sigHeader)) {
+	provided, err := decodeSignatureHeader(sigHeader)
+	if err != nil {
+		return err
+	}
+	expected := signPayloadV2Bytes(secret, timestamp, eventID, body)
+	if !hmac.Equal(expected, provided) {
 		return ErrWebhookSignature
 	}
-	if replayStore != nil && !replayStore.CheckAndMark(eventID, now) {
-		return ErrWebhookReplay
+	if replayStore != nil {
+		fresh, err := replayStore.CheckAndMark(ctx, eventID, now)
+		if err != nil {
+			return err
+		}
+		if !fresh {
+			return ErrWebhookReplay
+		}
 	}
 	return nil
 }
@@ -259,8 +344,10 @@ func (d *WebhookDispatcher) EnqueueEvent(e events.Event) {
 		case <-d.stopCh:
 			return
 		case d.queue <- job:
+			d.enqueued.Add(1)
 		default:
-			go d.deliver(job)
+			d.dropped.Add(1)
+			log.Printf("webhook queue full capacity=%d dropped event=%s webhook_id=%d total_dropped=%d", cap(d.queue), job.event, job.hook.ID, d.dropped.Load())
 		}
 	}
 }
@@ -322,7 +409,6 @@ func (d *WebhookDispatcher) deliverWithContext(ctx context.Context, job webhookJ
 	if job.eventID == "" {
 		job.eventID = uuid.NewString()
 	}
-	legacySig := SignPayload(job.hook.Secret, job.body)
 	var lastStatus int
 	var lastErr error
 
@@ -357,11 +443,10 @@ func (d *WebhookDispatcher) deliverWithContext(ctx context.Context, job webhookJ
 		req.Header.Set("X-MixGate-Event-ID", job.eventID)
 		req.Header.Set("X-MixGate-Timestamp", strconv.FormatInt(ts, 10))
 		req.Header.Set("X-MixGate-Signature-256", sigV2)
-		req.Header.Set("X-MixGate-Signature", legacySig)
 
 		resp, err := d.hc.Do(req)
 		if err != nil {
-			lastErr = err
+			lastErr = netsec.SanitizeOutboundError(err)
 			continue
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
@@ -387,9 +472,28 @@ func (d *WebhookDispatcher) deliverWithContext(ctx context.Context, job webhookJ
 		errStr = lastErr.Error()
 		notifyStatus = models.NotifyStatusFailed
 	}
+	d.delivered.Add(1)
 	_ = d.store.RecordWebhookDelivery(recCtx, job.hook.ID, lastStatus, errStr)
 	_ = d.store.InsertNotificationLog(recCtx, models.NotifyChannelWebhook, job.event, notifyStatus, job.summary, errStr)
 	return lastStatus, lastErr
+}
+
+type WebhookQueueStats struct {
+	Capacity  int
+	Depth     int
+	Enqueued  int64
+	Dropped   int64
+	Delivered int64
+}
+
+func (d *WebhookDispatcher) QueueStats() WebhookQueueStats {
+	return WebhookQueueStats{
+		Capacity:  cap(d.queue),
+		Depth:     len(d.queue),
+		Enqueued:  d.enqueued.Load(),
+		Dropped:   d.dropped.Load(),
+		Delivered: d.delivered.Load(),
+	}
 }
 
 func (d *WebhookDispatcher) Stop() {

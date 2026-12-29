@@ -109,14 +109,7 @@ func BuildOpenAPISpec() map[string]any {
 						"name":        "X-MixGate-Signature-256",
 						"in":          "header",
 						"required":    true,
-						"description": "Replay-protected HMAC-SHA256 signature over '<timestamp>.<event_id>.<raw_body>' formatted as sha256=<hex>; compare in constant time",
-						"schema":      map[string]any{"type": "string", "example": "sha256=8f4b2e..."},
-					},
-					{
-						"name":        "X-MixGate-Signature",
-						"in":          "header",
-						"required":    false,
-						"description": "Legacy HMAC-SHA256 signature over raw body formatted as sha256=<hex>",
+						"description": "Canonical V2 HMAC-SHA256 signature over the length-prefixed encoding '<len>:<timestamp><len>:<event_id><len>:<raw_body>' formatted as sha256=<hex>; decode hex, require 32 bytes, compare raw MAC bytes in constant time",
 						"schema":      map[string]any{"type": "string", "example": "sha256=8f4b2e..."},
 					},
 				},
@@ -668,25 +661,40 @@ func BuildOpenAPISpec() map[string]any {
 			"/api/settings/backup/download": map[string]any{
 				"get": map[string]any{
 					"tags":        []string{"Backups & Telegram"},
-					"summary":     "Download an AES-256-GCM encrypted backup bundle (.mgbak)",
+					"summary":     "Download an AES-256-GCM encrypted backup bundle (.mgbak); requires step-up re-authentication",
 					"operationId": "downloadBackup",
-					"responses":   withStd(map[string]any{"200": map[string]any{"description": "Encrypted backup binary stream"}}),
+					"parameters": []map[string]any{
+						{"name": "X-Step-Up-Password", "in": "header", "required": true, "description": "Fresh step-up re-authentication: current admin password", "schema": map[string]any{"type": "string"}},
+						{"name": "X-Step-Up-TOTP", "in": "header", "required": false, "description": "Fresh step-up 2FA code, required when TOTP is enabled for the admin", "schema": map[string]any{"type": "string"}},
+					},
+
+					"responses": withStd(map[string]any{"200": map[string]any{"description": "Encrypted backup binary stream"}}),
 				},
 			},
 			"/api/settings/backup/restore": map[string]any{
 				"post": map[string]any{
 					"tags":        []string{"Backups & Telegram"},
-					"summary":     "Restore an encrypted .mgbak bundle with passphrase",
+					"summary":     "Restore an encrypted .mgbak bundle with passphrase; requires step-up re-authentication",
 					"operationId": "restoreBackup",
-					"responses":   withStd(map[string]any{"200": okJSON("Restore complete", objSchema(map[string]any{"status": map[string]any{"type": "string"}}))}),
+					"parameters": []map[string]any{
+						{"name": "X-Step-Up-Password", "in": "header", "required": true, "description": "Fresh step-up re-authentication: current admin password", "schema": map[string]any{"type": "string"}},
+						{"name": "X-Step-Up-TOTP", "in": "header", "required": false, "description": "Fresh step-up 2FA code, required when TOTP is enabled for the admin", "schema": map[string]any{"type": "string"}},
+					},
+
+					"responses": withStd(map[string]any{"200": okJSON("Restore complete", objSchema(map[string]any{"status": map[string]any{"type": "string"}}))}),
 				},
 			},
 			"/api/settings/telegram/backup-now": map[string]any{
 				"post": map[string]any{
 					"tags":        []string{"Backups & Telegram"},
-					"summary":     "Immediately generate and send an encrypted backup bundle to Telegram admins",
+					"summary":     "Immediately generate and send a passphrase-encrypted backup bundle to Telegram admins; requires step-up re-authentication and a configured backup passphrase",
 					"operationId": "telegramBackupNow",
-					"responses":   withStd(map[string]any{"200": okJSON("Backup sent", objSchema(map[string]any{"status": map[string]any{"type": "string"}}))}),
+					"parameters": []map[string]any{
+						{"name": "X-Step-Up-Password", "in": "header", "required": true, "description": "Fresh step-up re-authentication: current admin password", "schema": map[string]any{"type": "string"}},
+						{"name": "X-Step-Up-TOTP", "in": "header", "required": false, "description": "Fresh step-up 2FA code, required when TOTP is enabled for the admin", "schema": map[string]any{"type": "string"}},
+					},
+
+					"responses": withStd(map[string]any{"200": okJSON("Backup sent", objSchema(map[string]any{"status": map[string]any{"type": "string"}}))}),
 				},
 			},
 			"/api/bot/status": map[string]any{

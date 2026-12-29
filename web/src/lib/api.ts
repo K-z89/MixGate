@@ -92,12 +92,27 @@ function getCsrfToken(): string {
 export class ApiError extends Error {
   status: number;
   totpRequired: boolean;
+  stepUpRequired: boolean;
 
-  constructor(message: string, status: number, totpRequired = false) {
+  constructor(message: string, status: number, totpRequired = false, stepUpRequired = false) {
     super(message);
     this.status = status;
     this.totpRequired = totpRequired;
+    this.stepUpRequired = stepUpRequired;
   }
+}
+
+export interface StepUpCreds {
+  password: string;
+  totpCode?: string;
+}
+
+export function stepUpHeaders(creds: StepUpCreds): Record<string, string> {
+  const headers: Record<string, string> = { 'X-Step-Up-Password': creds.password };
+  if (creds.totpCode) {
+    headers['X-Step-Up-TOTP'] = creds.totpCode;
+  }
+  return headers;
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -126,6 +141,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       typeof data.error === 'string' ? data.error : `Request failed (${res.status})`,
       res.status,
       Boolean(data.totp_required),
+      Boolean(data.step_up_required),
     );
   }
   return data as T;
@@ -1294,17 +1310,21 @@ export const api = {
   getTelegramSettings: () =>
     request<{ telegram: TelegramSettings; logs: NotificationLogItem[] }>('/api/settings/telegram'),
 
-  updateTelegramSettings: (payload: TelegramSettings) =>
+  updateTelegramSettings: (payload: TelegramSettings, creds: StepUpCreds) =>
     request<{ telegram: TelegramSettings; logs: NotificationLogItem[] }>('/api/settings/telegram', {
       method: 'PUT',
+      headers: stepUpHeaders(creds),
       body: JSON.stringify(payload),
     }),
 
   testTelegramReport: () =>
     request<{ status: string }>('/api/settings/telegram/test-report', { method: 'POST' }),
 
-  sendTelegramBackup: () =>
-    request<{ status: string }>('/api/settings/telegram/backup-now', { method: 'POST' }),
+  sendTelegramBackup: (creds: StepUpCreds) =>
+    request<{ status: string }>('/api/settings/telegram/backup-now', {
+      method: 'POST',
+      headers: stepUpHeaders(creds),
+    }),
 
   getSystemReleases: (refresh = false) =>
     request<SystemReleasesResponse>(`/api/system/releases${refresh ? '?refresh=true' : ''}`),
@@ -1368,14 +1388,18 @@ export const api = {
 
   getBackupInfo: () => request<{ has_passphrase: boolean }>('/api/settings/backup'),
 
-  updateBackupPassphrase: (passphrase: string) =>
+  updateBackupPassphrase: (passphrase: string, creds: StepUpCreds) =>
     request<{ has_passphrase: boolean }>('/api/settings/backup/passphrase', {
       method: 'PUT',
+      headers: stepUpHeaders(creds),
       body: JSON.stringify({ passphrase }),
     }),
 
-  downloadBackupBlob: async (passphrase?: string): Promise<{ blob: Blob; filename: string; sha256: string }> => {
-    const headers = new Headers();
+  downloadBackupBlob: async (
+    creds: StepUpCreds,
+    passphrase?: string,
+  ): Promise<{ blob: Blob; filename: string; sha256: string }> => {
+    const headers = new Headers(stepUpHeaders(creds));
     if (passphrase) {
       headers.set('X-Backup-Passphrase', passphrase);
     }
@@ -1399,13 +1423,17 @@ export const api = {
     return { blob, filename, sha256 };
   },
 
-  restoreBackupFile: async (file: File, passphrase?: string): Promise<{ status: string }> => {
+  restoreBackupFile: async (
+    file: File,
+    passphrase: string | undefined,
+    creds: StepUpCreds,
+  ): Promise<{ status: string }> => {
     const fd = new FormData();
     fd.append('file', file);
     if (passphrase) {
       fd.append('passphrase', passphrase);
     }
-    const headers = new Headers();
+    const headers = new Headers(stepUpHeaders(creds));
     const csrf = getCsrfToken();
     if (csrf) {
       headers.set('X-CSRF-Token', csrf);

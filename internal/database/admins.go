@@ -96,6 +96,16 @@ func (s *Store) UpdateAdmin(ctx context.Context, admin *models.Admin) error {
 	if err != nil {
 		return fmt.Errorf("marshal permissions: %w", err)
 	}
+	existing, existingErr := s.GetAdminByID(ctx, admin.ID)
+	securityChanged := false
+	if existingErr == nil && existing != nil {
+		existingPermBytes, marshalErr := json.Marshal(existing.Permissions)
+		securityChanged = existing.Enabled != admin.Enabled ||
+			existing.Username != admin.Username ||
+			existing.CustomPath != admin.CustomPath ||
+			existing.Role != admin.Role ||
+			(marshalErr == nil && string(existingPermBytes) != string(permBytes))
+	}
 	var expiresVal any
 	if admin.ExpiresAt != nil {
 		expiresVal = admin.ExpiresAt.UTC().Format(time.RFC3339)
@@ -105,7 +115,7 @@ func (s *Store) UpdateAdmin(ctx context.Context, admin *models.Admin) error {
 		UPDATE admins
 		SET username = ?, custom_path = ?, permissions_json = ?,
 			traffic_limit_bytes = ?, max_clients = ?, expires_at = ?, enabled = ?,
-			token_version = CASE WHEN enabled != ? OR username != ? OR custom_path != ? THEN token_version + 1 ELSE token_version END
+			token_version = CASE WHEN enabled != ? OR username != ? OR custom_path != ? OR permissions_json != ? THEN token_version + 1 ELSE token_version END
 		WHERE id = ?
 	`,
 		admin.Username,
@@ -118,6 +128,7 @@ func (s *Store) UpdateAdmin(ctx context.Context, admin *models.Admin) error {
 		boolToInt(admin.Enabled),
 		admin.Username,
 		admin.CustomPath,
+		string(permBytes),
 		admin.ID,
 	)
 	if err != nil {
@@ -129,6 +140,9 @@ func (s *Store) UpdateAdmin(ctx context.Context, admin *models.Admin) error {
 	}
 	if affected == 0 {
 		return ErrNotFound
+	}
+	if securityChanged {
+		_ = s.RevokeAdminTokensBefore(ctx, admin.ID, time.Now().UTC())
 	}
 	return nil
 }
@@ -145,6 +159,7 @@ func (s *Store) UpdateAdminPassword(ctx context.Context, id int64, passwordHash 
 	if affected == 0 {
 		return ErrNotFound
 	}
+	_ = s.RevokeAdminTokensBefore(ctx, id, time.Now().UTC())
 	return nil
 }
 
@@ -160,6 +175,7 @@ func (s *Store) BumpAdminTokenVersion(ctx context.Context, id int64) error {
 	if affected == 0 {
 		return ErrNotFound
 	}
+	_ = s.RevokeAdminTokensBefore(ctx, id, time.Now().UTC())
 	return nil
 }
 
@@ -180,6 +196,7 @@ func (s *Store) UpdateAdminTOTP(ctx context.Context, id int64, secretEnc string,
 }
 
 func (s *Store) DeleteAdmin(ctx context.Context, id int64) error {
+	_ = s.RevokeAdminTokensBefore(ctx, id, time.Now().UTC())
 	res, err := s.exec(ctx, "DELETE FROM admins WHERE id = ? AND role != ?", id, models.RoleSuperAdmin)
 	if err != nil {
 		return fmt.Errorf("delete admin: %w", err)

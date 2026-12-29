@@ -8887,7 +8887,7 @@ async def admin_ping_test(callback: CallbackQuery):
     await callback.message.edit_text(t('i18n_admin_ping_testing', lang))
     
     results = {}
-    connector = aiohttp.TCPConnector(ssl=False)
+    connector = aiohttp.TCPConnector()
     async with aiohttp.ClientSession(connector=connector) as session:
         if is_mixgate_configured():
             try:
@@ -9082,7 +9082,6 @@ async def main():
         logger.info('Migration of old data completed')
         
         shared_connector = aiohttp.TCPConnector(
-            ssl=False,
             limit=20,
             limit_per_host=10,
             ttl_dns_cache=300

@@ -1,6 +1,7 @@
 package nodeagent
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -100,7 +101,9 @@ func RunDoctor(dataDir string) []DoctorCheck {
 	if xrayPath, xErr := exec.LookPath("xray"); xErr != nil {
 		checks = append(checks, DoctorCheck{Name: "xray_core", OK: false, Detail: "xray binary not found in PATH"})
 	} else {
-		out, vErr := exec.Command(xrayPath, "version").CombinedOutput()
+		versionCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		out, vErr := exec.CommandContext(versionCtx, xrayPath, "version").CombinedOutput()
+		cancel()
 		if vErr != nil {
 			checks = append(checks, DoctorCheck{Name: "xray_core", OK: false, Detail: vErr.Error()})
 		} else {

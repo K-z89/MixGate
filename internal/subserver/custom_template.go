@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"math"
 	"strings"
+	"text/template/parse"
 	"time"
 
 	"mixgate/internal/models"
@@ -228,6 +229,9 @@ func ValidateCustomTemplate(rawHTML string) (*template.Template, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid Go html/template syntax: %w", err)
 	}
+	if err := rejectRecursiveTemplateDefines(tmpl); err != nil {
+		return nil, err
+	}
 	client, items, subURL := MockPreviewClientAndItems("https://sub.example.com")
 	mockData := BuildCustomTemplateData(client, items, subURL, ViewSettings{
 		Theme:        ThemeLinearDark,
@@ -239,10 +243,93 @@ func ValidateCustomTemplate(rawHTML string) (*template.Template, error) {
 	if err := tmpl.Execute(lb, mockData); err != nil {
 		return nil, fmt.Errorf("template execution check failed: %w", err)
 	}
+	if _, err := SanitizeRenderedCustomTemplate(lb.buf.String(), newNonce()); err != nil {
+		return nil, fmt.Errorf("template sanitization check failed: %w", err)
+	}
 	return tmpl, nil
 }
 
+func collectTemplateRefs(node parse.Node, refs map[string]bool) {
+	if node == nil {
+		return
+	}
+	switch typed := node.(type) {
+	case *parse.TemplateNode:
+		refs[typed.Name] = true
+	case *parse.ListNode:
+		if typed != nil {
+			for _, child := range typed.Nodes {
+				collectTemplateRefs(child, refs)
+			}
+		}
+	case *parse.ActionNode:
+		collectTemplateRefs(typed.Pipe, refs)
+	case *parse.IfNode:
+		collectTemplateRefs(typed.Pipe, refs)
+		collectTemplateRefs(typed.List, refs)
+		collectTemplateRefs(typed.ElseList, refs)
+	case *parse.RangeNode:
+		collectTemplateRefs(typed.Pipe, refs)
+		collectTemplateRefs(typed.List, refs)
+		collectTemplateRefs(typed.ElseList, refs)
+	case *parse.WithNode:
+		collectTemplateRefs(typed.Pipe, refs)
+		collectTemplateRefs(typed.List, refs)
+		collectTemplateRefs(typed.ElseList, refs)
+	case *parse.PipeNode:
+		if typed != nil {
+			for _, cmd := range typed.Cmds {
+				collectTemplateRefs(cmd, refs)
+			}
+		}
+	case *parse.CommandNode:
+		for _, arg := range typed.Args {
+			collectTemplateRefs(arg, refs)
+		}
+	}
+}
+
+func rejectRecursiveTemplateDefines(tmpl *template.Template) error {
+	graph := make(map[string]map[string]bool)
+	for _, associated := range tmpl.Templates() {
+		if associated.Tree == nil || associated.Tree.Root == nil {
+			continue
+		}
+		refs := make(map[string]bool)
+		collectTemplateRefs(associated.Tree.Root, refs)
+		graph[associated.Name()] = refs
+	}
+	state := make(map[string]int)
+	var visit func(name string) bool
+	visit = func(name string) bool {
+		if state[name] == 1 {
+			return true
+		}
+		if state[name] == 2 {
+			return false
+		}
+		state[name] = 1
+		for ref := range graph[name] {
+			if _, defined := graph[ref]; defined && visit(ref) {
+				return true
+			}
+		}
+		state[name] = 2
+		return false
+	}
+	for name := range graph {
+		if visit(name) {
+			return errors.New("custom template contains recursive template definitions")
+		}
+	}
+	return nil
+}
+
 func RenderCustomTemplate(rawHTML string, data CustomTemplateData) (string, error) {
+	return RenderCustomTemplateWithNonce(rawHTML, data, newNonce())
+}
+
+func RenderCustomTemplateWithNonce(rawHTML string, data CustomTemplateData, nonce string) (string, error) {
 	if len(rawHTML) > MaxCustomTemplateBytes {
 		return "", fmt.Errorf("custom template exceeds maximum size of %d KB", MaxCustomTemplateBytes/1024)
 	}
@@ -250,14 +337,21 @@ func RenderCustomTemplate(rawHTML string, data CustomTemplateData) (string, erro
 	if err != nil {
 		return "", err
 	}
+	if err := rejectRecursiveTemplateDefines(tmpl); err != nil {
+		return "", err
+	}
 	lb := &limitedBuffer{max: MaxCustomTemplateOutputBytes}
 	if err := tmpl.Execute(lb, data); err != nil {
 		return "", err
 	}
-	return lb.buf.String(), nil
+	return SanitizeRenderedCustomTemplate(lb.buf.String(), nonce)
 }
 
 func RenderPreviewHTML(themeOrMode string, view ViewSettings, subBaseURL string, lang string) (string, error) {
+	return RenderPreviewHTMLWithNonce(themeOrMode, view, subBaseURL, lang, newNonce())
+}
+
+func RenderPreviewHTMLWithNonce(themeOrMode string, view ViewSettings, subBaseURL string, lang string, nonce string) (string, error) {
 	client, items, subURL := MockPreviewClientAndItems(subBaseURL)
 	mode := strings.ToLower(strings.TrimSpace(themeOrMode))
 	if mode == "custom" {
@@ -266,12 +360,15 @@ func RenderPreviewHTML(themeOrMode string, view ViewSettings, subBaseURL string,
 			raw = StarterTemplateHTML()
 		}
 		data := BuildCustomTemplateData(client, items, subURL, view, lang)
-		return RenderCustomTemplate(raw, data)
+		return RenderCustomTemplateWithNonce(raw, data, nonce)
 	}
 	if mode != "" {
 		view.Theme = NormalizeTheme(mode)
 	}
 	pv := buildPageViewFromData(subURL, client, items, view)
+	if nonce != "" {
+		pv.Nonce = nonce
+	}
 	if l := strings.ToLower(strings.TrimSpace(lang)); l == "fa" || l == "en" {
 		pv.ForceLang = l
 	}
@@ -328,7 +425,7 @@ body{margin:0;padding:24px 16px;font-family:-apple-system,BlinkMacSystemFont,"Va
 <div class="card">
 <h3 style="margin-top:0">Subscription URL</h3>
 <div class="mono" id="sub-url">{{.SubURL}}</div>
-<button class="btn" type="button" onclick="copyText(document.getElementById('sub-url').textContent,this)">Copy Subscription Link</button>
+<a class="btn" href="{{.SubURL}}">Open Subscription Link</a>
 </div>
 <div class="card">
 <h3 style="margin-top:0">Configs ({{len .Configs}})</h3>
@@ -340,13 +437,6 @@ body{margin:0;padding:24px 16px;font-family:-apple-system,BlinkMacSystemFont,"Va
 {{end}}
 </div>
 </div>
-<script>
-window.MIXGATE_CONFIGS=JSON.parse({{.ConfigsJSON}});
-function copyText(text,btn){
-if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(text).then(function(){btn.textContent="Copied!";});return;}
-var ta=document.createElement("textarea");ta.value=text;ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);ta.select();try{document.execCommand("copy");btn.textContent="Copied!";}catch(e){}document.body.removeChild(ta);
-}
-</script>
 </body>
 </html>
 `

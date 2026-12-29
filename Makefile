@@ -6,7 +6,7 @@ LDFLAGS = -s -w -X mixgate/internal/version.Version=$(VERSION) -X mixgate/intern
 .PHONY: build-web build-master build-agents build-all test audit release-local clean
 
 build-web:
-	cd web && npm install && npm run build
+	cd web && npm ci && npm run build
 
 build-master: build-web
 	mkdir -p bin

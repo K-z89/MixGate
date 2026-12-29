@@ -46,6 +46,22 @@ func (c *migrationPreviewCache) Put(res *migration.ParseResult) string {
 			delete(c.entries, k)
 		}
 	}
+	for len(c.entries) >= 8 {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, v := range c.entries {
+			if first || v.createdAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.createdAt
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(c.entries, oldestKey)
+	}
 	id, err := crypto.RandomTokenHex(16)
 	if err != nil {
 		id = fmt.Sprintf("mig-%d", now.UnixNano())

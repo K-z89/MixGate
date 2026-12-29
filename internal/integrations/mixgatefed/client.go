@@ -216,6 +216,14 @@ func BuildTLSConfig(tlsMode string, pinnedSHA256 string) (*tls.Config, error) {
 				if subtle.ConstantTimeCompare(sum[:], expectedBytes) != 1 {
 					return errors.New("TLS certificate SHA-256 fingerprint mismatch")
 				}
+				leaf, parseErr := x509.ParseCertificate(rawCerts[0])
+				if parseErr != nil {
+					return errors.New("peer TLS certificate could not be parsed")
+				}
+				now := time.Now().UTC()
+				if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+					return errors.New("peer TLS certificate is expired or not yet valid")
+				}
 				return nil
 			},
 		}, nil
@@ -312,7 +320,7 @@ func (c *Client) doJSON(ctx context.Context, method string, endpoint string, bod
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		return netsec.SanitizeOutboundError(err)
 	}
 	defer resp.Body.Close()
 

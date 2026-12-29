@@ -148,7 +148,7 @@ func SendDiscord(ctx context.Context, webhookURL string, ev events.Event, opts n
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return netsec.SanitizeOutboundError(err)
 	}
 	defer resp.Body.Close()
 	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))

@@ -54,7 +54,12 @@ func decodeAPIResponse(resp *http.Response) error {
 }
 
 func newHTTPClient() *http.Client {
-	return &http.Client{Timeout: 60 * time.Second}
+	return &http.Client{
+		Timeout: 60 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func sendMessage(ctx context.Context, hc *http.Client, s Settings, text string) error {

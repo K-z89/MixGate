@@ -58,10 +58,9 @@ Each request includes the following headers:
 - `X-MixGate-Event`: Event name (for example `client.depleted`, `tunnel.down`, `node.offline`).
 - `X-MixGate-Event-ID`: Unique UUIDv4 delivery identifier for replay deduplication.
 - `X-MixGate-Timestamp`: Unix timestamp (seconds, UTC) when the delivery was signed.
-- `X-MixGate-Signature-256`: `sha256=<hex>`, computed as HMAC-SHA256 over the canonical string `<timestamp>.<event_id>.<raw_body>` using the webhook's signing secret (`whsec_...`).
-- `X-MixGate-Signature`: Legacy `sha256=<hex>` HMAC-SHA256 over `<raw_body>` retained for backwards compatibility.
+- `X-MixGate-Signature-256`: `sha256=<hex>`, computed as HMAC-SHA256 over the length-prefixed canonical encoding `<len>:<timestamp><len>:<event_id><len>:<raw_body>` using the webhook's signing secret (`whsec_...`).
 
-Always verify `X-MixGate-Signature-256` against `<timestamp>.<event_id>.<raw_body>` using a constant-time comparison, reject timestamps outside a `±5 minute` window, and reject replayed `X-MixGate-Event-ID` values before parsing JSON.
+Always verify `X-MixGate-Signature-256` against the length-prefixed canonical encoding: decode the hex signature, require exactly 32 bytes, compare raw MAC bytes in constant time, reject timestamps outside a `±5 minute` window, and reject replayed `X-MixGate-Event-ID` values (remember IDs for at least 11 minutes) after signature verification and before parsing JSON.
 
 ### Python (FastAPI)
 
@@ -102,7 +101,9 @@ async def mixgate_webhook(
         raise HTTPException(status_code=409, detail="Duplicate event delivery")
 
     raw_body = await request.body()
-    canonical = f"{x_mixgate_timestamp}.{x_mixgate_event_id}.".encode("utf-8") + raw_body
+    ts_b = x_mixgate_timestamp.strip().encode("utf-8")
+    id_b = x_mixgate_event_id.strip().encode("utf-8")
+    canonical = f"{len(ts_b)}:".encode() + ts_b + f"{len(id_b)}:".encode() + id_b + f"{len(raw_body)}:".encode() + raw_body
     expected = "sha256=" + hmac.new(
         WEBHOOK_SECRET.encode("utf-8"),
         canonical,
@@ -111,7 +112,7 @@ async def mixgate_webhook(
     if not hmac.compare_digest(expected, x_mixgate_signature_256):
         raise HTTPException(status_code=401, detail="Invalid signature")
 
-    seen_event_ids[x_mixgate_event_id] = now + MAX_SKEW_SECONDS
+    seen_event_ids[x_mixgate_event_id] = now + 660
     payload = await request.json()
     return {"received": x_mixgate_event, "event_id": x_mixgate_event_id, "timestamp": payload.get("timestamp")}
 ```
@@ -150,9 +151,12 @@ app.post("/mixgate/webhook", express.raw({ type: "application/json" }), (req, re
     return res.status(409).json({ error: "duplicate event delivery" });
   }
 
+  const tsBuf = Buffer.from(timestampRaw.trim(), "utf8");
+  const idBuf = Buffer.from(eventId.trim(), "utf8");
   const canonical = Buffer.concat([
-    Buffer.from(`${timestampRaw}.${eventId}.`, "utf8"),
-    req.body,
+    Buffer.from(`${tsBuf.length}:`, "utf8"), tsBuf,
+    Buffer.from(`${idBuf.length}:`, "utf8"), idBuf,
+    Buffer.from(`${req.body.length}:`, "utf8"), req.body,
   ]);
   const expected =
     "sha256=" +
@@ -164,7 +168,7 @@ app.post("/mixgate/webhook", express.raw({ type: "application/json" }), (req, re
     return res.status(401).json({ error: "invalid signature" });
   }
 
-  seenEventIds.set(eventId, nowSec + MAX_SKEW_SECONDS);
+  seenEventIds.set(eventId, nowSec + 660);
   const payload = JSON.parse(req.body.toString("utf8"));
   return res.json({ received: event, event_id: eventId, timestamp: payload.timestamp });
 });
@@ -179,10 +183,12 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -222,25 +228,25 @@ func webhookHandler(secret string) http.HandlerFunc {
 			http.Error(w, "invalid or stale timestamp", http.StatusUnauthorized)
 			return
 		}
-		if eventID == "" || !replays.checkAndMark(eventID, maxSkew) {
-			http.Error(w, "duplicate event delivery", http.StatusConflict)
-			return
-		}
-
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
-		mac := hmac.New(sha256.New, []byte(secret))
-		mac.Write([]byte(timestampRaw))
-		mac.Write([]byte("."))
-		mac.Write([]byte(eventID))
-		mac.Write([]byte("."))
-		mac.Write(body)
-		expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-		if !hmac.Equal([]byte(expected), []byte(sig)) {
+		provided, err := hex.DecodeString(strings.TrimPrefix(sig, "sha256="))
+		if err != nil || len(provided) != sha256.Size {
 			http.Error(w, "invalid signature", http.StatusUnauthorized)
+			return
+		}
+		mac := hmac.New(sha256.New, []byte(secret))
+		fmt.Fprintf(mac, "%d:%s%d:%s%d:", len(timestampRaw), timestampRaw, len(eventID), eventID, len(body))
+		mac.Write(body)
+		if !hmac.Equal(mac.Sum(nil), provided) {
+			http.Error(w, "invalid signature", http.StatusUnauthorized)
+			return
+		}
+		if eventID == "" || !replays.checkAndMark(eventID, 11*time.Minute) {
+			http.Error(w, "duplicate event delivery", http.StatusConflict)
 			return
 		}
 		w.WriteHeader(http.StatusOK)

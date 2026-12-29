@@ -672,7 +672,10 @@ func cliMigrateDB(cfg *config.Config, args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("create pre-migration safety backup: %w", err)
 	}
-	bakPath := filepath.Join(backupDir, "pre-migrate-"+bakRes.Filename)
+	bakPath, err := backup.ResolveBackupPath(backupDir, "pre-migrate-"+bakRes.Filename)
+	if err != nil {
+		return fmt.Errorf("resolve pre-migration backup path: %w", err)
+	}
 	if err := os.WriteFile(bakPath, bakRes.Data, 0o600); err != nil {
 		return fmt.Errorf("write pre-migration backup: %w", err)
 	}

@@ -1,16 +1,18 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"mixgate/internal/models"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 )
 
 const (
@@ -28,10 +30,18 @@ type Claims struct {
 	jwt.RegisteredClaims
 }
 
+type RevocationChecker interface {
+	IsTokenRevoked(ctx context.Context, jti string, adminID int64, issuedAt time.Time) (bool, error)
+}
+
 type Manager struct {
 	secret        []byte
 	ttl           time.Duration
 	secureCookies bool
+	revMu         sync.RWMutex
+	revChecker    RevocationChecker
+	revokedCache  map[string]time.Time
+	revokedEpochs map[int64]time.Time
 }
 
 func NewManager(secret string, ttl time.Duration, secureCookies bool) (*Manager, error) {
@@ -45,7 +55,97 @@ func NewManager(secret string, ttl time.Duration, secureCookies bool) (*Manager,
 		secret:        []byte(secret),
 		ttl:           ttl,
 		secureCookies: secureCookies,
+		revokedCache:  make(map[string]time.Time),
+		revokedEpochs: make(map[int64]time.Time),
 	}, nil
+}
+
+func (m *Manager) SetRevocationChecker(checker RevocationChecker) {
+	m.revMu.Lock()
+	defer m.revMu.Unlock()
+	m.revChecker = checker
+}
+
+func (m *Manager) HasRevocationChecker() bool {
+	m.revMu.RLock()
+	defer m.revMu.RUnlock()
+	return m.revChecker != nil
+}
+
+func (m *Manager) MarkTokenRevoked(jti string, expiresAt time.Time) {
+	if strings.TrimSpace(jti) == "" {
+		return
+	}
+	m.revMu.Lock()
+	defer m.revMu.Unlock()
+	if m.revokedCache == nil {
+		m.revokedCache = make(map[string]time.Time)
+	}
+	m.revokedCache[jti] = expiresAt
+	m.pruneRevokedCacheLocked(time.Now().UTC())
+}
+
+func (m *Manager) MarkAdminTokensRevoked(adminID int64, cutoff time.Time) {
+	if adminID <= 0 {
+		return
+	}
+	m.revMu.Lock()
+	defer m.revMu.Unlock()
+	if m.revokedEpochs == nil {
+		m.revokedEpochs = make(map[int64]time.Time)
+	}
+	if existing, ok := m.revokedEpochs[adminID]; !ok || cutoff.After(existing) {
+		m.revokedEpochs[adminID] = cutoff
+	}
+}
+
+func (m *Manager) pruneRevokedCacheLocked(now time.Time) {
+	if len(m.revokedCache) < 4096 {
+		return
+	}
+	for jti, expiresAt := range m.revokedCache {
+		if !expiresAt.IsZero() && now.After(expiresAt) {
+			delete(m.revokedCache, jti)
+		}
+	}
+}
+
+func (m *Manager) IsRevoked(ctx context.Context, claims *Claims) (bool, error) {
+	if claims == nil {
+		return true, nil
+	}
+	issuedAt := time.Time{}
+	if claims.IssuedAt != nil {
+		issuedAt = claims.IssuedAt.Time
+	}
+	m.revMu.RLock()
+	if claims.ID != "" {
+		if _, ok := m.revokedCache[claims.ID]; ok {
+			m.revMu.RUnlock()
+			return true, nil
+		}
+	}
+	if cutoff, ok := m.revokedEpochs[claims.AdminID]; ok && !issuedAt.IsZero() && issuedAt.Unix() < cutoff.Unix() {
+		m.revMu.RUnlock()
+		return true, nil
+	}
+	checker := m.revChecker
+	m.revMu.RUnlock()
+	if checker == nil {
+		return false, nil
+	}
+	revoked, err := checker.IsTokenRevoked(ctx, claims.ID, claims.AdminID, issuedAt)
+	if err != nil {
+		return false, err
+	}
+	if revoked && claims.ID != "" {
+		expiresAt := time.Now().UTC().Add(m.ttl)
+		if claims.ExpiresAt != nil {
+			expiresAt = claims.ExpiresAt.Time
+		}
+		m.MarkTokenRevoked(claims.ID, expiresAt)
+	}
+	return revoked, nil
 }
 
 func (m *Manager) IssueToken(admin *models.Admin) (string, error) {
@@ -61,6 +161,7 @@ func (m *Manager) IssueToken(admin *models.Admin) (string, error) {
 		CustomPath:   admin.CustomPath,
 		TokenVersion: tv,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.NewString(),
 			Subject:   fmt.Sprintf("%d", admin.ID),
 			Issuer:    "mixgate",
 			IssuedAt:  jwt.NewNumericDate(now),
@@ -89,24 +190,13 @@ func (m *Manager) VerifyToken(tokenStr string) (*Claims, error) {
 	if !ok || !parsed.Valid {
 		return nil, errors.New("invalid jwt claims")
 	}
+	if claims.AdminID <= 0 || claims.ExpiresAt == nil || claims.IssuedAt == nil {
+		return nil, errors.New("invalid jwt claims")
+	}
+	if claims.Issuer != "" && claims.Issuer != "mixgate" {
+		return nil, errors.New("invalid jwt issuer")
+	}
 	return claims, nil
-}
-
-func isLoopbackRemote(remoteAddr string) bool {
-	raw := strings.TrimSpace(remoteAddr)
-	if raw == "" {
-		return false
-	}
-	host := raw
-	if h, _, err := net.SplitHostPort(raw); err == nil {
-		host = h
-	}
-	host = strings.Trim(host, "[]")
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 func isHTTPSRequest(r *http.Request) bool {
@@ -116,7 +206,7 @@ func isHTTPSRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	if !isLoopbackRemote(r.RemoteAddr) {
+	if !IsTrustedProxyRequest(r) {
 		return false
 	}
 	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))

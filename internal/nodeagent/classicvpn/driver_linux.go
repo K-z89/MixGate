@@ -3,10 +3,12 @@
 package classicvpn
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 )
 
 type LinuxDriver struct{}
@@ -49,5 +51,7 @@ func (d *LinuxDriver) ReloadService(service string) error {
 	if err != nil {
 		return nil
 	}
-	return exec.Command(systemctl, args...).Run()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, systemctl, args...).Run()
 }

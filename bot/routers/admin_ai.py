@@ -350,12 +350,12 @@ async def admin_ai_test(callback: CallbackQuery):
                 
                 if test_response and len(test_response.strip()) >= 5 and not is_error:
                     gemini_test_result = t('i18n_status_active', lang)
-                    gemini_test_detail = t('i18n_response_received', lang, fa_parts=lambda: (f'{len(test_response)}', f'{test_response[:80]}'), en_parts=lambda: (f'{len(test_response)}', f'{test_response[:80]}'))
+                    gemini_test_detail = t('i18n_response_received', lang, fa_parts=lambda: (f'{len(test_response)}', f'{html.escape(test_response[:80])}'), en_parts=lambda: (f'{len(test_response)}', f'{html.escape(test_response[:80])}'))
                 else:
                     gemini_test_result = t('i18n_status_partial', lang)
-                    gemini_test_detail = t('i18n_response_partial', lang, fa_parts=lambda: ((f'{test_response[:80]}' if test_response else t('i18n_no_response_received', lang)),), en_parts=lambda: ((f'{test_response[:80]}' if test_response else t('i18n_no_response_received', lang)),))
+                    gemini_test_detail = t('i18n_response_partial', lang, fa_parts=lambda: ((f'{html.escape(test_response[:80])}' if test_response else t('i18n_no_response_received', lang)),), en_parts=lambda: ((f'{html.escape(test_response[:80])}' if test_response else t('i18n_no_response_received', lang)),))
             except Exception as e:
-                err_str = str(e)[:80]
+                err_str = html.escape(str(e)[:80])
                 gemini_test_result = t('i18n_status_error', lang)
                 gemini_test_detail = t('i18n_error_detail', lang, fa_parts=lambda: (err_str,), en_parts=lambda: (err_str,))
         else:
@@ -504,7 +504,7 @@ async def cmd_test_full(message: Message):
 ━━━━━━━━━━━━━━━━━━━━━━
 🤖 <b>پاسخ:</b>
 
-{answer}
+{html.escape(str(answer))}
 """
     await message.reply(response, parse_mode=ParseMode.HTML)
 

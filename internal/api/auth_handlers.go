@@ -28,9 +28,18 @@ type totpCodeRequest struct {
 	Code string `json:"code"`
 }
 
+func loginRateLimitKeys(ip string, username string) (string, string) {
+	userKey := strings.ToLower(strings.TrimSpace(username))
+	if len(userKey) > 128 {
+		userKey = userKey[:128]
+	}
+	return "ip:" + ip, "user:" + userKey
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := auth.ClientIP(r)
-	if blocked, retryAfter := s.limiter.IsBlocked(ip); blocked {
+	ipKey, _ := loginRateLimitKeys(ip, "")
+	if blocked, retryAfter := s.limiter.IsBlocked(ipKey); blocked {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retryAfter.Seconds())+1))
 		writeError(w, http.StatusTooManyRequests, "too many failed attempts; try again later")
 		return
@@ -45,6 +54,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req loginRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	usernameForLimit := strings.TrimSpace(req.Username)
+	if usernameForLimit == "" {
+		usernameForLimit = routeAdmin.Username
+	}
+	ipKey, userKey := loginRateLimitKeys(ip, usernameForLimit)
+	if blocked, retryAfter := s.limiter.IsBlockedAny(ipKey, userKey); blocked {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retryAfter.Seconds())+1))
+		writeError(w, http.StatusTooManyRequests, "too many failed attempts; try again later")
 		return
 	}
 
@@ -71,7 +90,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !usernameMatch || !passOK {
-		banned, banDur := s.limiter.RecordFailure(ip)
+		banned, banDur := s.limiter.RecordFailureAll(ipKey, userKey)
 		adminID := routeAdmin.ID
 		_ = s.store.InsertAuditLog(r.Context(), &adminID, "auth.login_failed", "admin", fmt.Sprintf("%d", routeAdmin.ID), ip, map[string]any{
 			"username": req.Username,
@@ -87,7 +106,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 					Data:    map[string]any{"ip": ip, "custom_path": routeAdmin.CustomPath, "duration_sec": int(banDur.Seconds())},
 				})
 			}
-			writeError(w, http.StatusTooManyRequests, "too many failed attempts; IP temporarily banned")
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(banDur.Seconds())+1))
+			writeError(w, http.StatusTooManyRequests, "too many failed attempts; temporarily banned")
 			return
 		}
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
@@ -104,7 +124,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		secret, err := s.store.Encryptor().Decrypt(routeAdmin.TOTPSecretEnc)
 		if err != nil || !auth.VerifyTOTPCode(secret, req.TOTPCode, time.Now().UTC()) {
-			banned, banDur := s.limiter.RecordFailure(ip)
+			banned, banDur := s.limiter.RecordFailureAll(ipKey, userKey)
 			adminID := routeAdmin.ID
 			_ = s.store.InsertAuditLog(r.Context(), &adminID, "auth.totp_failed", "admin", fmt.Sprintf("%d", routeAdmin.ID), ip, map[string]any{
 				"banned": banned,
@@ -118,12 +138,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 					Data:    map[string]any{"ip": ip, "custom_path": routeAdmin.CustomPath, "duration_sec": int(banDur.Seconds())},
 				})
 			}
+			if banned {
+				w.Header().Set("Retry-After", fmt.Sprintf("%d", int(banDur.Seconds())+1))
+				writeError(w, http.StatusTooManyRequests, "too many failed attempts; temporarily banned")
+				return
+			}
 			writeError(w, http.StatusUnauthorized, "invalid 2FA code")
 			return
 		}
 	}
 
-	s.limiter.Reset(ip)
+	s.limiter.ResetAll(ipKey, userKey)
+	_ = s.store.PruneExpiredRevokedTokens(r.Context())
 
 	jwtToken, err := s.authMgr.IssueToken(routeAdmin)
 	if err != nil {
@@ -161,6 +187,14 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if claims, ok := middleware.AuthClaimsFromContext(r.Context()); ok && claims.ID != "" {
+		expiresAt := time.Now().UTC().Add(24 * time.Hour)
+		if claims.ExpiresAt != nil {
+			expiresAt = claims.ExpiresAt.Time
+		}
+		_ = s.store.RevokeToken(r.Context(), claims.ID, claims.AdminID, expiresAt)
+		s.authMgr.MarkTokenRevoked(claims.ID, expiresAt)
+	}
 	basePath := middleware.BasePathFromContext(r.Context())
 	s.authMgr.ClearSessionCookieForRequest(w, r, basePath)
 	s.authMgr.ClearCSRFCookieForRequest(w, r, basePath)
@@ -221,6 +255,18 @@ func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"status": "password_updated"})
+}
+
+func (s *Server) revokeOtherSessionsAndReissue(w http.ResponseWriter, r *http.Request, adminID int64) {
+	if err := s.store.BumpAdminTokenVersion(r.Context(), adminID); err != nil {
+		return
+	}
+	if updatedAdmin, gErr := s.store.GetAdminByID(r.Context(), adminID); gErr == nil {
+		if jwtToken, tErr := s.authMgr.IssueToken(updatedAdmin); tErr == nil {
+			basePath := middleware.BasePathFromContext(r.Context())
+			s.authMgr.SetSessionCookieForRequest(w, r, jwtToken, basePath)
+		}
+	}
 }
 
 func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
@@ -286,6 +332,7 @@ func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to enable totp")
 		return
 	}
+	s.revokeOtherSessionsAndReissue(w, r, admin.ID)
 
 	writeJSON(w, http.StatusOK, map[string]any{"totp_enabled": true})
 }
@@ -315,6 +362,7 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to disable totp")
 		return
 	}
+	s.revokeOtherSessionsAndReissue(w, r, admin.ID)
 
 	writeJSON(w, http.StatusOK, map[string]any{"totp_enabled": false})
 }

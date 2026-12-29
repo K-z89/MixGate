@@ -3,10 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -387,10 +384,10 @@ func TestPhase6PublicBotAPIScopesResellerQuotasRateLimitAndOpenAPI(t *testing.T)
 	}
 
 	superClientRec := doPublicAPI(handler, http.MethodPost, "/api/v1/clients", "X-API-Key", superFullKey, map[string]any{
-		"inbound_id":          inbResp.Inbound.ID,
-		"name":                "super-owned-client",
-		"traffic_limit_bytes": 10737418240,
-		"on_hold":             true,
+		"inbound_id":           inbResp.Inbound.ID,
+		"name":                 "super-owned-client",
+		"traffic_limit_bytes":  10737418240,
+		"on_hold":              true,
 		"on_hold_duration_sec": 2592000,
 	})
 	if superClientRec.Code != http.StatusCreated {
@@ -472,7 +469,7 @@ func TestPhase6WebhookHMACSigningRetryAndDeliveryLog(t *testing.T) {
 
 	var attempts atomic.Int32
 	doneCh := make(chan struct{}, 1)
-	var gotSig, gotEvent string
+	var gotSig, gotEvent, gotEventID, gotTimestamp, gotLegacySig, gotV1Sig string
 	var gotBody []byte
 
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -482,8 +479,12 @@ func TestPhase6WebhookHMACSigningRetryAndDeliveryLog(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		gotSig = r.Header.Get("X-MixGate-Signature")
+		gotSig = r.Header.Get("X-MixGate-Signature-256")
+		gotLegacySig = r.Header.Get("X-MixGate-Signature-256-Legacy")
+		gotV1Sig = r.Header.Get("X-MixGate-Signature")
 		gotEvent = r.Header.Get("X-MixGate-Event")
+		gotEventID = r.Header.Get("X-MixGate-Event-ID")
+		gotTimestamp = r.Header.Get("X-MixGate-Timestamp")
 		gotBody = body
 		w.WriteHeader(http.StatusOK)
 		select {
@@ -525,11 +526,15 @@ func TestPhase6WebhookHMACSigningRetryAndDeliveryLog(t *testing.T) {
 	if gotEvent != events.SecurityBan {
 		t.Fatalf("expected X-MixGate-Event %q, got %q", events.SecurityBan, gotEvent)
 	}
-	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write(gotBody)
-	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-	if gotSig != wantSig {
-		t.Fatalf("HMAC signature mismatch:\ngot:  %s\nwant: %s", gotSig, wantSig)
+	if gotLegacySig != "" || gotV1Sig != "" {
+		t.Fatalf("legacy signature headers must not be sent, got legacy=%q v1=%q", gotLegacySig, gotV1Sig)
+	}
+	var tsUnix int64
+	if _, err := fmt.Sscanf(gotTimestamp, "%d", &tsUnix); err != nil {
+		t.Fatalf("invalid X-MixGate-Timestamp %q: %v", gotTimestamp, err)
+	}
+	if err := publicapi.VerifyWebhookSignature(secret, tsUnix, gotEventID, gotSig, gotBody, nil, time.Unix(tsUnix, 0).UTC()); err != nil {
+		t.Fatalf("canonical V2 signature must verify: %v", err)
 	}
 
 	disp.Stop()

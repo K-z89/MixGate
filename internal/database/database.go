@@ -314,6 +314,24 @@ CREATE TABLE IF NOT EXISTS admins (
     created_at TEXT NOT NULL DEFAULT (TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
 );
 
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    jti_hash TEXT PRIMARY KEY,
+    admin_id BIGINT NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT NOT NULL DEFAULT (TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
+);
+
+CREATE TABLE IF NOT EXISTS token_revocation_epochs (
+    admin_id BIGINT PRIMARY KEY,
+    revoked_before TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS webhook_replay_events (
+    event_id TEXT PRIMARY KEY,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_replay_expires ON webhook_replay_events(expires_at);
+
 CREATE TABLE IF NOT EXISTS nodes (
     id BIGSERIAL PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,

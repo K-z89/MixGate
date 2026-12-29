@@ -23,6 +23,7 @@ import (
 	"mixgate/internal/middleware"
 	"mixgate/internal/models"
 	"mixgate/internal/netprobe"
+	"mixgate/internal/netsec"
 )
 
 const (
@@ -1028,7 +1029,7 @@ func registerCloudflareWARP(ctx context.Context, licenseKey string) (*WARPOutbou
 	req.Header.Set("User-Agent", "okhttp/3.12.1")
 	req.Header.Set("CF-Client-Version", "a-6.10-2158")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := netsec.NewSafeHTTPClient(netsec.Options{Timeout: 10 * time.Second, DisallowCrossHostRedirects: true})
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

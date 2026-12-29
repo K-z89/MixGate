@@ -374,7 +374,6 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
     () => [
       { value: 'verify', label: t.nodes.tlsVerify },
       { value: 'pin', label: t.nodes.tlsPin },
-      { value: 'skip', label: t.nodes.tlsSkip },
     ],
     [t],
   );

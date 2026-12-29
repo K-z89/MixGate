@@ -854,7 +854,7 @@ export interface AutoConfigApplyResponse {
 
 export type NodePanelType = 'mixgate' | '3xui';
 export type NodePanelAuthMode = 'bearer_token' | 'cookie_login' | 'federation_key';
-export type NodePanelTLSMode = 'verify' | 'pin' | 'skip';
+export type NodePanelTLSMode = 'verify' | 'pin';
 export type FederationPermissionLevel = 'read_only' | 'client_management' | 'full_control';
 export type ThreeXUIAPIGeneration = 'auto' | 'v3_modern' | 'v2_legacy';
 export type NodePanelStatus = 'online' | 'offline' | 'auth_error';
