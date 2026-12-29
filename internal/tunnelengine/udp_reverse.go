@@ -18,14 +18,23 @@ import (
 )
 
 const (
-	udpRegReq       byte = 0x21
-	udpRegAck       byte = 0x22
-	udpDataToKharej byte = 0x23
-	udpDataToIran   byte = 0x24
-	udpProbeReq     byte = 0x25
-	udpProbeResp    byte = 0x26
-	udpLinkReq      byte = 0x27
-	udpLinkResp     byte = 0x28
+	udpRegReq            byte = 0x21
+	udpRegAck            byte = 0x22
+	udpDataToKharej      byte = 0x23
+	udpDataToIran        byte = 0x24
+	udpProbeReq          byte = 0x25
+	udpProbeResp         byte = 0x26
+	udpLinkReq           byte = 0x27
+	udpLinkResp          byte = 0x28
+	udpKeepaliveToKharej byte = 0x29
+	udpKeepaliveToIran   byte = 0x2a
+)
+
+const (
+	udpSessionIdleTTL    = 2 * time.Minute
+	udpSessionMaxIdle    = 10 * time.Minute
+	udpKeepaliveInterval = 25 * time.Second
+	udpPeerIdleTTL       = 30 * time.Second
 )
 
 type rawUDPReverseRunner struct {
@@ -96,6 +105,106 @@ func decodeUDPDataFrame(psk string, pkt []byte, expectType byte) (uint32, []byte
 		return 0, nil, false
 	}
 	return binary.BigEndian.Uint32(pkt[4:8]), pkt[8 : len(pkt)-udpAuthTagLen], true
+}
+
+func encodeUDPKeepalive(psk string, msgType byte, sessionID uint32) []byte {
+	return encodeUDPDataFrame(psk, msgType, sessionID, nil)
+}
+
+func decodeUDPKeepalive(psk string, pkt []byte, expectType byte) (uint32, bool) {
+	sid, payload, ok := decodeUDPDataFrame(psk, pkt, expectType)
+	if !ok || len(payload) != 0 {
+		return 0, false
+	}
+	return sid, true
+}
+
+func udpSessionExpired(lastActiveNano int64, now time.Time, ttl time.Duration) bool {
+	if lastActiveNano == 0 {
+		return true
+	}
+	return now.Sub(time.Unix(0, lastActiveNano)) > ttl
+}
+
+func touchUDPClientEntry(entry *rawUDPClientEntry, now time.Time) {
+	entry.lastActive.Store(now.UnixNano())
+}
+
+func touchUDPForeignSess(sess *rawUDPForeignSess, now time.Time) {
+	sess.lastActive.Store(now.UnixNano())
+}
+
+func reapExpiredForeignSessions(sessions map[uint32]*rawUDPForeignSess, now time.Time) int {
+	reaped := 0
+	for sid, sess := range sessions {
+		if udpSessionExpired(sess.lastActive.Load(), now, udpSessionIdleTTL) {
+			if sess.conn != nil {
+				_ = sess.conn.Close()
+			}
+			delete(sessions, sid)
+			reaped++
+		}
+	}
+	return reaped
+}
+
+func handleForeignKeepalive(sessions map[uint32]*rawUDPForeignSess, psk string, pkt []byte, now time.Time) ([]byte, bool) {
+	sid, ok := decodeUDPKeepalive(psk, pkt, udpKeepaliveToKharej)
+	if !ok {
+		return nil, false
+	}
+	sess, exists := sessions[sid]
+	if !exists || sess == nil {
+		return nil, false
+	}
+	touchUDPForeignSess(sess, now)
+	return encodeUDPKeepalive(psk, udpKeepaliveToIran, sid), true
+}
+
+func (r *rawUDPReverseRunner) reapExpiredIranSessions(now time.Time) int {
+	r.sessMu.Lock()
+	defer r.sessMu.Unlock()
+	reaped := 0
+	for sid, entry := range r.idToClient {
+		if udpSessionExpired(entry.lastActive.Load(), now, udpSessionMaxIdle) {
+			if entry.addr != nil {
+				if mapped, ok := r.addrToID[entry.addr.String()]; ok && mapped == sid {
+					delete(r.addrToID, entry.addr.String())
+				}
+			}
+			delete(r.idToClient, sid)
+			reaped++
+		}
+	}
+	return reaped
+}
+
+func (r *rawUDPReverseRunner) iranKeepaliveTargets(now time.Time) []uint32 {
+	r.sessMu.RLock()
+	defer r.sessMu.RUnlock()
+	targets := make([]uint32, 0, len(r.idToClient))
+	for sid, entry := range r.idToClient {
+		if !udpSessionExpired(entry.lastActive.Load(), now, udpSessionMaxIdle) {
+			targets = append(targets, sid)
+		}
+	}
+	return targets
+}
+
+func (r *rawUDPReverseRunner) refreshPeerActivity(from *net.UDPAddr, now time.Time) bool {
+	if from == nil {
+		return false
+	}
+	r.peerMu.Lock()
+	defer r.peerMu.Unlock()
+	if r.peerAddr == nil || r.peerAddr.Port != from.Port || !r.peerAddr.IP.Equal(from.IP) {
+		return false
+	}
+	if now.Sub(r.peerLastSeen) > udpPeerIdleTTL {
+		return false
+	}
+	r.peerLastSeen = now
+	return true
 }
 
 func randomUDPSessionID(existing map[uint32]*rawUDPClientEntry) (uint32, error) {
@@ -182,7 +291,7 @@ func (r *rawUDPReverseRunner) isTrafficLimitReached() bool {
 func (r *rawUDPReverseRunner) getPeerAddr() *net.UDPAddr {
 	r.peerMu.RLock()
 	defer r.peerMu.RUnlock()
-	if r.peerAddr == nil || time.Since(r.peerLastSeen) > 30*time.Second {
+	if r.peerAddr == nil || time.Since(r.peerLastSeen) > udpPeerIdleTTL {
 		return nil
 	}
 	return r.peerAddr
@@ -254,11 +363,12 @@ func (r *rawUDPReverseRunner) startIran() error {
 				if !ok {
 					continue
 				}
+				r.refreshPeerActivity(from, time.Now())
 				r.sessMu.RLock()
 				entry := r.idToClient[sid]
 				r.sessMu.RUnlock()
 				if entry != nil {
-					entry.lastActive.Store(time.Now().UnixNano())
+					touchUDPClientEntry(entry, time.Now())
 					r.stats.txBytes.Add(int64(len(payload)))
 					_, _ = listen.WriteToUDP(payload, entry.addr)
 				}
@@ -267,6 +377,7 @@ func (r *rawUDPReverseRunner) startIran() error {
 					continue
 				}
 				if probeID, sentNano, ok := decodeDirectProbe(r.cfg.PSK, buf[:n], udpProbeResp); ok {
+					r.refreshPeerActivity(from, time.Now())
 					r.probeMu.Lock()
 					ch := r.probeWaiters[probeID]
 					r.probeMu.Unlock()
@@ -282,6 +393,7 @@ func (r *rawUDPReverseRunner) startIran() error {
 					continue
 				}
 				if n >= 23+udpAuthTagLen && verifyHMAC(r.cfg.PSK, buf[n-udpAuthTagLen:n], []byte("udp-link-resp"), buf[:n-udpAuthTagLen]) {
+					r.refreshPeerActivity(from, time.Now())
 					probeID := binary.BigEndian.Uint64(buf[4:12])
 					sentNano := int64(binary.BigEndian.Uint64(buf[12:20]))
 					open := buf[20] == 1
@@ -302,6 +414,13 @@ func (r *rawUDPReverseRunner) startIran() error {
 						default:
 						}
 					}
+				}
+			case udpKeepaliveToIran:
+				if !r.isAuthenticatedPeer(from) {
+					continue
+				}
+				if _, ok := decodeUDPKeepalive(r.cfg.PSK, buf[:n], udpKeepaliveToIran); ok {
+					r.refreshPeerActivity(from, time.Now())
 				}
 			}
 		}
@@ -352,9 +471,31 @@ func (r *rawUDPReverseRunner) startIran() error {
 				}
 				r.sessMu.Unlock()
 			}
-			entry.lastActive.Store(time.Now().UnixNano())
+			touchUDPClientEntry(entry, time.Now())
 			r.stats.rxBytes.Add(int64(n))
 			_, _ = carrier.WriteToUDP(encodeUDPDataFrame(r.cfg.PSK, udpDataToKharej, sid, buf[:n]), peer)
+		}
+	}()
+
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		ticker := time.NewTicker(udpKeepaliveInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.ctx.Done():
+				return
+			case now := <-ticker.C:
+				r.reapExpiredIranSessions(now)
+				peer := r.getPeerAddr()
+				if peer == nil {
+					continue
+				}
+				for _, sid := range r.iranKeepaliveTargets(now) {
+					_, _ = carrier.WriteToUDP(encodeUDPKeepalive(r.cfg.PSK, udpKeepaliveToKharej, sid), peer)
+				}
+			}
 		}
 	}()
 
@@ -416,14 +557,8 @@ func (r *rawUDPReverseRunner) startForeign() error {
 				return
 			case <-ticker.C:
 				sendReg()
-				cutoff := time.Now().Add(-2 * time.Minute).UnixNano()
 				fMu.Lock()
-				for k, s := range foreignSessions {
-					if s.lastActive.Load() < cutoff {
-						_ = s.conn.Close()
-						delete(foreignSessions, k)
-					}
-				}
+				reapExpiredForeignSessions(foreignSessions, time.Now())
 				fMu.Unlock()
 			}
 		}
@@ -471,7 +606,7 @@ func (r *rawUDPReverseRunner) startForeign() error {
 					}
 					tuneUDPSocket(lc, r.preset.SockBufBytes)
 					sess = &rawUDPForeignSess{conn: lc}
-					sess.lastActive.Store(time.Now().UnixNano())
+					touchUDPForeignSess(sess, time.Now())
 					fMu.Lock()
 					foreignSessions[sid] = sess
 					fMu.Unlock()
@@ -481,20 +616,40 @@ func (r *rawUDPReverseRunner) startForeign() error {
 						defer r.wg.Done()
 						rb := make([]byte, maxDatagramSize)
 						for {
-							_ = fs.conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
+							_ = fs.conn.SetReadDeadline(time.Now().Add(udpSessionIdleTTL))
 							rn, err := fs.conn.Read(rb)
 							if err != nil {
+								if r.ctx.Err() != nil {
+									return
+								}
+								var netErr net.Error
+								if errors.As(err, &netErr) && netErr.Timeout() && !udpSessionExpired(fs.lastActive.Load(), time.Now(), udpSessionIdleTTL) {
+									continue
+								}
+								fMu.Lock()
+								if foreignSessions[sessionID] == fs {
+									delete(foreignSessions, sessionID)
+								}
+								fMu.Unlock()
+								_ = fs.conn.Close()
 								return
 							}
-							fs.lastActive.Store(time.Now().UnixNano())
+							touchUDPForeignSess(fs, time.Now())
 							r.stats.txBytes.Add(int64(rn))
 							_, _ = conn.Write(encodeUDPDataFrame(r.cfg.PSK, udpDataToIran, sessionID, rb[:rn]))
 						}
 					}(sid, sess)
 				}
-				sess.lastActive.Store(time.Now().UnixNano())
+				touchUDPForeignSess(sess, time.Now())
 				r.stats.rxBytes.Add(int64(len(payload)))
 				_, _ = sess.conn.Write(payload)
+			case udpKeepaliveToKharej:
+				fMu.Lock()
+				ack, ok := handleForeignKeepalive(foreignSessions, r.cfg.PSK, buf[:n], time.Now())
+				fMu.Unlock()
+				if ok {
+					_, _ = conn.Write(ack)
+				}
 			case udpProbeReq:
 				if probeID, sentNano, ok := decodeDirectProbe(r.cfg.PSK, buf[:n], udpProbeReq); ok {
 					resp := encodeDirectProbe(r.cfg.PSK, udpProbeResp, probeID, sentNano)

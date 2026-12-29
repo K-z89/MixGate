@@ -1,6 +1,7 @@
 package wg
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -75,29 +76,65 @@ func BuildNATRules(wgIface, addrCIDR, wanIface string) ([]IPTablesRule, bool, er
 	if err != nil {
 		return nil, false, err
 	}
+	owner := []string{"-m", "comment", "--comment", "mixgate-wg:" + wgIface}
+	withOwner := func(match []string, target ...string) []string {
+		out := make([]string, 0, len(match)+len(owner)+len(target))
+		out = append(out, match...)
+		out = append(out, owner...)
+		out = append(out, target...)
+		return out
+	}
 	rules := []IPTablesRule{
 		{
 			Table: "nat",
 			Chain: "POSTROUTING",
-			Spec:  []string{"-s", subnet, "-o", wanIface, "-j", "MASQUERADE"},
+			Spec:  withOwner([]string{"-s", subnet, "-o", wanIface}, "-j", "MASQUERADE"),
 		},
 		{
 			Table: "",
 			Chain: "FORWARD",
-			Spec:  []string{"-i", wgIface, "-j", "ACCEPT"},
+			Spec:  withOwner([]string{"-i", wgIface}, "-j", "ACCEPT"),
 		},
 		{
 			Table: "",
 			Chain: "FORWARD",
-			Spec:  []string{"-o", wgIface, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT"},
+			Spec:  withOwner([]string{"-o", wgIface, "-m", "state", "--state", "RELATED,ESTABLISHED"}, "-j", "ACCEPT"),
 		},
 		{
 			Table: "mangle",
 			Chain: "FORWARD",
-			Spec:  []string{"-i", wgIface, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"},
+			Spec:  withOwner([]string{"-i", wgIface, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN"}, "-j", "TCPMSS", "--clamp-mss-to-pmtu"),
 		},
 	}
 	return rules, isIPv6, nil
+}
+
+func isNATRuleNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "does a matching rule exist") ||
+		strings.Contains(msg, "no chain/target/match") ||
+		strings.Contains(msg, "rule not found") ||
+		strings.Contains(msg, "bad rule")
+}
+
+func natRulesEqual(a, b []IPTablesRule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Table != b[i].Table || a[i].Chain != b[i].Chain || len(a[i].Spec) != len(b[i].Spec) {
+			return false
+		}
+		for j := range a[i].Spec {
+			if a[i].Spec[j] != b[i].Spec[j] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func ApplyNATRules(runner CommandRunner, bin string, rules []IPTablesRule) error {
@@ -107,6 +144,8 @@ func ApplyNATRules(runner CommandRunner, bin string, rules []IPTablesRule) error
 	for _, r := range rules {
 		if err := runner.Run(bin, r.CheckArgs()...); err == nil {
 			continue
+		} else if !isNATRuleNotFound(err) {
+			return fmt.Errorf("check %s %s: %w", bin, strings.Join(r.CheckArgs(), " "), err)
 		}
 		if err := runner.Run(bin, r.AddArgs()...); err != nil {
 			return fmt.Errorf("%s %s: %w", bin, strings.Join(r.AddArgs(), " "), err)
@@ -119,15 +158,19 @@ func RemoveNATRules(runner CommandRunner, bin string, rules []IPTablesRule) erro
 	if bin == "" {
 		bin = "iptables"
 	}
-	var firstErr error
+	var errs []error
 	for i := len(rules) - 1; i >= 0; i-- {
 		r := rules[i]
 		if err := runner.Run(bin, r.CheckArgs()...); err != nil {
+			if isNATRuleNotFound(err) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("check %s %s: %w", bin, strings.Join(r.CheckArgs(), " "), err))
 			continue
 		}
-		if err := runner.Run(bin, r.DeleteArgs()...); err != nil && firstErr == nil {
-			firstErr = err
+		if err := runner.Run(bin, r.DeleteArgs()...); err != nil && !isNATRuleNotFound(err) {
+			errs = append(errs, fmt.Errorf("%s %s: %w", bin, strings.Join(r.DeleteArgs(), " "), err))
 		}
 	}
-	return firstErr
+	return errors.Join(errs...)
 }

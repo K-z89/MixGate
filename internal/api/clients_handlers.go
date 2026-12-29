@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -968,18 +969,27 @@ func generateClientConfigJSON(inb *models.Inbound, name string, maxDevices int, 
 	switch inb.Protocol {
 	case "wireguard", "amneziawg":
 		var settings wg.InboundSettings
-		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		if strings.TrimSpace(inb.SettingsJSON) != "" {
+			if err := json.Unmarshal([]byte(inb.SettingsJSON), &settings); err != nil {
+				return "", fmt.Errorf("parse wireguard inbound settings: %w", err)
+			}
+		}
 		baseCIDR := settings.AddressCIDR
 		if baseCIDR == "" {
 			baseCIDR = "10.66.66.1/24"
 		}
-		usedIPs := collectUsedWGIPs(existing)
+		usedIPs, err := collectUsedWGIPs(existing)
+		if err != nil {
+			return "", err
+		}
 		priv, pub, psk, err := generateWireGuardKeypair()
 		if err != nil {
 			return "", err
 		}
 		ip := allocateNextIP(baseCIDR, usedIPs)
-		usedIPs[ip] = true
+		if ip == "" {
+			return "", fmt.Errorf("no free wireguard ip available in %s", baseCIDR)
+		}
 		peer := wg.PeerKeypair{
 			DeviceName:   "device-1",
 			PrivateKey:   priv,
@@ -1065,49 +1075,107 @@ func generateClientConfigJSON(inb *models.Inbound, name string, maxDevices int, 
 	}
 }
 
-func collectUsedWGIPs(existing []models.Client) map[string]bool {
+func collectUsedWGIPs(existing []models.Client) (map[string]bool, error) {
 	used := make(map[string]bool)
 	for _, cl := range existing {
-		var cc wg.ClientConfig
-		if err := json.Unmarshal([]byte(cl.ConfigJSON), &cc); err != nil {
+		raw := strings.TrimSpace(cl.ConfigJSON)
+		if raw == "" || raw == "{}" {
 			continue
+		}
+		var cc wg.ClientConfig
+		if err := json.Unmarshal([]byte(raw), &cc); err != nil {
+			return nil, fmt.Errorf("parse existing wireguard client %d config: %w", cl.ID, err)
 		}
 		if cc.AssignedIP != "" {
 			used[cc.AssignedIP] = true
 		}
-		for _, p := range cc.Peers {
-			if p.AssignedIP != "" {
-				used[p.AssignedIP] = true
+		for _, peer := range cc.Peers {
+			if peer.AssignedIP != "" {
+				used[peer.AssignedIP] = true
 			}
 		}
 	}
-	return used
+	return used, nil
+}
+
+var wgIPAllocMu sync.Mutex
+var wgIPReservations = make(map[string]time.Time)
+
+const wgIPReservationTTL = 5 * time.Minute
+
+func normalizeWGIPKey(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	if ip, _, err := net.ParseCIDR(raw); err == nil && ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip4.String(), true
+		}
+		return ip.String(), true
+	}
+	if ip := net.ParseIP(raw); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip4.String(), true
+		}
+		return ip.String(), true
+	}
+	return "", false
 }
 
 func allocateNextIP(baseCIDR string, used map[string]bool) string {
-	ip, ipNet, err := net.ParseCIDR(baseCIDR)
-	if err != nil || ip.To4() == nil {
-		for host := 2; host < 254; host++ {
-			cand := fmt.Sprintf("10.66.66.%d/32", host)
-			if !used[cand] {
-				return cand
-			}
-		}
-		return "10.66.66.2/32"
+	serverIP, ipNet, err := net.ParseCIDR(strings.TrimSpace(baseCIDR))
+	if err != nil || serverIP == nil || ipNet == nil {
+		return ""
 	}
-	base4 := ipNet.IP.To4()
-	serverIP := ip.To4().String()
-	for last := 2; last < 254; last++ {
-		candIP := net.IPv4(base4[0], base4[1], base4[2], byte(last)).String()
-		if candIP == serverIP {
+	server4 := serverIP.To4()
+	network4 := ipNet.IP.To4()
+	if server4 == nil || network4 == nil {
+		return ""
+	}
+	ones, bits := ipNet.Mask.Size()
+	if bits != 32 || ones > 30 {
+		return ""
+	}
+	network := uint32(network4[0])<<24 | uint32(network4[1])<<16 | uint32(network4[2])<<8 | uint32(network4[3])
+	server := uint32(server4[0])<<24 | uint32(server4[1])<<16 | uint32(server4[2])<<8 | uint32(server4[3])
+	hostCount := uint32(1) << uint(32-ones)
+	broadcast := network + hostCount - 1
+
+	wgIPAllocMu.Lock()
+	defer wgIPAllocMu.Unlock()
+	now := time.Now()
+	for key, reservedAt := range wgIPReservations {
+		if now.Sub(reservedAt) > wgIPReservationTTL {
+			delete(wgIPReservations, key)
+		}
+	}
+	taken := make(map[string]bool, len(used))
+	for raw := range used {
+		if key, ok := normalizeWGIPKey(raw); ok {
+			taken[key] = true
+		}
+	}
+	subnetKey := ipNet.String()
+	for offset := uint32(1); offset < hostCount-1; offset++ {
+		candidate := network + offset
+		if candidate == server || candidate == broadcast {
 			continue
 		}
-		cand := candIP + "/32"
-		if !used[cand] {
-			return cand
+		candidateIP := net.IPv4(byte(candidate>>24), byte(candidate>>16), byte(candidate>>8), byte(candidate)).String()
+		if taken[candidateIP] {
+			continue
 		}
+		if _, reserved := wgIPReservations[subnetKey+"|"+candidateIP]; reserved {
+			continue
+		}
+		wgIPReservations[subnetKey+"|"+candidateIP] = now
+		if used != nil {
+			used[candidateIP+"/32"] = true
+		}
+		return candidateIP + "/32"
 	}
-	return fmt.Sprintf("%d.%d.%d.2/32", base4[0], base4[1], base4[2])
+	return ""
 }
 
 func buildClientExports(client *models.Client, inb *models.Inbound, host, globalDNS string) ([]exportedConfigItem, string, string) {

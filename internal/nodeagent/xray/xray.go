@@ -87,6 +87,11 @@ type Manager struct {
 	prevInCounters map[string]counterSnapshot
 	prevObCounters map[string]counterSnapshot
 	prevCounterAt  time.Time
+
+	ensureBinaryFn func(ctx context.Context, preferred, alias string) (string, error)
+	validateFn     func(binPath, tmpPath string, env []string) error
+	startFn        func(binPath, configPath string, env []string) (*exec.Cmd, <-chan error, *boundedBuffer, error)
+	verifyFn       func(exitCh <-chan error, stderrBuf *boundedBuffer, tcpPorts []int) error
 }
 
 func NewManager(dataDir, binaryPath string, apiPort int) *Manager {
@@ -114,6 +119,28 @@ func EffectiveFlow(network, flow string) string {
 		return strings.TrimSpace(flow)
 	}
 	return ""
+}
+
+func parseClientConfig(inb agenthub.SyncInbound, cl agenthub.SyncClient) (ClientConfig, error) {
+	var cc ClientConfig
+	if len(cl.Config) == 0 {
+		return cc, nil
+	}
+	if err := json.Unmarshal(cl.Config, &cc); err != nil {
+		return cc, fmt.Errorf("inbound %d (%s) client %d: parse client config: %w", inb.InboundID, inb.Tag, cl.ClientID, err)
+	}
+	return cc, nil
+}
+
+func parseMTProtoClientConfig(inb agenthub.SyncInbound, cl agenthub.SyncClient) (mtproto.ClientConfig, error) {
+	var cc mtproto.ClientConfig
+	if len(cl.Config) == 0 {
+		return cc, nil
+	}
+	if err := json.Unmarshal(cl.Config, &cc); err != nil {
+		return cc, fmt.Errorf("inbound %d (%s) client %d: parse client config: %w", inb.InboundID, inb.Tag, cl.ClientID, err)
+	}
+	return cc, nil
 }
 
 func BuildConfig(inbounds []agenthub.SyncInbound, apiPort int) ([]byte, map[string]clientMeta, error) {
@@ -158,7 +185,11 @@ func BuildFullConfigWithPolicy(
 		}
 		var settings InboundSettings
 		if len(inb.Settings) > 0 {
-			settings, _ = ParseInboundSettings(inb.Settings)
+			parsed, parseErr := ParseInboundSettings(inb.Settings)
+			if parseErr != nil {
+				return nil, nil, fmt.Errorf("inbound %d (%s): parse settings: %w", inb.InboundID, inb.Tag, parseErr)
+			}
+			settings = parsed
 		}
 
 		network := NormalizeNetwork(settings.Stream.Network)
@@ -185,8 +216,10 @@ func BuildFullConfigWithPolicy(
 				if !cl.Enabled {
 					continue
 				}
-				var cc ClientConfig
-				_ = json.Unmarshal(cl.Config, &cc)
+				cc, ccErr := parseClientConfig(inb, cl)
+				if ccErr != nil {
+					return nil, nil, ccErr
+				}
 				if cc.UUID == "" {
 					continue
 				}
@@ -223,8 +256,10 @@ func BuildFullConfigWithPolicy(
 				if !cl.Enabled {
 					continue
 				}
-				var cc ClientConfig
-				_ = json.Unmarshal(cl.Config, &cc)
+				cc, ccErr := parseClientConfig(inb, cl)
+				if ccErr != nil {
+					return nil, nil, ccErr
+				}
 				if cc.UUID == "" {
 					continue
 				}
@@ -246,8 +281,10 @@ func BuildFullConfigWithPolicy(
 				if !cl.Enabled {
 					continue
 				}
-				var cc ClientConfig
-				_ = json.Unmarshal(cl.Config, &cc)
+				cc, ccErr := parseClientConfig(inb, cl)
+				if ccErr != nil {
+					return nil, nil, ccErr
+				}
 				if cc.Password == "" {
 					continue
 				}
@@ -280,8 +317,10 @@ func BuildFullConfigWithPolicy(
 				if !cl.Enabled {
 					continue
 				}
-				var cc ClientConfig
-				_ = json.Unmarshal(cl.Config, &cc)
+				cc, ccErr := parseClientConfig(inb, cl)
+				if ccErr != nil {
+					return nil, nil, ccErr
+				}
 				if cc.Password == "" {
 					continue
 				}
@@ -309,8 +348,10 @@ func BuildFullConfigWithPolicy(
 				if !cl.Enabled {
 					continue
 				}
-				var cc ClientConfig
-				_ = json.Unmarshal(cl.Config, &cc)
+				cc, ccErr := parseClientConfig(inb, cl)
+				if ccErr != nil {
+					return nil, nil, ccErr
+				}
 				if cc.Password == "" {
 					continue
 				}
@@ -351,8 +392,10 @@ func BuildFullConfigWithPolicy(
 				if !cl.Enabled {
 					continue
 				}
-				var cc ClientConfig
-				_ = json.Unmarshal(cl.Config, &cc)
+				cc, ccErr := parseClientConfig(inb, cl)
+				if ccErr != nil {
+					return nil, nil, ccErr
+				}
 				if cc.Username == "" || cc.Password == "" {
 					continue
 				}
@@ -375,8 +418,10 @@ func BuildFullConfigWithPolicy(
 				if !cl.Enabled {
 					continue
 				}
-				var cc ClientConfig
-				_ = json.Unmarshal(cl.Config, &cc)
+				cc, ccErr := parseClientConfig(inb, cl)
+				if ccErr != nil {
+					return nil, nil, ccErr
+				}
 				if cc.Username == "" || cc.Password == "" {
 					continue
 				}
@@ -409,7 +454,9 @@ func BuildFullConfigWithPolicy(
 		case "mtproto":
 			var mtSettings mtproto.InboundSettings
 			if len(inb.Settings) > 0 {
-				_ = json.Unmarshal(inb.Settings, &mtSettings)
+				if err := json.Unmarshal(inb.Settings, &mtSettings); err != nil {
+					return nil, nil, fmt.Errorf("inbound %d (%s): parse settings: %w", inb.InboundID, inb.Tag, err)
+				}
 			}
 			inbSecretRaw := strings.TrimSpace(mtSettings.Secret)
 			if inbSecretRaw == "" {
@@ -420,8 +467,10 @@ func BuildFullConfigWithPolicy(
 				if !cl.Enabled {
 					continue
 				}
-				var cc mtproto.ClientConfig
-				_ = json.Unmarshal(cl.Config, &cc)
+				cc, ccErr := parseMTProtoClientConfig(inb, cl)
+				if ccErr != nil {
+					return nil, nil, ccErr
+				}
 				rawSec := strings.TrimSpace(cc.Secret)
 				if rawSec == "" {
 					rawSec = strings.TrimSpace(cc.BareSecret)
@@ -1012,13 +1061,14 @@ func (m *Manager) ReconcileStateWithPolicy(
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.clientIndex = index
-	m.inboundMetaMap = metaMap
-	m.activeInbounds = enabledCount
+	snap := m.snapshotLocked()
 	aliasChanged := cleanAlias != m.engineAlias
-	m.engineAlias = cleanAlias
 
 	if !aliasChanged && bytes.Equal(m.lastConfigRaw, raw) && m.running && m.cmd != nil && m.cmd.Process != nil {
+		m.clientIndex = index
+		m.inboundMetaMap = metaMap
+		m.activeInbounds = enabledCount
+		m.lastError = ""
 		return nil
 	}
 
@@ -1046,38 +1096,36 @@ func (m *Manager) ReconcileStateWithPolicy(
 			m.lastError = "atomic rename xray config: " + err.Error()
 			return fmt.Errorf("atomic rename xray config: %w", err)
 		}
-		m.lastConfigRaw = raw
 		m.stopLocked()
+		m.clientIndex = index
+		m.inboundMetaMap = metaMap
+		m.activeInbounds = enabledCount
+		m.engineAlias = cleanAlias
+		m.lastConfigRaw = raw
 		m.lastError = ""
 		return nil
 	}
 
-	binPath, lookErr := EnsureBinaryWithAlias(context.Background(), m.binaryPath, cleanAlias)
+	ensureBinary := m.ensureBinaryFn
+	if ensureBinary == nil {
+		ensureBinary = EnsureBinaryWithAlias
+	}
+	binPath, lookErr := ensureBinary(context.Background(), m.binaryPath, cleanAlias)
 	if lookErr != nil {
 		cleanupStaleTempConfigs(m.configPath)
-		m.running = false
 		m.lastError = "engine binary unavailable: " + lookErr.Error()
 		return fmt.Errorf("engine binary not found: %w", lookErr)
 	}
-	m.binaryPath = binPath
 
 	xrayEnv := append(os.Environ(), "XRAY_LOCATION_ASSET="+ResolveAssetDir())
-	testCtx, testCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	testCmd := exec.CommandContext(testCtx, binPath, BuildTestArgs(tmpPath)...)
-	testCmd.Env = xrayEnv
-	out, testErr := testCmd.CombinedOutput()
-	testCancel()
-	if testErr != nil {
+	validate := m.validateFn
+	if validate == nil {
+		validate = validateXrayConfig
+	}
+	if err := validate(binPath, tmpPath, xrayEnv); err != nil {
 		cleanupStaleTempConfigs(m.configPath)
-		msg := strings.TrimSpace(string(out))
-		if msg == "" {
-			msg = testErr.Error()
-		}
-		if len(msg) > 400 {
-			msg = msg[:400]
-		}
-		m.lastError = "xray config validation failed: " + msg
-		return fmt.Errorf("xray config test failed: %s", msg)
+		m.lastError = "xray config validation failed: " + err.Error()
+		return err
 	}
 
 	if err := os.Rename(tmpPath, m.configPath); err != nil {
@@ -1085,28 +1133,94 @@ func (m *Manager) ReconcileStateWithPolicy(
 		m.lastError = "atomic rename xray config: " + err.Error()
 		return fmt.Errorf("atomic rename xray config: %w", err)
 	}
-	m.lastConfigRaw = raw
 
 	m.stopLocked()
-
-	stderrBuf := &boundedBuffer{max: 4096}
-	cmd := exec.CommandContext(context.Background(), binPath, BuildRunArgs(m.configPath)...)
-	cmd.Env = xrayEnv
-	cmd.Stderr = stderrBuf
-	if err := cmd.Start(); err != nil {
-		m.running = false
-		m.lastError = "start xray: " + err.Error()
-		return fmt.Errorf("start xray: %w", err)
+	cmd, exitCh, stderrBuf, startErr := m.startProcessLocked(binPath, xrayEnv)
+	if startErr != nil {
+		return m.rollbackLocked(snap, binPath, xrayEnv, fmt.Errorf("start xray: %w", startErr))
 	}
-
 	m.cmd = cmd
 	m.running = true
 	m.startedAt = time.Now().UTC()
+	if err := m.verifyStartedLocked(exitCh, stderrBuf, tcpPortsToVerify); err != nil {
+		m.stopLocked()
+		return m.rollbackLocked(snap, binPath, xrayEnv, err)
+	}
+
+	m.clientIndex = index
+	m.inboundMetaMap = metaMap
+	m.activeInbounds = enabledCount
+	m.engineAlias = cleanAlias
+	m.binaryPath = binPath
+	m.lastConfigRaw = raw
 	m.prevInCounters = make(map[string]counterSnapshot)
 	m.prevObCounters = make(map[string]counterSnapshot)
 	m.prevCounterAt = time.Time{}
 	m.lastError = ""
+	return nil
+}
 
+type xrayStateSnapshot struct {
+	raw        []byte
+	index      map[string]clientMeta
+	meta       map[string]inboundMeta
+	active     int
+	alias      string
+	binaryPath string
+	running    bool
+	cmd        *exec.Cmd
+	diskRaw    []byte
+	diskExists bool
+}
+
+func (m *Manager) snapshotLocked() xrayStateSnapshot {
+	snap := xrayStateSnapshot{
+		raw:        append([]byte(nil), m.lastConfigRaw...),
+		index:      m.clientIndex,
+		meta:       m.inboundMetaMap,
+		active:     m.activeInbounds,
+		alias:      m.engineAlias,
+		binaryPath: m.binaryPath,
+		running:    m.running,
+		cmd:        m.cmd,
+	}
+	if diskRaw, err := os.ReadFile(m.configPath); err == nil {
+		snap.diskRaw = diskRaw
+		snap.diskExists = true
+	}
+	return snap
+}
+
+func validateXrayConfig(binPath, tmpPath string, env []string) error {
+	testCtx, testCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer testCancel()
+	testCmd := exec.CommandContext(testCtx, binPath, BuildTestArgs(tmpPath)...)
+	testCmd.Env = env
+	out, testErr := testCmd.CombinedOutput()
+	if testErr != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = testErr.Error()
+		}
+		if len(msg) > 400 {
+			msg = msg[:400]
+		}
+		return fmt.Errorf("xray config test failed: %s", msg)
+	}
+	return nil
+}
+
+func (m *Manager) startProcessLocked(binPath string, env []string) (*exec.Cmd, <-chan error, *boundedBuffer, error) {
+	if m.startFn != nil {
+		return m.startFn(binPath, m.configPath, env)
+	}
+	stderrBuf := &boundedBuffer{max: 4096}
+	cmd := exec.CommandContext(context.Background(), binPath, BuildRunArgs(m.configPath)...)
+	cmd.Env = env
+	cmd.Stderr = stderrBuf
+	if err := cmd.Start(); err != nil {
+		return nil, nil, stderrBuf, err
+	}
 	exitCh := make(chan error, 1)
 	go func(c *exec.Cmd, buf *boundedBuffer) {
 		waitErr := c.Wait()
@@ -1127,14 +1241,92 @@ func (m *Manager) ReconcileStateWithPolicy(
 		}
 		m.mu.Unlock()
 	}(cmd, stderrBuf)
+	return cmd, exitCh, stderrBuf, nil
+}
 
-	if err := verifyXrayStarted(exitCh, stderrBuf, tcpPortsToVerify); err != nil {
-		m.lastError = err.Error()
-		m.running = false
-		m.startedAt = time.Time{}
+func (m *Manager) verifyStartedLocked(exitCh <-chan error, stderrBuf *boundedBuffer, tcpPorts []int) error {
+	if m.verifyFn != nil {
+		return m.verifyFn(exitCh, stderrBuf, tcpPorts)
+	}
+	return verifyXrayStarted(exitCh, stderrBuf, tcpPorts)
+}
+
+func (m *Manager) writeConfigAtomicLocked(raw []byte) error {
+	tmpPath := TempConfigPath(m.configPath)
+	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
+		cleanupStaleTempConfigs(m.configPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, m.configPath); err != nil {
+		cleanupStaleTempConfigs(m.configPath)
 		return err
 	}
 	return nil
+}
+
+func snapshotTCPPorts(meta map[string]inboundMeta) []int {
+	ports := make([]int, 0, len(meta))
+	for _, entry := range meta {
+		if entry.Protocol != "hysteria2" && entry.Port > 0 {
+			ports = append(ports, entry.Port)
+		}
+	}
+	return ports
+}
+
+func (m *Manager) rollbackLocked(snap xrayStateSnapshot, fallbackBinPath string, env []string, cause error) error {
+	m.clientIndex = snap.index
+	m.inboundMetaMap = snap.meta
+	m.activeInbounds = snap.active
+	m.engineAlias = snap.alias
+	m.binaryPath = snap.binaryPath
+	m.lastConfigRaw = snap.raw
+	m.cmd = nil
+	m.running = false
+	m.startedAt = time.Time{}
+
+	restoreRaw := snap.diskRaw
+	restoreExists := snap.diskExists
+	if snap.running && snap.cmd != nil && len(snap.raw) > 0 {
+		restoreRaw = snap.raw
+		restoreExists = true
+	}
+	var restoreErr error
+	if restoreExists {
+		restoreErr = m.writeConfigAtomicLocked(restoreRaw)
+	} else if err := os.Remove(m.configPath); err != nil && !os.IsNotExist(err) {
+		restoreErr = err
+	}
+	if restoreErr != nil {
+		m.lastError = cause.Error() + "; restore last-known-good config failed: " + restoreErr.Error()
+		return fmt.Errorf("%w; restore last-known-good config failed: %v", cause, restoreErr)
+	}
+	if !snap.running || snap.cmd == nil || len(snap.raw) == 0 {
+		m.lastError = cause.Error()
+		return cause
+	}
+	binPath := snap.binaryPath
+	if binPath == "" {
+		binPath = fallbackBinPath
+	}
+	cmd, exitCh, stderrBuf, startErr := m.startProcessLocked(binPath, env)
+	if startErr != nil {
+		m.lastError = cause.Error() + "; rollback to last-known-good config failed to start: " + startErr.Error()
+		return fmt.Errorf("%w; rollback to last-known-good config failed to start: %v", cause, startErr)
+	}
+	m.cmd = cmd
+	m.running = true
+	m.startedAt = time.Now().UTC()
+	if err := m.verifyStartedLocked(exitCh, stderrBuf, snapshotTCPPorts(snap.meta)); err != nil {
+		m.stopLocked()
+		m.lastError = cause.Error() + "; rollback to last-known-good config failed: " + err.Error()
+		return fmt.Errorf("%w; rollback to last-known-good config failed: %v", cause, err)
+	}
+	m.prevInCounters = make(map[string]counterSnapshot)
+	m.prevObCounters = make(map[string]counterSnapshot)
+	m.prevCounterAt = time.Time{}
+	m.lastError = cause.Error() + "; rolled back to last-known-good config"
+	return fmt.Errorf("%w; rolled back to last-known-good config", cause)
 }
 
 func verifyXrayStarted(exitCh <-chan error, stderrBuf *boundedBuffer, tcpPorts []int) error {
