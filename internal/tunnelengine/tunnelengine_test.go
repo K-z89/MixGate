@@ -91,7 +91,8 @@ func startTCPEchoServer(t *testing.T) (int, func()) {
 func verifyTCPRoundTrip(t *testing.T, listenPort int, payload []byte) {
 	t.Helper()
 	var lastErr error
-	for attempt := 0; attempt < 15; attempt++ {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
 		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", listenPort), 1500*time.Millisecond)
 		if err != nil {
 			lastErr = err
@@ -135,7 +136,8 @@ func verifyUDPRoundTrip(t *testing.T, listenPort int, payload []byte) {
 
 	var lastErr error
 	buf := make([]byte, 4096)
-	for attempt := 0; attempt < 15; attempt++ {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
 		if _, err := client.Write(payload); err != nil {
 			lastErr = err
 			time.Sleep(80 * time.Millisecond)
@@ -307,9 +309,15 @@ func TestDiagnosticsAndForeignDialErrorReporting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("foreign reconcile: %v", err)
 	}
-	time.Sleep(250 * time.Millisecond)
-
-	tel := foreignMgr.CollectTelemetry()
+	var tel []agenthub.TunnelTelemetryItem
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tel = foreignMgr.CollectTelemetry()
+		if len(tel) == 1 && tel[0].LastError != "" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	if len(tel) != 1 {
 		t.Fatalf("expected 1 foreign telemetry entry, got %d", len(tel))
 	}

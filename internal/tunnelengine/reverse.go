@@ -1136,15 +1136,16 @@ func runProbeOverStream(ctx context.Context, stream net.Conn, count int, timeout
 
 		_ = stream.SetDeadline(time.Now().Add(timeout))
 		if err := writeAll(stream, req[:]); err != nil {
-			continue
+			break
 		}
 		if _, err := io.ReadFull(stream, resp[:]); err != nil {
-			continue
+			break
 		}
-		if binary.BigEndian.Uint64(resp[0:8]) == probeID {
-			rttMs := float64(time.Now().UnixNano()-sentNano) / 1e6
-			samples = append(samples, rttMs)
+		if binary.BigEndian.Uint64(resp[0:8]) != probeID {
+			break
 		}
+		rttMs := float64(time.Now().UnixNano()-sentNano) / 1e6
+		samples = append(samples, rttMs)
 	}
 
 	if len(samples) == 0 {

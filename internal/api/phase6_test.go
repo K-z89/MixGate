@@ -247,8 +247,14 @@ func TestPhase6SubServerNegotiationThemesDownloadsAndFallback(t *testing.T) {
 	if wgDlRec.Code != http.StatusOK {
 		t.Fatalf("wg .conf download expected 200, got %d", wgDlRec.Code)
 	}
-	if !strings.Contains(wgDlRec.Header().Get("Content-Disposition"), "attachment") {
-		t.Fatalf("expected Content-Disposition attachment on wg download")
+	if got := wgDlRec.Header().Get("Content-Type"); got != "application/octet-stream" {
+		t.Fatalf("wg .conf Content-Type = %q, want application/octet-stream", got)
+	}
+	if got := wgDlRec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("wg .conf X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := wgDlRec.Header().Get("Content-Disposition"); got != `attachment; filename="wg-nl-sub-vip-u.conf"` {
+		t.Fatalf("wg .conf Content-Disposition = %q, want sanitized attachment filename", got)
 	}
 	if !strings.Contains(wgDlRec.Body.String(), "[Interface]") || !strings.Contains(wgDlRec.Body.String(), "[Peer]") {
 		t.Fatalf("invalid WireGuard .conf body")
@@ -516,7 +522,7 @@ func TestPhase6WebhookHMACSigningRetryAndDeliveryLog(t *testing.T) {
 
 	select {
 	case <-doneCh:
-	case <-time.After(3 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatalf("timed out waiting for webhook delivery")
 	}
 

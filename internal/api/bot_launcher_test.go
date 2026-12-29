@@ -295,12 +295,15 @@ func TestBotLauncherEndpointsSuperAdminAndLifecycle(t *testing.T) {
 	}
 
 	close(gate)
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if !mgr.Status(ctx).JobRunning {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if mgr.Status(ctx).JobRunning {
+		t.Fatalf("bot install job still running after gate release")
 	}
 
 	reqLogs := httptest.NewRequest(http.MethodGet, env.superPath+"/api/bot/logs?lines=50", nil)

@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -43,6 +44,9 @@ func TestXrayTempConfigNamingFormatAndCleanupOnFailure(t *testing.T) {
 	}
 
 	mgr := NewManager(dir, mockBin, 10085)
+	mgr.ensureBinaryFn = func(ctx context.Context, preferred, alias string) (string, error) {
+		return mockBin, nil
+	}
 	defer mgr.StopAll()
 
 	inbounds := []agenthub.SyncInbound{

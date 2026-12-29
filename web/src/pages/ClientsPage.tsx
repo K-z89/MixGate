@@ -43,6 +43,7 @@ import { Select } from '../components/ui/Select';
 import { Checkbox, SegmentedControl, Switch } from '../components/ui/Controls';
 import { DateDurationPicker } from '../components/ui/DateDurationPicker';
 import { ClientInfoDrawer } from '../components/ClientInfoDrawer';
+import { sanitizeWireGuardFilename } from '../utils/wireguardFilename';
 
 interface ClientsPageProps {
   currentAdmin: Admin;
@@ -227,6 +228,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [exportData, setExportData] = useState<ClientExportResponse | null>(null);
   const [exportIndex, setExportIndex] = useState(0);
+  const [exportClientId, setExportClientId] = useState<number | undefined>(undefined);
   const [qrUrl, setQrUrl] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
 
@@ -448,6 +450,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
   const openExport = async (cl: ClientItem) => {
     try {
       const res = await api.exportClient(cl.id);
+      setExportClientId(cl.id);
       setExportData(res);
       setExportIndex(0);
       setExportModalOpen(true);
@@ -463,12 +466,16 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
     }
   };
 
-  const handleDownload = (filename: string, content: string) => {
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const handleDownload = (filename: string, content: string, wireGuard = false) => {
+    const blob = new Blob([content], {
+      type: wireGuard ? 'application/octet-stream' : 'text/plain;charset=utf-8',
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = filename;
+    a.download = wireGuard
+      ? sanitizeWireGuardFilename(filename, exportClientId)
+      : filename;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -2214,7 +2221,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
                         <Button
                           size="sm"
                           variant="primary"
-                          onClick={() => handleDownload(activeConfig.filename, activeConfig.content)}
+                          onClick={() => handleDownload(activeConfig.filename, activeConfig.content, isWG)}
                         >
                           <DownloadSimple size={14} />
                           {downloadLabel}

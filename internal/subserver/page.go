@@ -8,10 +8,12 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"mixgate/internal/models"
+	"mixgate/internal/wgconf"
 )
 
 type cardView struct {
@@ -431,6 +433,7 @@ func buildPageViewFromData(subURL string, client *models.Client, items []models.
 			}
 			switch {
 			case isWireGuardItem(item):
+				card.Filename = wgconf.Filename(item.Filename, strconv.FormatInt(client.ID, 10))
 				dl := fmt.Sprintf("%s/wg/%d.conf", subURL, wgIndex)
 				card.DownloadURL = dl
 				card.Endpoint = wgEndpoint(item.Content)

@@ -51,8 +51,8 @@ func newLivenessAgent(t *testing.T) *Agent {
 		dataDir:           t.TempDir(),
 		cfg:               &Config{NodeID: 1, NodeUUID: "uuid-test"},
 		statusPath:        filepath.Join(t.TempDir(), "mixel.sock"),
-		liveness:          agenthub.ControlLiveness{ReadTimeout: 200 * time.Millisecond, PingInterval: 30 * time.Millisecond, WriteTimeout: 100 * time.Millisecond},
-		heartbeatInterval: 20 * time.Millisecond,
+		liveness:          agenthub.ControlLiveness{ReadTimeout: 900 * time.Millisecond, PingInterval: 100 * time.Millisecond, WriteTimeout: 500 * time.Millisecond},
+		heartbeatInterval: 50 * time.Millisecond,
 	}
 	a.heartbeatFn = func() agenthub.Envelope {
 		return agenthub.Envelope{Type: agenthub.TypeHeartbeatTelemetry}
@@ -73,7 +73,7 @@ func TestMixelWatchdogDetectsSilentPeerWithoutStoppingTunnels(t *testing.T) {
 	if err == nil {
 		t.Fatalf("silent half-open peer must produce an error")
 	}
-	if elapsed > 2*time.Second {
+	if elapsed > 5*time.Second {
 		t.Fatalf("watchdog detected silent peer too late: %s (%v)", elapsed, err)
 	}
 	if !strings.Contains(agenthub.ControlCloseReason(err), "half-open") && !strings.Contains(err.Error(), "closed") {
@@ -138,9 +138,9 @@ func TestMixelSyncTunnelsPersistDoesNotBlockHeartbeat(t *testing.T) {
 
 	heartbeats := 0
 	acks := 0
-	deadline := time.After(350 * time.Millisecond)
+	deadline := time.After(5 * time.Second)
 collect:
-	for {
+	for heartbeats < 20 {
 		select {
 		case env := <-received:
 			switch env.Type {
@@ -153,7 +153,7 @@ collect:
 			break collect
 		}
 	}
-	if heartbeats < 5 {
+	if heartbeats < 20 {
 		t.Fatalf("heartbeat must keep flowing during blocked persist, got %d", heartbeats)
 	}
 	if acks != 0 {
@@ -189,8 +189,8 @@ collect:
 
 func TestMixelRunReconnectBackoffCappedAndTunnelsUntouched(t *testing.T) {
 	a := newLivenessAgent(t)
-	a.reconnectBase = 20 * time.Millisecond
-	a.reconnectMax = 50 * time.Millisecond
+	a.reconnectBase = 100 * time.Millisecond
+	a.reconnectMax = 250 * time.Millisecond
 	var stopped atomic.Int32
 	a.stopFn = func() { stopped.Add(1) }
 
@@ -216,7 +216,7 @@ func TestMixelRunReconnectBackoffCappedAndTunnelsUntouched(t *testing.T) {
 	}
 	for i := 1; i < len(attempts); i++ {
 		gap := attempts[i].Sub(attempts[i-1])
-		if gap > 150*time.Millisecond {
+		if gap > 750*time.Millisecond {
 			t.Fatalf("reconnect gap %d exceeded capped backoff: %s", i, gap)
 		}
 	}

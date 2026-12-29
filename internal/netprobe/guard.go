@@ -58,7 +58,13 @@ var dialProbeTCP = func(ctx context.Context, dialer *net.Dialer, network string,
 }
 
 func (l *probeLimiter) acquire(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := l.waitToken(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	select {

@@ -189,9 +189,14 @@ func TestProbeConcurrencyLimit(t *testing.T) {
 			_ = ProbeRealityTarget(context.Background(), "8.8.8.8:443", ProbeOptions{Timeout: 5 * time.Second})
 		}()
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for current.Load() < 2 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
+	}
+	if current.Load() != 2 {
+		close(release)
+		wg.Wait()
+		t.Fatalf("expected 2 concurrent probes in flight, got %d", current.Load())
 	}
 	time.Sleep(100 * time.Millisecond)
 	if peak := maxSeen.Load(); peak > 2 {

@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -190,12 +191,15 @@ func TestReconcileUsesTmpJSONAndFormatFlag(t *testing.T) {
 	dir := t.TempDir()
 	mockBin := filepath.Join(dir, "mock-xray.sh")
 	logFile := filepath.Join(dir, "invocations.log")
-	script := "#!/usr/bin/env bash\necho \"$*\" >> \"" + logFile + "\"\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-test\" ]; then\n    exit 0\n  fi\ndone\nsleep 2\n"
+	script := "#!/usr/bin/env bash\necho \"$*\" >> \"" + logFile + "\"\nfor a in \"$@\"; do\n  if [ \"$a\" = \"-test\" ]; then\n    exit 0\n  fi\ndone\nsleep 30\n"
 	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
 		t.Fatalf("write mock binary: %v", err)
 	}
 
 	mgr := NewManager(dir, mockBin, 10085)
+	mgr.ensureBinaryFn = func(ctx context.Context, preferred, alias string) (string, error) {
+		return mockBin, nil
+	}
 	defer mgr.StopAll()
 
 	inbounds := []agenthub.SyncInbound{
