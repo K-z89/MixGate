@@ -104,11 +104,12 @@ type OutboundFreedomSettings struct {
 }
 
 type OutboundProxySettings struct {
-	Address  string `json:"address"`
-	Port     int    `json:"port"`
-	Username string `json:"username,omitempty"`
-	Password string `json:"password,omitempty"`
-	UDP      bool   `json:"udp,omitempty"`
+	Address  string            `json:"address"`
+	Port     int               `json:"port"`
+	Username string            `json:"username,omitempty"`
+	Password string            `json:"password,omitempty"`
+	UDP      bool              `json:"udp,omitempty"`
+	Headers  map[string]string `json:"headers,omitempty"`
 }
 
 type OutboundTrojanSettings struct {
@@ -299,25 +300,19 @@ func buildXrayOutboundEntry(ob agenthub.SyncOutbound) (map[string]any, bool) {
 		if enc == "" {
 			enc = "none"
 		}
-		user := map[string]any{
+		settings := map[string]any{
+			"address":    cfg.Address,
+			"port":       cfg.Port,
 			"id":         cfg.UUID,
 			"encryption": enc,
 		}
 		if cfg.Flow != "" {
-			user["flow"] = cfg.Flow
+			settings["flow"] = cfg.Flow
 		}
 		return map[string]any{
 			"tag":      tag,
 			"protocol": "vless",
-			"settings": map[string]any{
-				"vnext": []map[string]any{
-					{
-						"address": cfg.Address,
-						"port":    cfg.Port,
-						"users":   []map[string]any{user},
-					},
-				},
-			},
+			"settings": settings,
 			"streamSettings": buildOutboundStreamSettings(
 				cfg.Transport, cfg.Path, cfg.Host, cfg.ServiceName, cfg.Mode,
 				cfg.Security, cfg.SNI, cfg.Fingerprint, cfg.ALPN,
@@ -342,19 +337,11 @@ func buildXrayOutboundEntry(ob agenthub.SyncOutbound) (map[string]any, bool) {
 			"tag":      tag,
 			"protocol": "vmess",
 			"settings": map[string]any{
-				"vnext": []map[string]any{
-					{
-						"address": cfg.Address,
-						"port":    cfg.Port,
-						"users": []map[string]any{
-							{
-								"id":       cfg.UUID,
-								"alterId":  cfg.AlterID,
-								"security": sec,
-							},
-						},
-					},
-				},
+				"address":  cfg.Address,
+				"port":     cfg.Port,
+				"id":       cfg.UUID,
+				"alterId":  cfg.AlterID,
+				"security": sec,
 			},
 			"streamSettings": buildOutboundStreamSettings(
 				cfg.Transport, cfg.Path, cfg.Host, cfg.ServiceName, "",
@@ -392,23 +379,21 @@ func buildXrayOutboundEntry(ob agenthub.SyncOutbound) (map[string]any, bool) {
 		if err := json.Unmarshal(ob.Settings, &cfg); err != nil || strings.TrimSpace(cfg.Address) == "" || cfg.Port < 1 || cfg.Port > 65535 {
 			return nil, false
 		}
-		server := map[string]any{
+		proxySettings := map[string]any{
 			"address": strings.TrimSpace(cfg.Address),
 			"port":    cfg.Port,
 		}
-		if cfg.Username != "" || cfg.Password != "" {
-			server["users"] = []map[string]any{
-				{
-					"user": cfg.Username,
-					"pass": cfg.Password,
-				},
-			}
+		if cfg.Username != "" {
+			proxySettings["user"] = cfg.Username
 		}
-		proxySettings := map[string]any{
-			"servers": []map[string]any{server},
+		if cfg.Password != "" {
+			proxySettings["pass"] = cfg.Password
 		}
 		if strings.EqualFold(strings.TrimSpace(ob.Protocol), "socks") && cfg.UDP {
 			proxySettings["udp"] = true
+		}
+		if strings.EqualFold(strings.TrimSpace(ob.Protocol), "http") && len(cfg.Headers) > 0 {
+			proxySettings["headers"] = cfg.Headers
 		}
 		return map[string]any{
 			"tag":      tag,
@@ -433,13 +418,9 @@ func buildXrayOutboundEntry(ob agenthub.SyncOutbound) (map[string]any, bool) {
 			"tag":      tag,
 			"protocol": "trojan",
 			"settings": map[string]any{
-				"servers": []map[string]any{
-					{
-						"address":  strings.TrimSpace(cfg.Address),
-						"port":     cfg.Port,
-						"password": cfg.Password,
-					},
-				},
+				"address":  strings.TrimSpace(cfg.Address),
+				"port":     cfg.Port,
+				"password": cfg.Password,
 			},
 			"streamSettings": buildOutboundStreamSettings(
 				transport, cfg.Path, cfg.Host, cfg.ServiceName, "",
@@ -453,21 +434,19 @@ func buildXrayOutboundEntry(ob agenthub.SyncOutbound) (map[string]any, bool) {
 		if err := json.Unmarshal(ob.Settings, &cfg); err != nil || strings.TrimSpace(cfg.Address) == "" || cfg.Port < 1 || cfg.Port > 65535 || strings.TrimSpace(cfg.Method) == "" || cfg.Password == "" {
 			return nil, false
 		}
-		ssServer := map[string]any{
+		ssSettings := map[string]any{
 			"address":  strings.TrimSpace(cfg.Address),
 			"port":     cfg.Port,
 			"method":   strings.TrimSpace(cfg.Method),
 			"password": cfg.Password,
 		}
 		if cfg.UDP {
-			ssServer["network"] = "tcp,udp"
+			ssSettings["network"] = "tcp,udp"
 		}
 		return map[string]any{
 			"tag":      tag,
 			"protocol": "shadowsocks",
-			"settings": map[string]any{
-				"servers": []map[string]any{ssServer},
-			},
+			"settings": ssSettings,
 		}, true
 
 	case "tor":
@@ -481,12 +460,8 @@ func buildXrayOutboundEntry(ob agenthub.SyncOutbound) (map[string]any, bool) {
 			"tag":      tag,
 			"protocol": "socks",
 			"settings": map[string]any{
-				"servers": []map[string]any{
-					{
-						"address": "127.0.0.1",
-						"port":    agenthub.TorSocksPort(ob.OutboundID, cfg.SocksPort),
-					},
-				},
+				"address": "127.0.0.1",
+				"port":    agenthub.TorSocksPort(ob.OutboundID, cfg.SocksPort),
 			},
 		}, true
 

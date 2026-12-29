@@ -363,8 +363,10 @@ install_apply_update_helper() {
   mkdir -p /usr/local/libexec "${DATA_DIR}/tmp"
   chown mixgate:mixgate "${DATA_DIR}/tmp"
   chmod 0700 "${DATA_DIR}/tmp"
-  printf '%s\n' '#!/usr/bin/env bash' > "${APPLY_UPDATE_HELPER}"
-  cat >> "${APPLY_UPDATE_HELPER}" <<'EOF'
+  local tmp_helper
+  tmp_helper="$(mktemp /usr/local/libexec/.mixgate-apply-update.XXXXXX)"
+  printf '%s\n' '#!/usr/bin/env bash' > "${tmp_helper}"
+  cat >> "${tmp_helper}" <<'EOF'
 set -euo pipefail
 umask 077
 if [[ $# -ne 1 ]]; then
@@ -426,33 +428,44 @@ if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet mixgate.s
   systemctl --no-block restart mixgate.service
 fi
 EOF
+  chown root:root "${tmp_helper}"
+  chmod 0755 "${tmp_helper}"
+  mv -f "${tmp_helper}" "${APPLY_UPDATE_HELPER}"
   chown root:root "${APPLY_UPDATE_HELPER}"
   chmod 0755 "${APPLY_UPDATE_HELPER}"
 }
 
 configure_mixgate_sudoers() {
   local sudoers_file="/etc/sudoers.d/mixgate"
+  local stale_sudoers_file="/etc/sudoers.d/mixgate-update"
   local tmp_sudoers nginx_bin systemctl_bin
   if [[ ! -d /etc/sudoers.d ]] || ! command -v visudo >/dev/null 2>&1; then
+    log_warn "sudoers.d or visudo unavailable; skipping /etc/sudoers.d/mixgate. Web UI updates may fail until you run 'mix' -> Option 2 (Install / Update) once as root to refresh the privileged update helper and sudoers rule."
     return 0
   fi
   nginx_bin="$(command -v nginx 2>/dev/null || echo /usr/sbin/nginx)"
   systemctl_bin="$(command -v systemctl 2>/dev/null || echo /bin/systemctl)"
-  tmp_sudoers="$(mktemp)"
+  tmp_sudoers="$(mktemp /etc/sudoers.d/.mixgate.XXXXXX)"
   cat > "${tmp_sudoers}" <<EOF
 Defaults:mixgate !requiretty
 mixgate ALL=(root) NOPASSWD: ${nginx_bin} -t, ${systemctl_bin} reload nginx, ${systemctl_bin} start mixgate-bot, ${systemctl_bin} stop mixgate-bot, ${systemctl_bin} restart mixgate-bot, ${systemctl_bin} enable mixgate-bot, ${systemctl_bin} disable mixgate-bot, ${systemctl_bin} daemon-reload, ${APPLY_UPDATE_HELPER} v[0-9]*
 EOF
   chown root:root "${tmp_sudoers}"
   chmod 0440 "${tmp_sudoers}"
-  if visudo -cf "${tmp_sudoers}" >/dev/null 2>&1; then
-    mv -f "${tmp_sudoers}" "${sudoers_file}"
-    chown root:root "${sudoers_file}"
-    chmod 0440 "${sudoers_file}"
-  else
+  if ! visudo -cf "${tmp_sudoers}" >/dev/null 2>&1; then
     rm -f "${tmp_sudoers}"
-    log_warn "Failed to validate sudoers rules for mixgate; skipping /etc/sudoers.d/mixgate."
+    log_warn "Failed to validate sudoers rules for mixgate; keeping existing /etc/sudoers.d/mixgate unchanged."
+    return 0
   fi
+  mv -f "${tmp_sudoers}" "${sudoers_file}"
+  chown root:root "${sudoers_file}"
+  chmod 0440 "${sudoers_file}"
+  if ! visudo -cf "${sudoers_file}" >/dev/null 2>&1; then
+    rm -f "${sudoers_file}"
+    log_warn "Installed sudoers rules for mixgate failed validation; removed /etc/sudoers.d/mixgate. Run 'mix' -> Option 2 (Install / Update) once as root to refresh the privileged update helper and sudoers rule."
+    return 0
+  fi
+  rm -f "${stale_sudoers_file}"
 }
 
 install_bot_prerequisites() {
@@ -990,7 +1003,7 @@ option_uninstall() {
   rm -f /usr/local/bin/node_mix-agent
   rm -rf /var/lib/mixgate/node_mix
   rm -rf /etc/mixgate
-  rm -f "${BIN_PATH}" "${CLI_PATH}" "${CLI_ALIAS}" "${APPLY_UPDATE_HELPER}" /etc/sudoers.d/mixgate
+  rm -f "${BIN_PATH}" "${CLI_PATH}" "${CLI_ALIAS}" "${APPLY_UPDATE_HELPER}" /etc/sudoers.d/mixgate /etc/sudoers.d/mixgate-update
   rm -rf "${DATA_DIR}"
   systemctl daemon-reload
   log_ok "MixGate Master Panel completely uninstalled."

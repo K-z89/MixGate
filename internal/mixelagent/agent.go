@@ -209,17 +209,26 @@ type Agent struct {
 	heartbeatFn              func() agenthub.Envelope
 	connectFn                func(context.Context) (bool, error)
 
-	liveness          agenthub.ControlLiveness
-	heartbeatInterval time.Duration
-	reconnectBase     time.Duration
-	reconnectMax      time.Duration
+	liveness               agenthub.ControlLiveness
+	heartbeatInterval      time.Duration
+	reconnectBase          time.Duration
+	reconnectMax           time.Duration
+	tunnelReconcileTimeout time.Duration
 
-	tunnelQueue chan tunnelDispatchJob
-	tunnelOnce  sync.Once
+	tunnelMu      sync.Mutex
+	tunnelPending *tunnelDispatchJob
+	tunnelSignal  chan struct{}
+	tunnelOnce    sync.Once
 }
 
 type tunnelDispatchJob struct {
-	ctx  context.Context
+	ctx     context.Context
+	env     agenthub.Envelope
+	send    func(agenthub.Envelope) error
+	waiters []tunnelDispatchWaiter
+}
+
+type tunnelDispatchWaiter struct {
 	env  agenthub.Envelope
 	send func(agenthub.Envelope) error
 }
@@ -263,19 +272,20 @@ func NewAgent(dataDir string) (*Agent, error) {
 	}
 
 	return &Agent{
-		dataDir:           dataDir,
-		cfg:               &cfg,
-		tlsConfig:         tlsCfg,
-		tunnelMgr:         tunMgr,
-		telemetry:         telemetry.NewCollector(),
-		statusPath:        filepath.Join(dataDir, "mixel.sock"),
-		releaseBaseURL:    selfupdate.DefaultReleaseBaseURL,
-		exitFn:            os.Exit,
-		restartDelay:      200 * time.Millisecond,
-		liveness:          agenthub.DefaultControlLiveness(),
-		heartbeatInterval: 10 * time.Second,
-		reconnectBase:     2 * time.Second,
-		reconnectMax:      10 * time.Second,
+		dataDir:                dataDir,
+		cfg:                    &cfg,
+		tlsConfig:              tlsCfg,
+		tunnelMgr:              tunMgr,
+		telemetry:              telemetry.NewCollector(),
+		statusPath:             filepath.Join(dataDir, "mixel.sock"),
+		releaseBaseURL:         selfupdate.DefaultReleaseBaseURL,
+		exitFn:                 os.Exit,
+		restartDelay:           200 * time.Millisecond,
+		liveness:               agenthub.DefaultControlLiveness(),
+		heartbeatInterval:      10 * time.Second,
+		reconnectBase:          2 * time.Second,
+		reconnectMax:           10 * time.Second,
+		tunnelReconcileTimeout: 2 * time.Minute,
 	}, nil
 }
 
@@ -450,33 +460,86 @@ func sendSyncAck(sendEnvelope func(agenthub.Envelope) error, seq int64, ack agen
 	})
 }
 
+func (a *Agent) reconcileTimeout() time.Duration {
+	if a.tunnelReconcileTimeout > 0 {
+		return a.tunnelReconcileTimeout
+	}
+	return 2 * time.Minute
+}
+
 func (a *Agent) dispatchSyncTunnels(ctx context.Context, env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) {
 	a.tunnelOnce.Do(func() {
-		a.tunnelQueue = make(chan tunnelDispatchJob, 8)
-		go func() {
-			for job := range a.tunnelQueue {
-				a.handleSyncTunnels(job.ctx, job.env, job.send)
-			}
-		}()
+		a.tunnelSignal = make(chan struct{}, 1)
+		go a.tunnelDispatchWorker()
 	})
+	a.tunnelMu.Lock()
+	if a.tunnelPending == nil {
+		a.tunnelPending = &tunnelDispatchJob{ctx: ctx, env: env, send: sendEnvelope}
+	} else {
+		a.tunnelPending.waiters = append(a.tunnelPending.waiters, tunnelDispatchWaiter{env: a.tunnelPending.env, send: a.tunnelPending.send})
+		a.tunnelPending.ctx = ctx
+		a.tunnelPending.env = env
+		a.tunnelPending.send = sendEnvelope
+	}
+	a.tunnelMu.Unlock()
 	select {
-	case a.tunnelQueue <- tunnelDispatchJob{ctx: ctx, env: env, send: sendEnvelope}:
+	case a.tunnelSignal <- struct{}{}:
 	default:
-		log.Printf("mixel sync tunnels dispatch queue full, handling inline")
-		a.handleSyncTunnels(ctx, env, sendEnvelope)
+	}
+}
+
+func (a *Agent) tunnelDispatchWorker() {
+	for range a.tunnelSignal {
+		for {
+			a.tunnelMu.Lock()
+			job := a.tunnelPending
+			a.tunnelPending = nil
+			a.tunnelMu.Unlock()
+			if job == nil {
+				break
+			}
+			a.handleSyncTunnelsJob(job)
+		}
+	}
+}
+
+func (a *Agent) ackSyncTunnelsJob(job *tunnelDispatchJob, version int64, success bool, message string) {
+	sendSyncAck(job.send, version, agenthub.SyncAckPayload{
+		Version: version,
+		Success: success,
+		Message: message,
+	})
+	for _, waiter := range job.waiters {
+		var superseded agenthub.SyncTunnelsPayload
+		waiterVersion := waiter.env.Seq
+		if err := json.Unmarshal(waiter.env.Payload, &superseded); err == nil && superseded.Version != 0 {
+			waiterVersion = superseded.Version
+		}
+		waiterMessage := "superseded by newer sync tunnels; latest tunnels applied"
+		if !success {
+			waiterMessage = "superseded by newer sync tunnels; latest tunnel reconcile failed: " + message
+		}
+		sendSyncAck(waiter.send, waiterVersion, agenthub.SyncAckPayload{
+			Version: waiterVersion,
+			Success: success,
+			Message: waiterMessage,
+		})
 	}
 }
 
 func (a *Agent) handleSyncTunnels(ctx context.Context, env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) {
+	a.handleSyncTunnelsJob(&tunnelDispatchJob{ctx: ctx, env: env, send: sendEnvelope})
+}
+
+func (a *Agent) handleSyncTunnelsJob(job *tunnelDispatchJob) {
+	ctx := job.ctx
+	env := job.env
+	sendEnvelope := job.send
 	var tunState agenthub.SyncTunnelsPayload
 	if err := json.Unmarshal(env.Payload, &tunState); err != nil {
 		msg := "invalid sync tunnels payload: " + err.Error()
 		a.recordError(msg)
-		sendSyncAck(sendEnvelope, env.Seq, agenthub.SyncAckPayload{
-			Version: env.Seq,
-			Success: false,
-			Message: msg,
-		})
+		a.ackSyncTunnelsJob(job, env.Seq, false, msg)
 		return
 	}
 	if mv := strings.TrimSpace(tunState.MasterVersion); mv != "" {
@@ -488,25 +551,32 @@ func (a *Agent) handleSyncTunnels(ctx context.Context, env agenthub.Envelope, se
 	if err := a.persistTunnelState(tunState); err != nil {
 		msg := "persist tunnel state: " + err.Error()
 		a.recordError(msg)
-		sendSyncAck(sendEnvelope, tunState.Version, agenthub.SyncAckPayload{
-			Version: tunState.Version,
-			Success: false,
-			Message: msg,
-		})
+		a.ackSyncTunnelsJob(job, tunState.Version, false, msg)
 		return
 	}
-	a.enqueueTunnelReconcile(tunState.Tunnels, func(applyErr error) {
-		ack := agenthub.SyncAckPayload{
-			Version: tunState.Version,
-			Success: applyErr == nil,
+	done := make(chan struct{})
+	var doneOnce sync.Once
+	finish := func() { doneOnce.Do(func() { close(done) }) }
+	timeout := a.reconcileTimeout()
+	go func() {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			msg := fmt.Sprintf("tunnel reconcile exceeded %s; heartbeat and ping continue, ack still sent only after reconcile completes", timeout)
+			log.Printf("mixel %s", msg)
+			a.recordError(msg)
 		}
+	}()
+	a.enqueueTunnelReconcile(tunState.Tunnels, func(applyErr error) {
+		finish()
 		if applyErr != nil {
 			a.recordError("tunnel: " + applyErr.Error())
-			ack.Message = fmt.Sprintf("tunnel reconcile failed: %s active_tunnels=%d", applyErr.Error(), a.activeTunnelCount())
+			a.ackSyncTunnelsJob(job, tunState.Version, false, fmt.Sprintf("tunnel reconcile failed: %s active_tunnels=%d", applyErr.Error(), a.activeTunnelCount()))
 		} else {
-			ack.Message = fmt.Sprintf("tunnel reconcile complete active_tunnels=%d", a.activeTunnelCount())
+			a.ackSyncTunnelsJob(job, tunState.Version, true, fmt.Sprintf("tunnel reconcile complete active_tunnels=%d", a.activeTunnelCount()))
 		}
-		sendSyncAck(sendEnvelope, tunState.Version, ack)
 		a.probeNow(ctx)
 		_ = sendEnvelope(a.heartbeatEnvelope())
 	})
@@ -648,6 +718,7 @@ func (a *Agent) connectAndServe(ctx context.Context) (bool, error) {
 }
 
 func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
+	defer ws.Close()
 	liveness := a.controlLiveness()
 	refreshReadDeadline := agenthub.InstallControlLiveness(ws, liveness)
 

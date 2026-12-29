@@ -35,6 +35,7 @@ type agentConn struct {
 	arch         string
 	ws           *websocket.Conn
 	writeTimeout time.Duration
+	connectedAt  time.Time
 	mu           sync.Mutex
 }
 
@@ -147,7 +148,12 @@ func (a *agentConn) send(env Envelope) error {
 		timeout = DefaultControlLiveness().WriteTimeout
 	}
 	_ = a.ws.SetWriteDeadline(time.Now().Add(timeout))
-	return a.ws.WriteJSON(env)
+	if err := a.ws.WriteJSON(env); err != nil {
+		log.Printf("agent hub node %d control write failed, closing dead connection: %v", a.nodeID, err)
+		_ = a.ws.Close()
+		return err
+	}
+	return nil
 }
 
 func (a *agentConn) close() {
@@ -192,6 +198,7 @@ type Hub struct {
 	nodeMetrics      map[int64]nodeLiveMetric
 	inboundMetrics   map[int64]inboundLiveMetric
 	nodeLastHBAt     map[int64]time.Time
+	nodeLastHBSeenAt map[int64]time.Time
 	metricsRing      []timedTrafficPoint
 	lastPersistedAt  time.Time
 	lastPrunedAt     time.Time
@@ -238,6 +245,7 @@ func NewHub(store *database.Store, ca *pki.CA) *Hub {
 		nodeMetrics:          make(map[int64]nodeLiveMetric),
 		inboundMetrics:       make(map[int64]inboundLiveMetric),
 		nodeLastHBAt:         make(map[int64]time.Time),
+		nodeLastHBSeenAt:     make(map[int64]time.Time),
 		metricsRing:          make([]timedTrafficPoint, 0, 360),
 		xrayMetricsCache:     make(map[int64]models.XrayMetricsSnapshot),
 		clientOnlineByNode:   make(map[int64]map[int64]clientNodeOnlineEntry),
@@ -1445,14 +1453,61 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	liveness := h.liveness.Normalized()
-	ac := &agentConn{nodeID: node.ID, role: node.NodeRole, arch: "amd64", ws: ws, writeTimeout: liveness.WriteTimeout}
+	ac := &agentConn{nodeID: node.ID, role: node.NodeRole, arch: "amd64", ws: ws, writeTimeout: liveness.WriteTimeout, connectedAt: time.Now()}
 	refreshReadDeadline := InstallControlLiveness(ws, liveness)
+	ws.SetReadLimit(4 << 20)
 	h.mu.Lock()
-	if prev, exists := h.conns[node.ID]; exists {
-		prev.close()
-	}
+	prev, hadPrev := h.conns[node.ID]
 	h.conns[node.ID] = ac
 	h.mu.Unlock()
+	if hadPrev && prev != nil && prev != ac {
+		log.Printf("agent hub node %d reconnected, closing stale previous control connection", node.ID)
+		prev.close()
+	}
+	defer func() {
+		wasActive := false
+		h.mu.Lock()
+		if cur, ok := h.conns[node.ID]; ok && cur == ac {
+			delete(h.conns, node.ID)
+			wasActive = true
+		}
+		h.mu.Unlock()
+		ac.close()
+		if !wasActive {
+			return
+		}
+		_ = h.store.SetNodeStatus(context.Background(), node.ID, "offline")
+		h.mu.RLock()
+		_, reconnected := h.conns[node.ID]
+		h.mu.RUnlock()
+		if reconnected {
+			_ = h.store.SetNodeStatus(context.Background(), node.ID, "online")
+			return
+		}
+		if h.events != nil {
+			h.events.Publish(events.Event{
+				Type:    events.NodeOffline,
+				Key:     fmt.Sprintf("node-%d", node.ID),
+				Title:   "Node offline",
+				Message: fmt.Sprintf("Node %s (%s) disconnected", node.Name, node.Host),
+				Data:    map[string]any{"node_id": node.ID, "name": node.Name, "host": node.Host, "role": node.NodeRole},
+			})
+		}
+	}()
+
+	pingStop := make(chan struct{})
+	defer close(pingStop)
+	go RunControlPingLoop(pingStop, ws, liveness, func(err error) {
+		log.Printf("agent hub node %d control ping write failed, closing dead connection: %v", node.ID, err)
+		ac.close()
+	})
+	heartbeatQueue := make(chan HeartbeatPayload, 8)
+	defer close(heartbeatQueue)
+	go func() {
+		for hb := range heartbeatQueue {
+			h.ProcessHeartbeat(context.Background(), node.ID, hb)
+		}
+	}()
 
 	wasOffline := node.Status != "online"
 	_ = h.store.SetNodeStatus(context.Background(), node.ID, "online")
@@ -1474,43 +1529,6 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	defer func() {
-		wasActive := false
-		h.mu.Lock()
-		if cur, ok := h.conns[node.ID]; ok && cur == ac {
-			delete(h.conns, node.ID)
-			wasActive = true
-		}
-		h.mu.Unlock()
-		ac.close()
-		if wasActive {
-			_ = h.store.SetNodeStatus(context.Background(), node.ID, "offline")
-			if h.events != nil {
-				h.events.Publish(events.Event{
-					Type:    events.NodeOffline,
-					Key:     fmt.Sprintf("node-%d", node.ID),
-					Title:   "Node offline",
-					Message: fmt.Sprintf("Node %s (%s) disconnected", node.Name, node.Host),
-					Data:    map[string]any{"node_id": node.ID, "name": node.Name, "host": node.Host, "role": node.NodeRole},
-				})
-			}
-		}
-	}()
-
-	ws.SetReadLimit(4 << 20)
-	pingStop := make(chan struct{})
-	defer close(pingStop)
-	go RunControlPingLoop(pingStop, ws, liveness, func(err error) {
-		log.Printf("agent hub node %d control ping write failed, closing dead connection: %v", node.ID, err)
-		ac.close()
-	})
-	heartbeatQueue := make(chan HeartbeatPayload, 8)
-	defer close(heartbeatQueue)
-	go func() {
-		for hb := range heartbeatQueue {
-			h.ProcessHeartbeat(context.Background(), node.ID, hb)
-		}
-	}()
 	refreshReadDeadline()
 	for {
 		var env Envelope
@@ -1525,6 +1543,12 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		}
 		switch env.Type {
 		case TypeHeartbeatTelemetry:
+			h.metricsMu.Lock()
+			if h.nodeLastHBSeenAt == nil {
+				h.nodeLastHBSeenAt = make(map[int64]time.Time)
+			}
+			h.nodeLastHBSeenAt[node.ID] = time.Now()
+			h.metricsMu.Unlock()
 			var hb HeartbeatPayload
 			if err := json.Unmarshal(env.Payload, &hb); err != nil {
 				continue
@@ -2402,20 +2426,48 @@ func (h *Hub) monitorStaleNodes() {
 		case <-h.monitorStopCh:
 			return
 		case <-ticker.C:
-			ctx := context.Background()
-			stale, _ := h.store.ListStaleOnlineNodes(ctx, h.staleTimeout)
-			_, _ = h.store.MarkStaleNodesOffline(ctx, h.staleTimeout)
-			if h.events != nil {
-				for _, n := range stale {
-					h.events.Publish(events.Event{
-						Type:    events.NodeOffline,
-						Key:     fmt.Sprintf("node-%d", n.ID),
-						Title:   "Node offline",
-						Message: fmt.Sprintf("Node %s (%s) heartbeat timed out", n.Name, n.Host),
-						Data:    map[string]any{"node_id": n.ID, "name": n.Name, "host": n.Host, "role": n.NodeRole},
-					})
-				}
+			h.sweepStaleNodes()
+		}
+	}
+}
+
+func (h *Hub) sweepStaleNodes() {
+	if h.staleTimeout <= 0 {
+		h.staleTimeout = 30 * time.Second
+	}
+	ctx := context.Background()
+	stale, _ := h.store.ListStaleOnlineNodes(ctx, h.staleTimeout)
+	if len(stale) == 0 {
+		return
+	}
+	_, _ = h.store.MarkStaleNodesOffline(ctx, h.staleTimeout)
+	now := time.Now()
+	for _, n := range stale {
+		h.mu.RLock()
+		ac, connected := h.conns[n.ID]
+		h.mu.RUnlock()
+		if connected && ac != nil {
+			h.metricsMu.RLock()
+			lastSeen := h.nodeLastHBSeenAt[n.ID]
+			h.metricsMu.RUnlock()
+			heartbeatRecent := !lastSeen.IsZero() && now.Sub(lastSeen) <= h.staleTimeout
+			connectionRecent := !ac.connectedAt.IsZero() && now.Sub(ac.connectedAt) <= h.staleTimeout
+			if heartbeatRecent || connectionRecent {
+				_ = h.store.SetNodeStatus(ctx, n.ID, "online")
+				continue
 			}
+			log.Printf("agent hub node %d heartbeat silent past %s on live control connection, closing it to force reconnect", n.ID, h.staleTimeout)
+			ac.close()
+			continue
+		}
+		if h.events != nil {
+			h.events.Publish(events.Event{
+				Type:    events.NodeOffline,
+				Key:     fmt.Sprintf("node-%d", n.ID),
+				Title:   "Node offline",
+				Message: fmt.Sprintf("Node %s (%s) heartbeat timed out", n.Name, n.Host),
+				Data:    map[string]any{"node_id": n.ID, "name": n.Name, "host": n.Host, "role": n.NodeRole},
+			})
 		}
 	}
 }

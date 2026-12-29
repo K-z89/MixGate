@@ -37,6 +37,67 @@ func TestBuildProbeConfigRoutesSocksInboundToOutbound(t *testing.T) {
 	}
 }
 
+func TestBuildProbeConfigOutboundFlatSettings(t *testing.T) {
+	for _, tc := range []struct {
+		protocol string
+		settings string
+		address  string
+		port     float64
+	}{
+		{"socks", `{"address":"proxy.example.com","port":1080,"username":"u","password":"p"}`, "proxy.example.com", 1080},
+		{"http", `{"address":"proxy.example.com","port":8080,"username":"u","password":"p","headers":{"X-Custom":"value"}}`, "proxy.example.com", 8080},
+		{"tor", `{"socksPort":19999}`, "127.0.0.1", 19999},
+	} {
+		cfg, err := BuildProbeConfig(agenthub.SyncOutbound{
+			OutboundID: 42,
+			Protocol:   tc.protocol,
+			Settings:   json.RawMessage(tc.settings),
+		}, 18080)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		outbounds, ok := decoded["outbounds"].([]any)
+		if !ok || len(outbounds) != 2 {
+			t.Fatalf("%s outbounds = %+v", tc.protocol, decoded["outbounds"])
+		}
+		entry, ok := outbounds[0].(map[string]any)
+		if !ok {
+			t.Fatalf("%s outbound = %+v", tc.protocol, outbounds[0])
+		}
+		settings, ok := entry["settings"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s settings = %+v", tc.protocol, entry["settings"])
+		}
+		if _, ok := settings["servers"]; ok {
+			t.Fatalf("%s probe settings must not contain servers: %+v", tc.protocol, settings)
+		}
+		if settings["address"] != tc.address || settings["port"] != tc.port {
+			t.Fatalf("%s probe settings = %+v", tc.protocol, settings)
+		}
+		if tc.protocol == "tor" {
+			if _, ok := settings["user"]; ok {
+				t.Fatalf("tor probe settings must not contain user: %+v", settings)
+			}
+		} else if settings["user"] != "u" || settings["pass"] != "p" {
+			t.Fatalf("%s probe auth = %+v", tc.protocol, settings)
+		}
+		if tc.protocol == "http" {
+			headers, ok := settings["headers"].(map[string]any)
+			if !ok || headers["X-Custom"] != "value" {
+				t.Fatalf("http probe headers = %+v", settings["headers"])
+			}
+		}
+	}
+}
+
 func TestParseExitResponse(t *testing.T) {
 	ip, country, err := ParseExitResponse([]byte(`{"ip":"203.0.113.9","country_code":"nl"}`))
 	if err != nil {
