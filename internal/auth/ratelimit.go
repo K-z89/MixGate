@@ -11,9 +11,10 @@ import (
 const DefaultMaxRateLimitRecords = 10000
 
 type attemptRecord struct {
-	failures    int
-	firstFailed time.Time
+	failures    []time.Time
+	bans        int
 	bannedUntil time.Time
+	lastSeen    time.Time
 }
 
 type RateLimiter struct {
@@ -32,10 +33,10 @@ func NewRateLimiter(maxAttempts int, window time.Duration, banDuration time.Dura
 		maxAttempts = 5
 	}
 	if window <= 0 {
-		window = 15 * time.Minute
+		window = 5 * time.Minute
 	}
 	if banDuration <= 0 {
-		banDuration = 15 * time.Minute
+		banDuration = 5 * time.Minute
 	}
 	now := time.Now()
 	return &RateLimiter{
@@ -70,98 +71,183 @@ func (rl *RateLimiter) Len() int {
 	return len(rl.records)
 }
 
+func (rl *RateLimiter) retentionLocked() time.Duration {
+	retention := rl.window
+	if rl.banDuration*16 > retention {
+		retention = rl.banDuration * 16
+	}
+	if retention > 24*time.Hour {
+		retention = 24 * time.Hour
+	}
+	return retention
+}
+
 func (rl *RateLimiter) sweepLocked(now time.Time) {
-	for ip, rec := range rl.records {
-		if !rec.bannedUntil.IsZero() {
-			if !now.Before(rec.bannedUntil) {
-				delete(rl.records, ip)
-			}
-		} else if now.Sub(rec.firstFailed) > rl.window {
-			delete(rl.records, ip)
+	for key, rec := range rl.records {
+		if !rec.bannedUntil.IsZero() && now.Before(rec.bannedUntil) {
+			continue
+		}
+		keepFor := rl.window
+		if rec.bans > 0 {
+			keepFor = rl.retentionLocked()
+		}
+		if now.Sub(rec.lastSeen) > keepFor {
+			delete(rl.records, key)
 		}
 	}
 	rl.lastSweep = now
 }
 
-func (rl *RateLimiter) evictOldestLocked() {
-	var oldestIP string
+func (rl *RateLimiter) evictOldestLocked(now time.Time) {
+	var oldestKey string
 	var oldestTime time.Time
 	first := true
-	for ip, rec := range rl.records {
-		if first || rec.firstFailed.Before(oldestTime) {
-			oldestIP = ip
-			oldestTime = rec.firstFailed
+	for key, rec := range rl.records {
+		if !rec.bannedUntil.IsZero() && now.Before(rec.bannedUntil) {
+			continue
+		}
+		if first || rec.lastSeen.Before(oldestTime) {
+			oldestKey = key
+			oldestTime = rec.lastSeen
 			first = false
 		}
 	}
-	if oldestIP != "" {
-		delete(rl.records, oldestIP)
+	if oldestKey != "" {
+		delete(rl.records, oldestKey)
 	}
 }
 
-func (rl *RateLimiter) IsBlocked(ip string) (bool, time.Duration) {
+func (rl *RateLimiter) pruneFailuresLocked(rec *attemptRecord, now time.Time) {
+	cutoff := now.Add(-rl.window)
+	kept := rec.failures[:0]
+	for _, failedAt := range rec.failures {
+		if failedAt.After(cutoff) {
+			kept = append(kept, failedAt)
+		}
+	}
+	rec.failures = kept
+}
+
+func (rl *RateLimiter) IsBlocked(key string) (bool, time.Duration) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-
 	now := rl.nowFunc()
 	if now.Sub(rl.lastSweep) >= rl.window {
 		rl.sweepLocked(now)
 	}
-	rec, ok := rl.records[ip]
+	rec, ok := rl.records[key]
 	if !ok {
 		return false, 0
 	}
-	if !rec.bannedUntil.IsZero() {
-		if now.Before(rec.bannedUntil) {
-			return true, rec.bannedUntil.Sub(now)
-		}
-		delete(rl.records, ip)
-		return false, 0
-	}
-	if now.Sub(rec.firstFailed) > rl.window {
-		delete(rl.records, ip)
+	if !rec.bannedUntil.IsZero() && now.Before(rec.bannedUntil) {
+		return true, rec.bannedUntil.Sub(now)
 	}
 	return false, 0
 }
 
-func (rl *RateLimiter) RecordFailure(ip string) (bool, time.Duration) {
+func (rl *RateLimiter) IsBlockedAny(keys ...string) (bool, time.Duration) {
+	var longest time.Duration
+	blocked := false
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		if isBlocked, retryAfter := rl.IsBlocked(key); isBlocked {
+			blocked = true
+			if retryAfter > longest {
+				longest = retryAfter
+			}
+		}
+	}
+	return blocked, longest
+}
+
+func (rl *RateLimiter) RecordFailure(key string) (bool, time.Duration) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-
 	now := rl.nowFunc()
 	if now.Sub(rl.lastSweep) >= rl.window || len(rl.records) >= rl.maxRecords {
 		rl.sweepLocked(now)
 	}
-	rec, ok := rl.records[ip]
-	if !ok || now.Sub(rec.firstFailed) > rl.window {
-		if !ok && len(rl.records) >= rl.maxRecords {
-			rl.evictOldestLocked()
+	rec, ok := rl.records[key]
+	if !ok {
+		if len(rl.records) >= rl.maxRecords {
+			rl.evictOldestLocked(now)
 		}
-		rec = &attemptRecord{
-			failures:    0,
-			firstFailed: now,
-		}
-		rl.records[ip] = rec
+		rec = &attemptRecord{}
+		rl.records[key] = rec
 	}
-
-	rec.failures++
-	if rec.failures >= rl.maxAttempts {
-		rec.bannedUntil = now.Add(rl.banDuration)
-		return true, rl.banDuration
+	if !rec.bannedUntil.IsZero() && now.Before(rec.bannedUntil) {
+		rec.lastSeen = now
+		return true, rec.bannedUntil.Sub(now)
+	}
+	rl.pruneFailuresLocked(rec, now)
+	rec.failures = append(rec.failures, now)
+	rec.lastSeen = now
+	if len(rec.failures) >= rl.maxAttempts {
+		shift := rec.bans
+		if shift > 4 {
+			shift = 4
+		}
+		duration := rl.banDuration << shift
+		if duration > 24*time.Hour {
+			duration = 24 * time.Hour
+		}
+		rec.bans++
+		rec.bannedUntil = now.Add(duration)
+		rec.failures = nil
+		return true, duration
 	}
 	return false, 0
 }
 
-func (rl *RateLimiter) Reset(ip string) {
+func (rl *RateLimiter) RecordFailureAll(keys ...string) (bool, time.Duration) {
+	var longest time.Duration
+	banned := false
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		if isBanned, duration := rl.RecordFailure(key); isBanned {
+			banned = true
+			if duration > longest {
+				longest = duration
+			}
+		}
+	}
+	return banned, longest
+}
+
+func (rl *RateLimiter) Reset(key string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	delete(rl.records, ip)
+	delete(rl.records, key)
+}
+
+func (rl *RateLimiter) ResetAll(keys ...string) {
+	for _, key := range keys {
+		if key != "" {
+			rl.Reset(key)
+		}
+	}
+}
+
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(strings.TrimSpace(r.RemoteAddr), "[]")
+}
+
+func validIPString(raw string) string {
+	candidate := strings.Trim(strings.TrimSpace(raw), "[]")
+	if ip := net.ParseIP(candidate); ip != nil {
+		return ip.String()
+	}
+	return ""
 }
 
 func ClientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return ClientIPWithTrustedProxies(r, trustedProxiesFromEnv())
 }

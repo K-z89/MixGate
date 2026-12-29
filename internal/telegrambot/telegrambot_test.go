@@ -222,6 +222,12 @@ func TestTelegramDailyReportAlertDeduplicationAndEncryptedBackupUpload(t *testin
 		t.Fatalf("expected alert after cooldown expiry to be delivered (total 3 calls), got %d", countAfterCooldown)
 	}
 
+	if err := svc.SendBackup(ctx); err == nil {
+		t.Fatalf("SendBackup without backup passphrase must fail closed")
+	}
+	if err := store.SetSetting(ctx, KeyBackupPassphrase, "telegram-backup-passphrase", true); err != nil {
+		t.Fatalf("set backup passphrase: %v", err)
+	}
 	if err := svc.SendBackup(ctx); err != nil {
 		t.Fatalf("SendBackup failed: %v", err)
 	}
@@ -240,7 +246,7 @@ func TestTelegramDailyReportAlertDeduplicationAndEncryptedBackupUpload(t *testin
 	if docCall.Caption != wantCaption {
 		t.Fatalf("unexpected backup caption: got %q want %q", docCall.Caption, wantCaption)
 	}
-	if _, openErr := backup.Open(store.Encryptor(), "", docCall.DocBytes); openErr != nil {
+	if _, openErr := backup.Open(store.Encryptor(), "telegram-backup-passphrase", docCall.DocBytes); openErr != nil {
 		t.Fatalf("uploaded .mgbak failed decryption verification: %v", openErr)
 	}
 

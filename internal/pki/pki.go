@@ -2,6 +2,9 @@ package pki
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -62,6 +65,9 @@ func EnsureCAWithBits(ctx context.Context, store *database.Store, bits int, extr
 		if errKey != nil && !errors.Is(errKey, database.ErrNotFound) {
 			return nil, fmt.Errorf("load CA key setting: %w", errKey)
 		}
+		if (caCertPEM != "") != (caKeyPEM != "") {
+			return nil, errors.New("stored CA is incomplete: exactly one of CA cert/key is present; refusing to generate a new root CA")
+		}
 		generated, err := GenerateCA(bits)
 		if err != nil {
 			return nil, fmt.Errorf("generate root CA: %w", err)
@@ -79,11 +85,16 @@ func EnsureCAWithBits(ctx context.Context, store *database.Store, bits int, extr
 	srvKeyPEM, _, errSK := store.GetSetting(ctx, SettingServerKeyPEM)
 	if errSC == nil && errSK == nil && srvCertPEM != "" && srvKeyPEM != "" {
 		pair, err := tls.X509KeyPair([]byte(srvCertPEM), []byte(srvKeyPEM))
-		if err == nil {
-			ca.ServerCert = pair
-			ca.ServerCertPEM = []byte(srvCertPEM)
-			ca.ServerKeyPEM = []byte(srvKeyPEM)
-			return ca, nil
+		if err == nil && len(pair.Certificate) > 0 {
+			if leaf, parseErr := x509.ParseCertificate(pair.Certificate[0]); parseErr == nil {
+				now := time.Now().UTC()
+				if now.After(leaf.NotBefore) && now.AddDate(0, 0, 30).Before(leaf.NotAfter) {
+					ca.ServerCert = pair
+					ca.ServerCertPEM = []byte(srvCertPEM)
+					ca.ServerKeyPEM = []byte(srvKeyPEM)
+					return ca, nil
+				}
+			}
 		}
 	}
 
@@ -170,6 +181,15 @@ func ParseCA(certPEM, keyPEM []byte) (*CA, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse CA key: %w", err)
 	}
+	if !cert.IsCA {
+		return nil, errors.New("stored CA certificate is not a CA certificate")
+	}
+	if cert.PublicKeyAlgorithm != x509.RSA {
+		return nil, errors.New("stored CA certificate must use RSA")
+	}
+	if rsaPub, ok := cert.PublicKey.(*rsa.PublicKey); !ok || rsaPub.N.Cmp(key.PublicKey.N) != 0 || rsaPub.E != key.PublicKey.E {
+		return nil, errors.New("stored CA key does not match CA certificate")
+	}
 	return &CA{
 		Cert:    cert,
 		Key:     key,
@@ -249,6 +269,19 @@ func (c *CA) SignAgentCSRWithRole(csrPEM []byte, nodeUUID, role string, ttl time
 	if err := csr.CheckSignature(); err != nil {
 		return nil, "", fmt.Errorf("invalid CSR signature: %w", err)
 	}
+	switch pub := csr.PublicKey.(type) {
+	case *rsa.PublicKey:
+		if pub.N.BitLen() < 2048 {
+			return nil, "", errors.New("CSR RSA key must be at least 2048 bits")
+		}
+	case *ecdsa.PublicKey:
+		if pub.Curve != elliptic.P256() && pub.Curve != elliptic.P384() && pub.Curve != elliptic.P521() {
+			return nil, "", errors.New("CSR ECDSA key must use P-256 or stronger")
+		}
+	case ed25519.PublicKey:
+	default:
+		return nil, "", errors.New("unsupported CSR public key type")
+	}
 
 	serial, err := randomSerial()
 	if err != nil {
@@ -269,6 +302,7 @@ func (c *CA) SignAgentCSRWithRole(csrPEM []byte, nodeUUID, role string, ttl time
 		NotAfter:    now.Add(ttl),
 		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		URIs:        []*url.URL{{Scheme: "urn", Opaque: "mixgate:node:" + nodeUUID}},
 	}
 
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.Cert, csr.PublicKey, c.Key)
@@ -278,6 +312,35 @@ func (c *CA) SignAgentCSRWithRole(csrPEM []byte, nodeUUID, role string, ttl time
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	sum := sha256.Sum256(der)
 	return certPEM, hex.EncodeToString(sum[:]), nil
+}
+
+func NodeUUIDFromCert(cert *x509.Certificate) string {
+	if cert == nil {
+		return ""
+	}
+	for _, uri := range cert.URIs {
+		if uri != nil && uri.Scheme == "urn" && strings.HasPrefix(uri.Opaque, "mixgate:node:") {
+			return strings.TrimPrefix(uri.Opaque, "mixgate:node:")
+		}
+	}
+	return cert.Subject.CommonName
+}
+
+func ValidateAgentCertBinding(cert *x509.Certificate, nodeUUID string) error {
+	if cert == nil || nodeUUID == "" {
+		return errors.New("missing agent certificate identity")
+	}
+	if cert.Subject.CommonName != nodeUUID {
+		return errors.New("certificate common name does not match node identity")
+	}
+	for _, uri := range cert.URIs {
+		if uri != nil && uri.Scheme == "urn" && strings.HasPrefix(uri.Opaque, "mixgate:node:") {
+			if strings.TrimPrefix(uri.Opaque, "mixgate:node:") != nodeUUID {
+				return errors.New("certificate SAN does not match node identity")
+			}
+		}
+	}
+	return nil
 }
 
 func ExtractAgentRole(cert *x509.Certificate) string {

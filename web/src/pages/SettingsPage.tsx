@@ -32,6 +32,8 @@ import {
   X,
 } from '../components/icons';
 import { api, ApiError } from '../lib/api';
+import type { StepUpCreds } from '../lib/api';
+import { StepUpModal } from '../components/StepUpModal';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { ACCENT_PRESETS, THEME_PRESETS, type ThemeId, useTheme } from '../theme/ThemeContext';
@@ -214,6 +216,8 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   const [restorePassphrase, setRestorePassphrase] = useState('');
   const [restoreConfirmOpen, setRestoreConfirmOpen] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
+  const [stepUpAction, setStepUpAction] = useState<((creds: StepUpCreds) => void) | null>(null);
+  const requestStepUp = (action: (creds: StepUpCreds) => void) => setStepUpAction(() => action);
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -788,7 +792,8 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   };
 
   const saveTgMutation = useMutation({
-    mutationFn: api.updateTelegramSettings,
+    mutationFn: ({ payload, creds }: { payload: TelegramSettings; creds: StepUpCreds }) =>
+      api.updateTelegramSettings(payload, creds),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['settings-telegram'] });
       setFeedback({ type: 'ok', text: t.settings.savedOk });
@@ -809,7 +814,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   });
 
   const sendTgBackupMutation = useMutation({
-    mutationFn: api.sendTelegramBackup,
+    mutationFn: (creds: StepUpCreds) => api.sendTelegramBackup(creds),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['settings-telegram'] });
       setFeedback({ type: 'ok', text: t.settings.tgBackupSent });
@@ -821,7 +826,8 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   });
 
   const savePassphraseMutation = useMutation({
-    mutationFn: api.updateBackupPassphrase,
+    mutationFn: ({ passphrase, creds }: { passphrase: string; creds: StepUpCreds }) =>
+      api.updateBackupPassphrase(passphrase, creds),
     onSuccess: () => {
       setBackupPassphraseDraft('');
       queryClient.invalidateQueries({ queryKey: ['settings-backup'] });
@@ -830,11 +836,11 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     onError: (err) => showError(err, 'Failed to save backup passphrase'),
   });
 
-  const handleDownloadBackup = async () => {
+  const handleDownloadBackup = async (creds: StepUpCreds) => {
     setFeedback(null);
     setBackupBusy(true);
     try {
-      const { blob, filename } = await api.downloadBackupBlob();
+      const { blob, filename } = await api.downloadBackupBlob(creds);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -848,12 +854,12 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     }
   };
 
-  const handleConfirmRestore = async () => {
+  const handleConfirmRestore = async (creds: StepUpCreds) => {
     if (!restoreFile) return;
     setFeedback(null);
     setBackupBusy(true);
     try {
-      await api.restoreBackupFile(restoreFile, restorePassphrase.trim() || undefined);
+      await api.restoreBackupFile(restoreFile, restorePassphrase.trim() || undefined, creds);
       setRestoreConfirmOpen(false);
       setRestoreFile(null);
       setRestorePassphrase('');
@@ -2408,14 +2414,16 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={async () => {
-                    try {
-                      await saveTgMutation.mutateAsync(commitTgChatDraft(tgForm));
-                      testTgReportMutation.mutate();
-                    } catch {
-                      return;
-                    }
-                  }}
+                  onClick={() =>
+                    requestStepUp(async (creds) => {
+                      try {
+                        await saveTgMutation.mutateAsync({ payload: commitTgChatDraft(tgForm), creds });
+                        testTgReportMutation.mutate();
+                      } catch {
+                        return;
+                      }
+                    })
+                  }
                   disabled={testTgReportMutation.isPending || saveTgMutation.isPending}
                 >
                   <PaperPlaneTilt size={14} />
@@ -2424,16 +2432,18 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={async () => {
-                    try {
-                      if (tgChatDraft.trim()) {
-                        await saveTgMutation.mutateAsync(commitTgChatDraft(tgForm));
+                  onClick={() =>
+                    requestStepUp(async (creds) => {
+                      try {
+                        if (tgChatDraft.trim()) {
+                          await saveTgMutation.mutateAsync({ payload: commitTgChatDraft(tgForm), creds });
+                        }
+                        sendTgBackupMutation.mutate(creds);
+                      } catch {
+                        return;
                       }
-                      sendTgBackupMutation.mutate();
-                    } catch {
-                      return;
-                    }
-                  }}
+                    })
+                  }
                   disabled={sendTgBackupMutation.isPending || saveTgMutation.isPending}
                 >
                   <Database size={14} />
@@ -2532,20 +2542,23 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                   }
                   label={t.settings.nightlyBackupLabel}
                 />
+                <p className="w-full text-xs text-inkSecondary">{t.settings.tgBackupPassphraseRequired}</p>
                 <Button
                   size="sm"
                   variant="secondary"
                   disabled={sendTgBackupMutation.isPending || saveTgMutation.isPending}
-                  onClick={async () => {
-                    try {
-                      if (tgChatDraft.trim()) {
-                        await saveTgMutation.mutateAsync(commitTgChatDraft(tgForm));
+                  onClick={() =>
+                    requestStepUp(async (creds) => {
+                      try {
+                        if (tgChatDraft.trim()) {
+                          await saveTgMutation.mutateAsync({ payload: commitTgChatDraft(tgForm), creds });
+                        }
+                        sendTgBackupMutation.mutate(creds);
+                      } catch {
+                        return;
                       }
-                      sendTgBackupMutation.mutate();
-                    } catch {
-                      return;
-                    }
-                  }}
+                    })
+                  }
                 >
                   <Database size={14} />
                   {t.settings.tgSendBackupNow}
@@ -2605,7 +2618,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
 
             <div className="flex justify-end">
               <Button
-                onClick={() => saveTgMutation.mutate(commitTgChatDraft(tgForm))}
+                onClick={() => requestStepUp((creds) => saveTgMutation.mutate({ payload: commitTgChatDraft(tgForm), creds }))}
                 disabled={saveTgMutation.isPending}
               >
                 {t.settings.saveSettings}
@@ -2670,12 +2683,13 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
         <div className="space-y-6">
           <SettingsSection title={t.settings.backupTitle} hint={t.settings.backupSubtitle}>
             <Card className="p-4 sm:p-5 space-y-4">
-              <Button onClick={handleDownloadBackup} disabled={backupBusy}>
+              <Button onClick={() => requestStepUp((creds) => void handleDownloadBackup(creds))} disabled={backupBusy}>
                 <DownloadSimple size={15} />
                 {t.settings.downloadBackupBtn}
               </Button>
 
               <div className="border-t border-hairline pt-4 space-y-3">
+                <p className="text-xs text-inkSecondary">{t.settings.tgBackupPassphraseRequired}</p>
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-xs font-semibold text-ink">{t.settings.passphraseTitle}</h3>
                   <Badge tone={backupInfoQuery.data?.has_passphrase ? 'emerald' : 'neutral'}>
@@ -2694,7 +2708,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                   <Button
                     size="sm"
                     variant="secondary"
-                    onClick={() => savePassphraseMutation.mutate(backupPassphraseDraft)}
+                    onClick={() => requestStepUp((creds) => savePassphraseMutation.mutate({ passphrase: backupPassphraseDraft, creds }))}
                     disabled={savePassphraseMutation.isPending}
                   >
                     {t.settings.savePassphrase}
@@ -3159,6 +3173,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
             <iframe
               key={`${subPreviewTheme}-${subPreviewLang}-${subPreviewNonce}`}
               title="Subscription Page Preview"
+              sandbox="allow-scripts"
               src={
                 subPreviewSrcDoc
                   ? undefined
@@ -3174,6 +3189,18 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
         </div>
       </Modal>
 
+      <StepUpModal
+        open={stepUpAction !== null}
+        totpEnabled={currentAdmin.totp_enabled}
+        busy={backupBusy}
+        onCancel={() => setStepUpAction(null)}
+        onConfirm={(creds) => {
+          const action = stepUpAction;
+          setStepUpAction(null);
+          action?.(creds);
+        }}
+      />
+
       <Modal
         open={restoreConfirmOpen}
         title={t.settings.restoreConfirmTitle}
@@ -3183,7 +3210,14 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
             <Button variant="secondary" onClick={() => setRestoreConfirmOpen(false)}>
               {t.cancel}
             </Button>
-            <Button variant="danger" onClick={handleConfirmRestore} disabled={backupBusy}>
+            <Button
+              variant="danger"
+              onClick={() => {
+                setRestoreConfirmOpen(false);
+                requestStepUp((creds) => void handleConfirmRestore(creds));
+              }}
+              disabled={backupBusy}
+            >
               <Archive size={14} />
               {t.settings.restoreBtn}
             </Button>

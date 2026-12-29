@@ -20,6 +20,7 @@ type contextKey string
 const (
 	ctxRouteAdminKey contextKey = "route_admin"
 	ctxAuthAdminKey  contextKey = "auth_admin"
+	ctxAuthClaimsKey contextKey = "auth_claims"
 	ctxBasePathKey   contextKey = "base_path"
 	ctxBearerAuthKey contextKey = "bearer_auth"
 )
@@ -31,6 +32,11 @@ func RouteAdminFromContext(ctx context.Context) (*models.Admin, bool) {
 
 func AuthAdminFromContext(ctx context.Context) (*models.Admin, bool) {
 	v, ok := ctx.Value(ctxAuthAdminKey).(*models.Admin)
+	return v, ok && v != nil
+}
+
+func AuthClaimsFromContext(ctx context.Context) (*auth.Claims, bool) {
+	v, ok := ctx.Value(ctxAuthClaimsKey).(*auth.Claims)
 	return v, ok && v != nil
 }
 
@@ -47,6 +53,11 @@ func SecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+		w.Header().Set("X-Permitted-Cross-Domain-Policies", "none")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		w.Header().Del("Server")
+		w.Header().Del("X-Powered-By")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -153,6 +164,34 @@ func RequireAuth(store *database.Store, authMgr *auth.Manager, next http.Handler
 			return
 		}
 
+		revoked, revErr := authMgr.IsRevoked(r.Context(), claims)
+		if revErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to verify session")
+			return
+		}
+		if !revoked && store != nil && !authMgr.HasRevocationChecker() {
+			issuedAt := time.Time{}
+			if claims.IssuedAt != nil {
+				issuedAt = claims.IssuedAt.Time
+			}
+			revoked, revErr = store.IsTokenRevoked(r.Context(), claims.ID, claims.AdminID, issuedAt)
+			if revErr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "failed to verify session")
+				return
+			}
+			if revoked {
+				expiresAt := time.Now().UTC().Add(24 * time.Hour)
+				if claims.ExpiresAt != nil {
+					expiresAt = claims.ExpiresAt.Time
+				}
+				authMgr.MarkTokenRevoked(claims.ID, expiresAt)
+			}
+		}
+		if revoked {
+			writeJSONError(w, http.StatusUnauthorized, "session has been revoked")
+			return
+		}
+
 		basePath := BasePathFromContext(r.Context())
 		if basePath != "" && claims.CustomPath != basePath {
 			writeJSONError(w, http.StatusForbidden, "session path mismatch")
@@ -194,6 +233,7 @@ func RequireAuth(store *database.Store, authMgr *auth.Manager, next http.Handler
 		}
 
 		ctx := context.WithValue(r.Context(), ctxAuthAdminKey, admin)
+		ctx = context.WithValue(ctx, ctxAuthClaimsKey, claims)
 		if usedBearer {
 			ctx = context.WithValue(ctx, ctxBearerAuthKey, true)
 		}
@@ -306,6 +346,7 @@ func AuditMutations(store *database.Store, next http.Handler) http.Handler {
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": msg,

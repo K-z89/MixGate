@@ -159,6 +159,15 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := nginxmgr.ValidateDomain(req.PanelDomain); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid panel_domain")
+		return
+	}
+	if err := nginxmgr.ValidateDomain(req.SubDomain); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid sub_domain")
+		return
+	}
+
 	ctx := r.Context()
 	updates := map[string]string{
 		"panel_domain":  strings.TrimSpace(req.PanelDomain),
@@ -442,7 +451,8 @@ func (s *Server) handlePreviewSubTemplate(w http.ResponseWriter, r *http.Request
 	}
 
 	baseURL := subserver.BaseURL(ctx, s.store, s.cfg)
-	htmlDoc, err := subserver.RenderPreviewHTML(themeParam, view, baseURL, lang)
+	nonce := subserver.NewTemplateNonce()
+	htmlDoc, err := subserver.RenderPreviewHTMLWithNonce(themeParam, view, baseURL, lang, nonce)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "preview render failed: "+err.Error())
 		return
@@ -451,7 +461,11 @@ func (s *Server) handlePreviewSubTemplate(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
-	w.Header().Set("Content-Security-Policy", "default-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https:; script-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data: https:; frame-ancestors 'self'")
+	if themeParam == "custom" {
+		w.Header().Set("Content-Security-Policy", subserver.PreviewCustomTemplateCSP(nonce))
+	} else {
+		w.Header().Set("Content-Security-Policy", subserver.PreviewTemplateCSP(nonce))
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(htmlDoc))
 }

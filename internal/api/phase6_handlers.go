@@ -333,6 +333,10 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret := strings.TrimSpace(req.Secret)
+	if secret != "" && len(secret) < 16 {
+		writeError(w, http.StatusBadRequest, "webhook secret must be at least 16 characters")
+		return
+	}
 	if secret == "" {
 		hexPart, genErr := crypto.RandomTokenHex(24)
 		if genErr != nil {
@@ -406,6 +410,10 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 	existing.URL = cleanURL
 	existing.Events = cleanEvents
 	if req.Secret != nil && strings.TrimSpace(*req.Secret) != "" {
+		if len(strings.TrimSpace(*req.Secret)) < 16 {
+			writeError(w, http.StatusBadRequest, "webhook secret must be at least 16 characters")
+			return
+		}
 		existing.Secret = strings.TrimSpace(*req.Secret)
 	}
 	if req.Enabled != nil {
@@ -606,6 +614,9 @@ func (s *Server) handleGetTelegramSettings(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleUpdateTelegramSettings(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStepUp(w, r) {
+		return
+	}
 	var req telegrambot.Settings
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid telegram settings payload")
@@ -627,9 +638,22 @@ func (s *Server) handleTelegramTestReport(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleTelegramSendBackup(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStepUp(w, r) {
+		return
+	}
 	if err := s.tgBot.SendBackup(r.Context()); err != nil {
+		if errors.Is(err, telegrambot.ErrBackupPassphraseRequired) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if caller, ok := middleware.AuthAdminFromContext(r.Context()); ok {
+		id := caller.ID
+		_ = s.store.InsertAuditLog(r.Context(), &id, "backup.telegram_send", "backup", "telegram", auth.ClientIP(r), map[string]any{
+			"step_up": true,
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "sent"})
 }
@@ -664,6 +688,9 @@ func (s *Server) handleGetBackupInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateBackupPassphrase(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStepUp(w, r) {
+		return
+	}
 	var req struct {
 		Passphrase string `json:"passphrase"`
 	}
@@ -680,16 +707,31 @@ func (s *Server) handleUpdateBackupPassphrase(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusInternalServerError, "failed to save backup passphrase")
 		return
 	}
+	if caller, ok := middleware.AuthAdminFromContext(r.Context()); ok {
+		id := caller.ID
+		_ = s.store.InsertAuditLog(r.Context(), &id, "backup.passphrase_update", "backup", "passphrase", auth.ClientIP(r), map[string]any{
+			"has_passphrase": pass != "",
+			"step_up":        true,
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"has_passphrase": pass != "",
 	})
 }
 
 func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStepUp(w, r) {
+		return
+	}
 	ctx := r.Context()
 	passphrase := strings.TrimSpace(r.Header.Get("X-Backup-Passphrase"))
 	if passphrase == "" {
-		passphrase = s.store.GetSettingOrDefault(ctx, telegrambot.KeyBackupPassphrase, "")
+		stored, err := s.storedBackupPassphrase(r)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "stored backup passphrase cannot be decrypted; refusing to fall back to master-key backup")
+			return
+		}
+		passphrase = stored
 	}
 	res, err := backup.Create(ctx, s.store, passphrase)
 	if err != nil {
@@ -699,8 +741,9 @@ func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
 	if caller, ok := middleware.AuthAdminFromContext(ctx); ok {
 		id := caller.ID
 		_ = s.store.InsertAuditLog(ctx, &id, "backup.download", "backup", res.Filename, auth.ClientIP(r), map[string]any{
-			"sha256": res.SHA256,
-			"bytes":  len(res.Data),
+			"sha256":  res.SHA256,
+			"bytes":   len(res.Data),
+			"step_up": true,
 		})
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -712,6 +755,9 @@ func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
+	if !s.requireStepUp(w, r) {
+		return
+	}
 	ctx := r.Context()
 	const maxUpload = 64 << 20
 	r.Body = http.MaxBytesReader(w, r.Body, maxUpload)
@@ -737,9 +783,14 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		if formPass := strings.TrimSpace(r.FormValue("passphrase")); formPass != "" {
 			passphrase = formPass
 		}
-		file, _, err := r.FormFile("file")
+		file, fileHeader, err := r.FormFile("file")
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "missing backup file field")
+			return
+		}
+		if fileHeader != nil && (strings.Contains(fileHeader.Filename, "..") || strings.ContainsAny(fileHeader.Filename, "/\\\x00")) {
+			_ = file.Close()
+			writeError(w, http.StatusBadRequest, "invalid backup filename")
 			return
 		}
 		defer file.Close()
@@ -775,7 +826,12 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if passphrase == "" {
-		passphrase = s.store.GetSettingOrDefault(ctx, telegrambot.KeyBackupPassphrase, "")
+		stored, err := s.storedBackupPassphrase(r)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "stored backup passphrase cannot be decrypted; refusing to restore without it")
+			return
+		}
+		passphrase = stored
 	}
 
 	if err := backup.Restore(ctx, s.store, passphrase, data); err != nil {
@@ -785,7 +841,8 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	if caller, ok := middleware.AuthAdminFromContext(ctx); ok {
 		id := caller.ID
 		_ = s.store.InsertAuditLog(ctx, &id, "backup.restore", "database", "main", auth.ClientIP(r), map[string]any{
-			"bytes": len(data),
+			"bytes":   len(data),
+			"step_up": true,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "restored"})

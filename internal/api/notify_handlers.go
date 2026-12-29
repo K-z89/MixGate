@@ -12,6 +12,7 @@ import (
 
 	"mixgate/internal/events"
 	"mixgate/internal/models"
+	"mixgate/internal/netsec"
 	"mixgate/internal/notify"
 )
 
@@ -200,7 +201,7 @@ func (s *Server) handleUpdateGeoFiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func downloadAtomicGeoFile(ctx context.Context, rawURL, destPath string) error {
-	client := &http.Client{Timeout: 35 * time.Second}
+	client := netsec.NewSafeHTTPClient(netsec.Options{Timeout: 35 * time.Second, MaxRedirects: 5})
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err

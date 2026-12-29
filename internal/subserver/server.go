@@ -18,6 +18,7 @@ import (
 	"mixgate/internal/auth"
 	"mixgate/internal/config"
 	"mixgate/internal/database"
+	"mixgate/internal/middleware"
 	"mixgate/internal/models"
 	"mixgate/internal/tlsmgr"
 )
@@ -199,7 +200,7 @@ func New(opts Options) *Server {
 
 	srv.httpServer = &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", opts.Host, opts.Port),
-		Handler:           subSecurityHeaders(srv.strictDomainMiddleware(mux)),
+		Handler:           middleware.RequestID(middleware.Recover(subSecurityHeaders(srv.strictDomainMiddleware(mux)))),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -602,6 +603,11 @@ func subSecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
+		w.Header().Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+		w.Header().Set("X-Permitted-Cross-Domain-Policies", "none")
+		w.Header().Del("Server")
+		w.Header().Del("X-Powered-By")
 		next.ServeHTTP(w, r)
 	})
 }

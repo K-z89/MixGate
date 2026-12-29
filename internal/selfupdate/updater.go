@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"mixgate/internal/netsec"
 )
 
 const (
@@ -34,14 +36,14 @@ const (
 	StatusRestarting  = "restarting"
 	StatusFailed      = "failed"
 
-	DefaultStreamTimeout   = 10 * time.Minute
-	DefaultStallTimeout    = 45 * time.Second
-	DefaultRetryAttempts   = 3
-	DefaultRetryBaseDelay  = 2 * time.Second
-	DefaultDialTimeout     = 20 * time.Second
-	DefaultHeaderTimeout   = 30 * time.Second
-	maxBinarySizeBytes     = 256 << 20
-	maxMenuSizeBytes       = 2 << 20
+	DefaultStreamTimeout  = 10 * time.Minute
+	DefaultStallTimeout   = 45 * time.Second
+	DefaultRetryAttempts  = 3
+	DefaultRetryBaseDelay = 2 * time.Second
+	DefaultDialTimeout    = 20 * time.Second
+	DefaultHeaderTimeout  = 30 * time.Second
+	maxBinarySizeBytes    = 256 << 20
+	maxMenuSizeBytes      = 2 << 20
 )
 
 var (
@@ -54,6 +56,16 @@ var (
 		"mixel":          "mixel_menu.sh",
 	}
 )
+
+func NewSafeStreamingHTTPClient() *http.Client {
+	opts := netsec.Options{
+		Timeout:      DefaultDialTimeout,
+		MaxRedirects: 5,
+	}
+	client := netsec.NewSafeHTTPClient(opts)
+	client.Timeout = 0
+	return client
+}
 
 func NewStreamingHTTPClient(tlsCfg *tls.Config) *http.Client {
 	tr := &http.Transport{
@@ -132,7 +144,7 @@ func DownloadToTempFileWithRetry(ctx context.Context, opts DownloadOptions) (*Do
 	}
 	client := opts.Client
 	if client == nil {
-		client = NewStreamingHTTPClient(nil)
+		client = NewSafeStreamingHTTPClient()
 	}
 	streamTimeout := opts.StreamTimeout
 	if streamTimeout <= 0 {
@@ -387,7 +399,7 @@ func FetchChecksums(ctx context.Context, client *http.Client, baseURL, targetVer
 		return nil, err
 	}
 	if client == nil {
-		client = NewStreamingHTTPClient(nil)
+		client = NewSafeStreamingHTTPClient()
 	}
 	var lastErr error
 	for attempt := 1; attempt <= DefaultRetryAttempts; attempt++ {
@@ -555,7 +567,7 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 
 	client := opts.HTTPClient
 	if client == nil {
-		client = NewStreamingHTTPClient(nil)
+		client = NewSafeStreamingHTTPClient()
 	}
 
 	stagingDir, err := resolveStagingDir(opts)

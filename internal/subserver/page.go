@@ -551,11 +551,12 @@ func (s *Server) renderPage(w http.ResponseWriter, r *http.Request, client *mode
 	if view.CustomTemplateEnabled && strings.TrimSpace(view.CustomTemplateHTML) != "" {
 		lang := detectRequestLang(r)
 		data := BuildCustomTemplateData(client, items, subURL, view, lang)
-		rendered, err := RenderCustomTemplate(view.CustomTemplateHTML, data)
+		nonce := newNonce()
+		rendered, err := RenderCustomTemplateWithNonce(view.CustomTemplateHTML, data, nonce)
 		if err == nil {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Content-Security-Policy", "default-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https:; script-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data: https:; frame-ancestors 'none'")
+			w.Header().Set("Content-Security-Policy", CustomTemplateCSP(nonce))
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(rendered))
 			return
@@ -581,4 +582,3 @@ func detectRequestLang(r *http.Request) string {
 	}
 	return "en"
 }
-

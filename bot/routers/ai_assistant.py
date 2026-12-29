@@ -76,6 +76,9 @@ from services.ai_service import (
     AI_FEATURE_ENABLED,
     get_ai_button_enabled,
     get_gemini_prompt_cache,
+    sanitize_ai_user_input,
+    sanitize_ai_model_output,
+    wrap_untrusted_user_input,
 )
 from routers.ai_purchase_advisor import (
     normalize_ai_user_text,
@@ -519,9 +522,25 @@ def _normalize_ai_url(raw_url: str) -> Optional[str]:
         parsed = urlparse(url)
     except Exception:
         return None
-    if parsed.scheme.lower() not in ("http", "https", "tg"):
+    if parsed.scheme.lower() != "https":
         return None
-    if not parsed.netloc and parsed.scheme.lower() != "tg":
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    allowed_hosts = {
+        "t.me",
+        "telegram.me",
+        "github.com",
+        "play.google.com",
+        "apps.apple.com",
+    }
+    try:
+        panel_host = (urlparse(str(MIXGATE_URL or "")).hostname or "").lower()
+    except Exception:
+        panel_host = ""
+    if panel_host:
+        allowed_hosts.add(panel_host.removeprefix("www."))
+    if host not in allowed_hosts:
+        return None
+    if parsed.username or parsed.password:
         return None
     return url
 
@@ -745,7 +764,13 @@ def build_ai_reply_keyboard(
             "label": details["balance_label"],
             "style": "success",
         }
-    allowed_actions.update(payment_actions)
+    payment_intent = bool(re.search(
+        r"رسید|فاکتور|پرداخت|واریز|خرید|invoice|receipt|payment|pay|buy|purchase",
+        query,
+        re.IGNORECASE,
+    ))
+    if payment_intent:
+        allowed_actions.update(payment_actions)
     advisor_actions = {}
     recommendation_reference = bool(re.search(
         r"همین(?:و|رو|ا| بسته)?|همون(?:و|رو|ی| بسته)?|"
@@ -1702,8 +1727,11 @@ async def get_ai_response(
         try:
             is_structured_override = bool(system_instruction_override or response_mime_type)
             message_text = str(message_text or "").strip()
-            if not is_structured_override and len(message_text) > AI_MAX_USER_INPUT_CHARS:
-                message_text = message_text[:AI_MAX_USER_INPUT_CHARS]
+            if not is_structured_override:
+                message_text = sanitize_ai_user_input(
+                    message_text,
+                    max_chars=AI_MAX_USER_INPUT_CHARS,
+                )
 
             if user_context and len(user_context) > AI_MAX_USER_CONTEXT_CHARS:
                 try:
@@ -1750,9 +1778,16 @@ async def get_ai_response(
                     if user_info
                     else username or (f"User_{user_id}" if effective_lang == 'en' else f"کاربر_{user_id}")
                 )
-                current_turn = f"{'User' if effective_lang == 'en' else 'کاربر'} {user_name}: {message_text}"
+                safe_user_name = sanitize_ai_user_input(user_name, max_chars=64).replace("\n", " ")
+                current_turn = (
+                    f"{'User' if effective_lang == 'en' else 'کاربر'} {safe_user_name}:\n"
+                    + wrap_untrusted_user_input(message_text, max_chars=None)
+                )
             else:
-                current_turn = f"{'User' if effective_lang == 'en' else 'کاربر'}: {message_text}"
+                current_turn = (
+                    f"{'User' if effective_lang == 'en' else 'کاربر'}:\n"
+                    + wrap_untrusted_user_input(message_text, max_chars=None)
+                )
 
             is_greeting = _is_greeting_message(message_text)
             if not is_structured_override:
@@ -1900,6 +1935,8 @@ async def get_ai_response(
                         return _ai_error_text("incomplete", effective_lang)
 
                     reply = _extract_gemini_candidate_text(candidates[0])
+                    if reply and response_mime_type != "application/json":
+                        reply = sanitize_ai_model_output(reply)
 
                     if reply:
                         if response_mime_type != "application/json":

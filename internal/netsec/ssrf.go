@@ -38,6 +38,12 @@ var blockedPrefixes = mustParsePrefixes([]string{
 	"fc00::/7",
 	"fe80::/10",
 	"ff00::/8",
+	"64:ff9b::/96",
+	"64:ff9b:1::/48",
+	"2001::/32",
+	"2001:2::/48",
+	"2002::/16",
+	"5f00::/16",
 })
 
 func mustParsePrefixes(cidrs []string) []netip.Prefix {
@@ -113,6 +119,12 @@ func ValidateURL(rawURL string, opts Options) (*url.URL, error) {
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("invalid url: %w", err)
+	}
+	if u.User != nil {
+		return nil, errors.New("url must not contain userinfo")
+	}
+	if u.Fragment != "" {
+		return nil, errors.New("url must not contain a fragment")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	host := strings.TrimSpace(u.Hostname())
@@ -198,6 +210,10 @@ func NewSafeCheckRedirect(opts Options) func(req *http.Request, via []*http.Requ
 				req.Header.Del("X-API-Key")
 				req.Header.Del("Proxy-Authorization")
 				req.Header.Del("X-CSRF-Token")
+				req.Header.Del("X-Webhook-Signature")
+				req.Header.Del("X-MixGate-Signature")
+				req.Header.Del("X-MixGate-Signature-256")
+				req.Header.Del("X-MixGate-Signature-256-Legacy")
 			}
 		}
 		return nil
@@ -234,4 +250,22 @@ func NewSafeHTTPClient(opts Options) *http.Client {
 		Timeout:       timeout,
 		CheckRedirect: NewSafeCheckRedirect(opts),
 	}
+}
+
+func SanitizeOutboundError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		host := ""
+		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
+			host = parsed.Scheme + "://" + parsed.Host
+		}
+		if host != "" {
+			return fmt.Errorf("%s %s: %w", urlErr.Op, host, urlErr.Err)
+		}
+		return urlErr.Err
+	}
+	return err
 }

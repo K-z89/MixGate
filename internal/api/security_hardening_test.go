@@ -86,6 +86,9 @@ func TestSecurityUploadLimitsReturn413(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tc.path, body)
 			req.Header.Set("Content-Type", contentType)
 			req.Header.Set(auth.CSRFHeaderName, csrf)
+			if strings.Contains(tc.path, "/backup/restore") {
+				req.Header.Set(StepUpPasswordHeader, "SuperPass123!")
+			}
 			for _, c := range cookies {
 				req.AddCookie(c)
 			}

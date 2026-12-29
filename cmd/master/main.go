@@ -93,7 +93,7 @@ func run() error {
 		return fmt.Errorf("init auth manager: %w", err)
 	}
 
-	limiter := auth.NewRateLimiter(5, 15*time.Minute, 15*time.Minute)
+	limiter := auth.NewRateLimiter(5, 5*time.Minute, 5*time.Minute)
 	webFS, err := web.DistFS()
 	if err != nil {
 		return fmt.Errorf("load embedded web assets: %w", err)

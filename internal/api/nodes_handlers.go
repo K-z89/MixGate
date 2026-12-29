@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"runtime"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"mixgate/internal/agenthub"
+	"mixgate/internal/auth"
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
 	"mixgate/internal/middleware"
@@ -132,7 +134,12 @@ func (s *Server) handleRestartNodeEngine(w http.ResponseWriter, r *http.Request)
 		Engine string `json:"engine"`
 	}
 	_ = decodeJSON(r, &req)
-	if err := s.hub.RestartNodeEngine(r.Context(), id, req.Engine); err != nil {
+	engine, engineErr := validateRestartEngine(req.Engine)
+	if engineErr != nil {
+		writeError(w, http.StatusBadRequest, engineErr.Error())
+		return
+	}
+	if err := s.hub.RestartNodeEngine(r.Context(), id, engine); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -174,6 +181,10 @@ func (s *Server) handleInstallNodeEngine(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "engine must be backhaul, rathole, or gost")
 		return
 	}
+	if err := validateEngineVersion(req.Version); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	resp, err := s.hub.InstallEngineOnNode(r.Context(), id, eng, strings.TrimSpace(req.Version))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -204,8 +215,8 @@ func (s *Server) handleCreateEnrollToken(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	nodeName := strings.TrimSpace(req.NodeName)
-	if nodeName == "" || len(nodeName) > 64 {
-		writeError(w, http.StatusBadRequest, "node_name is required (max 64 chars)")
+	if err := validateNodeName(nodeName); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	targetType := strings.TrimSpace(req.TargetType)
@@ -230,12 +241,11 @@ func (s *Server) handleCreateEnrollToken(w http.ResponseWriter, r *http.Request)
 	}
 
 	masterURL := s.resolveMasterEnrollURL(r)
-	var cmd string
+	bootstrapKind := "node"
 	if targetType == models.NodeRoleMixel {
-		cmd = fmt.Sprintf("bash <(curl -fsSL %s/api/bootstrap/mixel/%s)", masterURL, rawToken)
-	} else {
-		cmd = fmt.Sprintf("bash <(curl -fsSL %s/api/bootstrap/node/%s)", masterURL, rawToken)
+		bootstrapKind = "mixel"
 	}
+	cmd := "bash <(curl -fsSL " + shellSingleQuote(masterURL+"/api/bootstrap/"+bootstrapKind+"/"+rawToken) + ")"
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"token":       rawToken,
@@ -282,6 +292,16 @@ func (s *Server) handleEnrollAgent(w http.ResponseWriter, r *http.Request) {
 	host := strings.TrimSpace(req.Host)
 	if host == "" {
 		host = r.RemoteAddr
+	}
+	validatedHost, hostErr := validateHostOrIP(host)
+	if hostErr != nil {
+		writeError(w, http.StatusBadRequest, hostErr.Error())
+		return
+	}
+	host = validatedHost
+	if err := validateAgentVersion(req.AgentVersion); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	node := &models.Node{
 		NodeUUID:        nodeUUID,
@@ -781,22 +801,29 @@ func (s *Server) handleGetNodeXrayMetrics(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) resolveMasterEnrollURL(r *http.Request) string {
+	panelDomain := strings.TrimSpace(s.store.GetSettingOrDefault(r.Context(), "panel_domain", s.cfg.PanelDomain))
+	forwardedHTTPS := auth.IsTrustedProxyRequest(r) && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if r.TLS != nil || forwardedHTTPS {
 		scheme = "https"
 	}
-	panelDomain := s.store.GetSettingOrDefault(r.Context(), "panel_domain", s.cfg.PanelDomain)
 	if panelDomain != "" {
-		return fmt.Sprintf("%s://%s:%d", scheme, panelDomain, s.cfg.PanelPort)
+		if validated, err := validateHostOrIP(panelDomain); err == nil {
+			return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(validated, strconv.Itoa(s.cfg.PanelPort)))
+		}
 	}
 	if r.Host != "" {
-		return fmt.Sprintf("%s://%s", scheme, r.Host)
+		if validated, err := validateNodeHostPort(r.Host); err == nil {
+			return fmt.Sprintf("%s://%s", scheme, validated)
+		}
 	}
 	host := s.cfg.PublicIP
-	if host == "" {
+	if validated, err := validateHostOrIP(host); err == nil {
+		host = validated
+	} else {
 		host = "127.0.0.1"
 	}
-	return fmt.Sprintf("%s://%s:%d", scheme, host, s.cfg.PanelPort)
+	return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, strconv.Itoa(s.cfg.PanelPort)))
 }
 
 func filterNodesForReseller(admin *models.Admin, nodes []models.Node) []models.Node {

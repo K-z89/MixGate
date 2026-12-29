@@ -37,6 +37,8 @@ import type { Icon } from '../components/icons';
 import type { ComponentType } from 'react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { api, ApiError } from '../lib/api';
+import type { StepUpCreds } from '../lib/api';
+import { StepUpModal } from '../components/StepUpModal';
 import { useI18n } from '../i18n/I18nContext';
 import { useTheme } from '../theme/ThemeContext';
 import { cn, formatBytes } from '../lib/utils';
@@ -343,6 +345,8 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
 
   const [opsFeedback, setOpsFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
+  const [stepUpAction, setStepUpAction] = useState<((creds: StepUpCreds) => void) | null>(null);
+  const requestStepUp = (action: (creds: StepUpCreds) => void) => setStepUpAction(() => action);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [restoreFile, setRestoreFile] = useState<File | null>(null);
   const [restorePassphrase, setRestorePassphrase] = useState('');
@@ -411,11 +415,11 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     };
   }, [restartingPanel]);
 
-  const handleQuickBackup = async () => {
+  const handleQuickBackup = async (creds: StepUpCreds) => {
     setOpsFeedback(null);
     setBackupBusy(true);
     try {
-      const { blob, filename } = await api.downloadBackupBlob();
+      const { blob, filename } = await api.downloadBackupBlob(creds);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -432,12 +436,12 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     }
   };
 
-  const handleConfirmQuickRestore = async () => {
+  const handleConfirmQuickRestore = async (creds: StepUpCreds) => {
     if (!restoreFile) return;
     setOpsFeedback(null);
     setBackupBusy(true);
     try {
-      await api.restoreBackupFile(restoreFile, restorePassphrase.trim() || undefined);
+      await api.restoreBackupFile(restoreFile, restorePassphrase.trim() || undefined, creds);
       setRestoreOpen(false);
       setRestoreFile(null);
       setRestorePassphrase('');
@@ -897,7 +901,8 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
             )}
             <Button size="sm" variant="ghost" onClick={() => setExpandedNode(expanded ? null : node.id)}>
               <WarningCircle
-                size={13}
+                size={13}
+
                 className={combinedErrors.length > 0 ? 'text-warn' : undefined}
               />
               {t.info.errorLogs} ({combinedErrors.length})
@@ -1062,7 +1067,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
           </button>
           {isSuper && (
             <>
-              <button type="button" className={stripActionCls} disabled={backupBusy} onClick={handleQuickBackup}>
+              <button type="button" className={stripActionCls} disabled={backupBusy} onClick={() => requestStepUp((creds) => void handleQuickBackup(creds))}>
                 <DownloadSimple size={13} />
                 {t.info.quickBackup}
               </button>
@@ -2039,6 +2044,18 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
         </div>
       </Modal>
 
+      <StepUpModal
+        open={stepUpAction !== null}
+        totpEnabled={Boolean(currentAdmin?.totp_enabled)}
+        busy={backupBusy}
+        onCancel={() => setStepUpAction(null)}
+        onConfirm={(creds) => {
+          const action = stepUpAction;
+          setStepUpAction(null);
+          action?.(creds);
+        }}
+      />
+
       <Modal open={restoreOpen} title={t.settings.restoreConfirmTitle} onClose={() => setRestoreOpen(false)}>
         <div className="space-y-4">
           <div className="mg-sharp flex items-start gap-2.5 border-warn/30 bg-warn/10 p-3 text-xs text-warn">
@@ -2062,7 +2079,14 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
             <Button variant="secondary" onClick={() => setRestoreOpen(false)}>
               {t.cancel}
             </Button>
-            <Button variant="primary" disabled={backupBusy || !restoreFile} onClick={handleConfirmQuickRestore}>
+            <Button
+              variant="primary"
+              disabled={backupBusy || !restoreFile}
+              onClick={() => {
+                setRestoreOpen(false);
+                requestStepUp((creds) => void handleConfirmQuickRestore(creds));
+              }}
+            >
               {backupBusy ? <CircleNotch size={14} className="animate-spin" /> : <ArrowCounterClockwise size={14} />}
               {t.settings.restoreBtn}
             </Button>

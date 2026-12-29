@@ -13,8 +13,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/argon2"
@@ -38,10 +41,54 @@ const (
 )
 
 var (
-	ErrInvalidFormat  = errors.New("not a MixGate backup file")
-	ErrDecryptFailed  = errors.New("backup decryption failed: wrong passphrase or tampered file")
-	ErrIntegrityCheck = errors.New("restored database failed integrity check")
+	ErrInvalidFormat    = errors.New("not a MixGate backup file")
+	ErrDecryptFailed    = errors.New("backup decryption failed: wrong passphrase or tampered file")
+	ErrIntegrityCheck   = errors.New("restored database failed integrity check")
+	ErrInvalidBackupRef = errors.New("invalid backup filename")
 )
+
+var backupFilenamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+
+func ValidateBackupFilename(name string) error {
+	if name == "" || strings.Contains(name, "..") || strings.ContainsAny(name, "/\\\x00") {
+		return ErrInvalidBackupRef
+	}
+	if !backupFilenamePattern.MatchString(name) {
+		return ErrInvalidBackupRef
+	}
+	return nil
+}
+
+func ResolveBackupPath(dir string, name string) (string, error) {
+	if err := ValidateBackupFilename(name); err != nil {
+		return "", err
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve backup directory: %w", err)
+	}
+	if resolvedDir, err := filepath.EvalSymlinks(absDir); err == nil {
+		absDir = resolvedDir
+	}
+	target := filepath.Join(absDir, name)
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", ErrInvalidBackupRef
+		}
+		resolved, err := filepath.EvalSymlinks(target)
+		if err != nil {
+			return "", ErrInvalidBackupRef
+		}
+		target = resolved
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("stat backup file: %w", err)
+	}
+	rel, err := filepath.Rel(absDir, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", ErrInvalidBackupRef
+	}
+	return target, nil
+}
 
 type Result struct {
 	Filename string
@@ -63,6 +110,9 @@ func deriveKey(enc *crypto.Encryptor, mode byte, passphrase string, salt []byte)
 func Seal(enc *crypto.Encryptor, passphrase string, plain []byte) ([]byte, error) {
 	mode := modeMasterKey
 	if passphrase != "" {
+		if len(passphrase) < 8 || len(passphrase) > 1024 {
+			return nil, errors.New("backup passphrase must be between 8 and 1024 characters")
+		}
 		mode = modePassphrase
 	}
 	salt := make([]byte, saltLength)
@@ -175,9 +225,12 @@ func Restore(ctx context.Context, store *database.Store, passphrase string, data
 	if err != nil {
 		return fmt.Errorf("decompress backup: %w", err)
 	}
-	raw, err := io.ReadAll(io.LimitReader(gz, maxRestoreBytes))
+	raw, err := io.ReadAll(io.LimitReader(gz, maxRestoreBytes+1))
 	if err != nil {
 		return fmt.Errorf("decompress backup: %w", err)
+	}
+	if len(raw) > maxRestoreBytes {
+		return fmt.Errorf("%w: decompressed backup exceeds maximum size", ErrIntegrityCheck)
 	}
 
 	dir, err := os.MkdirTemp("", "mgrestore-")
@@ -197,7 +250,8 @@ func Restore(ctx context.Context, store *database.Store, passphrase string, data
 }
 
 func verifyIntegrity(ctx context.Context, path string) error {
-	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?mode=ro")
+	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return fmt.Errorf("open candidate: %w", err)
 	}
@@ -209,9 +263,21 @@ func verifyIntegrity(ctx context.Context, path string) error {
 	if result != "ok" {
 		return fmt.Errorf("%w: %s", ErrIntegrityCheck, result)
 	}
-	var hasAdmins int
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'admins'").Scan(&hasAdmins); err != nil || hasAdmins == 0 {
+	var coreTables int
+	coreQuery := "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name IN ('admins', 'settings', 'nodes', 'inbounds', 'clients')"
+	if err := db.QueryRowContext(ctx, coreQuery).Scan(&coreTables); err != nil || coreTables != 5 {
 		return fmt.Errorf("%w: missing core tables", ErrIntegrityCheck)
+	}
+	fkRows, err := db.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrIntegrityCheck, err)
+	}
+	defer fkRows.Close()
+	if fkRows.Next() {
+		return fmt.Errorf("%w: foreign key violations", ErrIntegrityCheck)
+	}
+	if err := fkRows.Err(); err != nil {
+		return fmt.Errorf("%w: %v", ErrIntegrityCheck, err)
 	}
 	return nil
 }

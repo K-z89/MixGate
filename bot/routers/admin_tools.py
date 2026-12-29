@@ -1068,7 +1068,7 @@ async def admin_test_panel(callback: CallbackQuery):
         ('GitHub', 'https://github.com'),
     ]
 
-    connector = aiohttp.TCPConnector(ssl=False)
+    connector = aiohttp.TCPConnector()
     async with aiohttp.ClientSession(connector=connector) as session:
         for name, url in http_targets:
             try:

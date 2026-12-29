@@ -75,16 +75,22 @@ Run `mixel` with no arguments on a relay server:
 
 ### Manual Encrypted Backups (`.mgbak`)
 
-- Export from **Settings -> Backups** or `GET /api/backups/export`.
-- Restore from **Settings -> Backups** or `POST /api/backups/restore`.
+- Export from **Settings -> Backups** or `GET /api/settings/backup/download`.
+- Restore from **Settings -> Backups** or `POST /api/settings/backup/restore`.
 - Archive contents are encrypted with `AES-256-GCM`.
+- Backup download, restore, backup-passphrase changes, Telegram settings changes, and manual Telegram backup sends require fresh step-up re-authentication: send the current admin password in `X-Step-Up-Password` and, when TOTP is enabled, the current 2FA code in `X-Step-Up-TOTP`. A session cookie or bearer token alone is not sufficient.
 
 ### Scheduled Nightly Telegram Backups
 
 1. Open **Settings -> Telegram Bot**.
 2. Set the Bot Token and one or more Admin Chat IDs. If Telegram is unreachable directly, set a custom Telegram API Base URL.
 3. Enable **Auto Backup**, choose a daily time (for example `03:00`), and select a timezone (for example `Asia/Tehran` or `UTC`).
-4. Click **Send Backup Now** (`POST /api/settings/telegram/backup-now`) to verify delivery.
+4. Set a **backup passphrase** in **Settings -> Backups**. Telegram backups are fail-closed: master-key backups are never sent to Telegram, and scheduled backups are skipped (with a notification log entry) until a passphrase is set.
+5. Click **Send Backup Now** (`POST /api/settings/telegram/backup-now`) to verify delivery.
+
+## Reverse Proxies
+
+Forwarded headers (`X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`) are trusted only from loopback by default. If the panel sits behind a non-loopback reverse proxy, set `TRUSTED_PROXIES` in the service environment to a comma-separated list of proxy IPs/CIDRs, for example `TRUSTED_PROXIES=10.0.0.0/8,172.16.0.9`. Invalid entries fail closed: only loopback proxies remain trusted.
 
 ## Upgrades & Downgrades
 

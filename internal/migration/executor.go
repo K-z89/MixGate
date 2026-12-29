@@ -35,9 +35,19 @@ func Execute(
 	if mode == "" {
 		mode = ModeInboundsAndClients
 	}
+	if mode != ModeInboundsAndClients && mode != ModeClientsOnly {
+		return nil, fmt.Errorf("invalid import_mode %q", opts.ImportMode)
+	}
 	policy := strings.ToLower(strings.TrimSpace(opts.ConflictPolicy))
 	if policy == "" {
 		policy = PolicySkip
+	}
+	if policy != PolicySkip && policy != PolicyMerge && policy != PolicyOverwrite {
+		return nil, fmt.Errorf("invalid conflict_policy %q", opts.ConflictPolicy)
+	}
+
+	if err := sanitizeParsedMigration(parsed, &opts); err != nil {
+		return nil, err
 	}
 
 	report := &ExecuteReport{
@@ -381,4 +391,84 @@ func resolveBindingConfig(
 	pwd, _ := crypto.RandomPassword(20)
 	raw, _ := json.Marshal(xray.ClientConfig{Password: pwd})
 	return string(raw)
+}
+
+func sanitizeParsedMigration(parsed *ParseResult, opts *ExecuteOptions) error {
+	if len(parsed.Inbounds) > 10000 {
+		return errors.New("migration payload has too many inbounds")
+	}
+	if len(parsed.Clients) > 100000 {
+		return errors.New("migration payload has too many clients")
+	}
+	opts.TargetNodeIDs = dedupCapIDs(opts.TargetNodeIDs, 64)
+	opts.TargetInboundIDs = dedupCapIDs(opts.TargetInboundIDs, 64)
+	cleanText := func(v string, max int) string {
+		v = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, strings.TrimSpace(v))
+		if len(v) > max {
+			v = v[:max]
+		}
+		return v
+	}
+	for i := range parsed.Inbounds {
+		inb := &parsed.Inbounds[i]
+		inb.Tag = cleanText(inb.Tag, 128)
+		inb.Protocol = strings.ToLower(cleanText(inb.Protocol, 32))
+		if len(inb.SettingsJSON) > 256*1024 {
+			return errors.New("migration inbound settings too large")
+		}
+		if strings.TrimSpace(inb.SettingsJSON) != "" && !json.Valid([]byte(inb.SettingsJSON)) {
+			return errors.New("migration inbound settings must be valid JSON")
+		}
+	}
+	for i := range parsed.Clients {
+		mc := &parsed.Clients[i]
+		mc.Username = cleanText(mc.Username, 128)
+		mc.Note = cleanText(mc.Note, 512)
+		if mc.TrafficLimitBytes < 0 {
+			mc.TrafficLimitBytes = 0
+		}
+		if mc.TrafficUsedBytes < 0 {
+			mc.TrafficUsedBytes = 0
+		}
+		if mc.OnHoldDurationSec < 0 {
+			mc.OnHoldDurationSec = 0
+		}
+		if mc.MaxDevices < 1 {
+			mc.MaxDevices = 1
+		}
+		if mc.MaxDevices > 100 {
+			mc.MaxDevices = 100
+		}
+		mc.SubToken = cleanText(mc.SubToken, 256)
+		for j := range mc.Inbounds {
+			uid := strings.TrimSpace(mc.Inbounds[j].UUID)
+			if uid != "" {
+				if _, err := uuid.Parse(uid); err != nil {
+					mc.Inbounds[j].UUID = ""
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func dedupCapIDs(ids []int64, max int) []int64 {
+	seen := make(map[int64]bool, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+		if len(out) >= max {
+			break
+		}
+	}
+	return out
 }

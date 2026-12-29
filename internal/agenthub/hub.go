@@ -2,6 +2,7 @@ package agenthub
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -510,8 +511,7 @@ func (h *Hub) Handler() http.Handler {
 }
 
 func (h *Hub) handleAgentVersion(w http.ResponseWriter, r *http.Request) {
-	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		http.Error(w, "client certificate required", http.StatusUnauthorized)
+	if _, ok := h.authenticateAgentCert(w, r); !ok {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -1255,27 +1255,38 @@ func (h *Hub) BuildSyncState(ctx context.Context, nodeID int64) (*SyncStatePaylo
 	}, nil
 }
 
-func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
+func (h *Hub) authenticateAgentCert(w http.ResponseWriter, r *http.Request) (*models.Node, bool) {
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 		http.Error(w, "client certificate required", http.StatusUnauthorized)
-		return
+		return nil, false
 	}
 	clientCert := r.TLS.PeerCertificates[0]
-	nodeUUID := clientCert.Subject.CommonName
+	nodeUUID := pki.NodeUUIDFromCert(clientCert)
 	fingerprint := pki.CertFingerprint(clientCert)
-
 	node, err := h.store.GetNodeByUUID(r.Context(), nodeUUID)
 	if err != nil {
 		http.Error(w, "unknown or revoked node", http.StatusForbidden)
-		return
+		return nil, false
 	}
-	if node.CertFingerprint != fingerprint {
+	if err := pki.ValidateAgentCertBinding(clientCert, node.NodeUUID); err != nil {
+		http.Error(w, "certificate identity mismatch", http.StatusForbidden)
+		return nil, false
+	}
+	if subtle.ConstantTimeCompare([]byte(strings.ToLower(node.CertFingerprint)), []byte(fingerprint)) != 1 {
 		http.Error(w, "certificate fingerprint mismatch", http.StatusForbidden)
-		return
+		return nil, false
 	}
 	certRole := pki.ExtractAgentRole(clientCert)
 	if node.NodeRole != "" && certRole != "" && certRole != node.NodeRole {
 		http.Error(w, "certificate role mismatch", http.StatusForbidden)
+		return nil, false
+	}
+	return node, true
+}
+
+func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
+	node, ok := h.authenticateAgentCert(w, r)
+	if !ok {
 		return
 	}
 

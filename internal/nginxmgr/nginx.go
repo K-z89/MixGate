@@ -122,7 +122,7 @@ func GenerateACMEChallengeConfig(domains []string, webroot string) (string, erro
 	}
 	root := resolveACMEWebroot(webroot)
 	var b strings.Builder
-	b.WriteString("server {\n")
+	b.WriteString("server {\n    server_tokens off;\n    access_log off;\n")
 	b.WriteString("    listen 80;\n")
 	b.WriteString("    listen [::]:80;\n")
 	b.WriteString(fmt.Sprintf("    server_name %s;\n", strings.Join(clean, " ")))
@@ -138,7 +138,7 @@ func GenerateACMEChallengeConfig(domains []string, webroot string) (string, erro
 }
 
 func writeSubLocation(b *strings.Builder, subPort int) {
-	b.WriteString("    location ^~ /sub/ {\n")
+	b.WriteString("    location ^~ /sub/ {\n        access_log off;\n")
 	b.WriteString(fmt.Sprintf("        proxy_pass http://127.0.0.1:%d;\n", subPort))
 	b.WriteString("        proxy_http_version 1.1;\n")
 	b.WriteString("        proxy_set_header Host $host;\n")
@@ -173,14 +173,14 @@ func GenerateNginxConfig(cfg Config) (string, error) {
 	var b strings.Builder
 
 	if cfg.StrictDomainLock {
-		b.WriteString("server {\n")
+		b.WriteString("server {\n    server_tokens off;\n    access_log off;\n")
 		b.WriteString("    listen 80 default_server;\n")
 		b.WriteString("    listen [::]:80 default_server;\n")
 		b.WriteString("    server_name _;\n")
 		b.WriteString("    return 444;\n")
 		b.WriteString("}\n\n")
 
-		b.WriteString("server {\n")
+		b.WriteString("server {\n    server_tokens off;\n    access_log off;\n")
 		b.WriteString("    listen 443 ssl default_server;\n")
 		b.WriteString("    listen [::]:443 ssl default_server;\n")
 		b.WriteString("    server_name _;\n")
@@ -192,7 +192,7 @@ func GenerateNginxConfig(cfg Config) (string, error) {
 	if panelDomain != "" {
 		cert, key, hasSSL := certPathsForDomain(cfg.CertsDir, cfg.LetsEncryptDir, panelDomain)
 		if hasSSL {
-			b.WriteString("server {\n")
+			b.WriteString("server {\n    server_tokens off;\n    access_log off;\n")
 			b.WriteString("    listen 80;\n")
 			b.WriteString("    listen [::]:80;\n")
 			b.WriteString(fmt.Sprintf("    server_name %s;\n", panelDomain))
@@ -205,7 +205,7 @@ func GenerateNginxConfig(cfg Config) (string, error) {
 			b.WriteString("    }\n")
 			b.WriteString("}\n\n")
 
-			b.WriteString("server {\n")
+			b.WriteString("server {\n    server_tokens off;\n    access_log off;\n")
 			b.WriteString("    listen 443 ssl http2;\n")
 			b.WriteString("    listen [::]:443 ssl http2;\n")
 			b.WriteString(fmt.Sprintf("    server_name %s;\n", panelDomain))
@@ -215,7 +215,7 @@ func GenerateNginxConfig(cfg Config) (string, error) {
 			b.WriteString("    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;\n")
 			b.WriteString("    ssl_prefer_server_ciphers off;\n")
 		} else {
-			b.WriteString("server {\n")
+			b.WriteString("server {\n    server_tokens off;\n    access_log off;\n")
 			b.WriteString("    listen 80;\n")
 			b.WriteString("    listen [::]:80;\n")
 			b.WriteString(fmt.Sprintf("    server_name %s;\n", panelDomain))
@@ -245,7 +245,7 @@ func GenerateNginxConfig(cfg Config) (string, error) {
 	if subDomain != "" && subDomain != panelDomain {
 		cert, key, hasSSL := certPathsForDomain(cfg.CertsDir, cfg.LetsEncryptDir, subDomain)
 		if hasSSL {
-			b.WriteString("server {\n")
+			b.WriteString("server {\n    server_tokens off;\n    access_log off;\n")
 			b.WriteString("    listen 80;\n")
 			b.WriteString("    listen [::]:80;\n")
 			b.WriteString(fmt.Sprintf("    server_name %s;\n", subDomain))
@@ -258,7 +258,7 @@ func GenerateNginxConfig(cfg Config) (string, error) {
 			b.WriteString("    }\n")
 			b.WriteString("}\n\n")
 
-			b.WriteString("server {\n")
+			b.WriteString("server {\n    server_tokens off;\n    access_log off;\n")
 			b.WriteString("    listen 443 ssl http2;\n")
 			b.WriteString("    listen [::]:443 ssl http2;\n")
 			b.WriteString(fmt.Sprintf("    server_name %s;\n", subDomain))
@@ -268,7 +268,7 @@ func GenerateNginxConfig(cfg Config) (string, error) {
 			b.WriteString("    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;\n")
 			b.WriteString("    ssl_prefer_server_ciphers off;\n")
 		} else {
-			b.WriteString("server {\n")
+			b.WriteString("server {\n    server_tokens off;\n    access_log off;\n")
 			b.WriteString("    listen 80;\n")
 			b.WriteString("    listen [::]:80;\n")
 			b.WriteString(fmt.Sprintf("    server_name %s;\n", subDomain))

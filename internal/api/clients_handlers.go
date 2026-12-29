@@ -67,6 +67,9 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(searchQuery) == "" {
 		searchQuery = r.URL.Query().Get("search")
 	}
+	if len(searchQuery) > 128 {
+		searchQuery = searchQuery[:128]
+	}
 
 	filter := database.ClientFilter{
 		Status: r.URL.Query().Get("status"),
@@ -74,13 +77,28 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 		Sort:   r.URL.Query().Get("sort"),
 	}
 	if raw := r.URL.Query().Get("node_id"); raw != "" {
-		filter.NodeID, _ = strconv.ParseInt(raw, 10, 64)
+		parsed, parseErr := strconv.ParseInt(raw, 10, 64)
+		if parseErr != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "invalid node_id")
+			return
+		}
+		filter.NodeID = parsed
 	}
 	if raw := r.URL.Query().Get("inbound_id"); raw != "" {
-		filter.InboundID, _ = strconv.ParseInt(raw, 10, 64)
+		parsed, parseErr := strconv.ParseInt(raw, 10, 64)
+		if parseErr != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "invalid inbound_id")
+			return
+		}
+		filter.InboundID = parsed
 	}
 	if raw := r.URL.Query().Get("group_id"); raw != "" {
-		filter.GroupID, _ = strconv.ParseInt(raw, 10, 64)
+		parsed, parseErr := strconv.ParseInt(raw, 10, 64)
+		if parseErr != nil || parsed < 0 {
+			writeError(w, http.StatusBadRequest, "invalid group_id")
+			return
+		}
+		filter.GroupID = parsed
 	}
 	if admin.Role != models.RoleSuperAdmin {
 		filter.AdminID = admin.ID

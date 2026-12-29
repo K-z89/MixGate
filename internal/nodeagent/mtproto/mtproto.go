@@ -24,6 +24,7 @@ import (
 	"github.com/9seconds/mtg/v2/network"
 
 	"mixgate/internal/agenthub"
+	"mixgate/internal/netsec"
 )
 
 type InboundSettings struct {
@@ -222,7 +223,7 @@ func FetchMiddleProxyConfig(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := netsec.NewSafeHTTPClient(netsec.Options{Timeout: 5 * time.Second, DisallowCrossHostRedirects: true})
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err

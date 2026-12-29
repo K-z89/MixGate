@@ -102,6 +102,16 @@ func TestNightlyBackupScheduleAndSendDocumentPayload(t *testing.T) {
 
 	svc.SetClock(func() time.Time { return atOneAM })
 	svc.Tick(ctx)
+	mu.Lock()
+	if uploads != 0 {
+		mu.Unlock()
+		t.Fatalf("nightly backup without backup passphrase must fail closed, got %d uploads", uploads)
+	}
+	mu.Unlock()
+	if err := store.SetSetting(ctx, KeyBackupPassphrase, "nightly-backup-passphrase", true); err != nil {
+		t.Fatalf("set backup passphrase: %v", err)
+	}
+	svc.Tick(ctx)
 	svc.Tick(ctx)
 
 	mu.Lock()

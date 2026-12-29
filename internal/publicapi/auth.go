@@ -3,6 +3,7 @@ package publicapi
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -156,12 +157,26 @@ func extractKey(r *http.Request) string {
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func writeError(w http.ResponseWriter, status int, code string, msg string) {
-	writeJSON(w, status, map[string]any{"error": msg, "code": code})
+	payload := map[string]any{"error": msg, "code": code}
+	if status >= 500 {
+		requestID := w.Header().Get("X-Request-ID")
+		log.Printf("publicapi http error request_id=%s status=%d code=%s error=%s", requestID, status, code, msg)
+		if idx := strings.Index(msg, ": "); idx > 0 {
+			payload["error"] = msg[:idx]
+		}
+		if requestID != "" {
+			payload["request_id"] = requestID
+		}
+	}
+	writeJSON(w, status, payload)
 }
 
 type handlerFunc func(w http.ResponseWriter, r *http.Request, p *principal)

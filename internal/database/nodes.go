@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 )
 
 func (s *Store) CreateEnrollmentToken(ctx context.Context, tokenHash, targetType, nodeName string, expiresAt time.Time) (int64, error) {
+	_, _ = s.exec(ctx, "DELETE FROM enrollment_tokens WHERE expires_at < ?", time.Now().UTC().Format(time.RFC3339))
 	id, err := s.insertID(ctx, `
 		INSERT INTO enrollment_tokens (token_hash, target_type, node_name, expires_at, used)
 		VALUES (?, ?, ?, ?, 0)
@@ -22,31 +24,54 @@ func (s *Store) CreateEnrollmentToken(ctx context.Context, tokenHash, targetType
 	return id, nil
 }
 
-func (s *Store) GetValidEnrollmentToken(ctx context.Context, tokenHash string) (*models.EnrollmentToken, error) {
-	var tok models.EnrollmentToken
-	var expiresRaw, createdRaw string
-	var usedInt int
-	err := s.queryRow(ctx, `
-		SELECT id, token_hash, target_type, node_name, expires_at, used, created_at
-		FROM enrollment_tokens
-		WHERE token_hash = ?
-	`, tokenHash).Scan(&tok.ID, &tok.TokenHash, &tok.TargetType, &tok.NodeName, &expiresRaw, &usedInt, &createdRaw)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
+func scanEnrollmentTokenCandidates(rows *sql.Rows, tokenHash string) (*models.EnrollmentToken, error) {
+	defer rows.Close()
+	var matched *models.EnrollmentToken
+	presented := []byte(tokenHash)
+	for rows.Next() {
+		var tok models.EnrollmentToken
+		var expiresRaw, createdRaw string
+		var usedInt int
+		if err := rows.Scan(&tok.ID, &tok.TokenHash, &tok.TargetType, &tok.NodeName, &expiresRaw, &usedInt, &createdRaw); err != nil {
+			return nil, fmt.Errorf("scan enrollment token: %w", err)
 		}
-		return nil, fmt.Errorf("select enrollment token: %w", err)
+		tok.ExpiresAt = parseSQLiteTime(expiresRaw)
+		tok.CreatedAt = parseSQLiteTime(createdRaw)
+		tok.Used = usedInt == 1
+		if subtle.ConstantTimeCompare([]byte(tok.TokenHash), presented) == 1 {
+			candidate := tok
+			matched = &candidate
+		}
 	}
-	tok.ExpiresAt = parseSQLiteTime(expiresRaw)
-	tok.CreatedAt = parseSQLiteTime(createdRaw)
-	tok.Used = usedInt == 1
-	if tok.Used {
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list enrollment tokens: %w", err)
+	}
+	if matched == nil {
+		return nil, ErrNotFound
+	}
+	if matched.Used {
 		return nil, errors.New("enrollment token already used")
 	}
-	if time.Now().UTC().After(tok.ExpiresAt) {
+	if time.Now().UTC().After(matched.ExpiresAt) {
 		return nil, errors.New("enrollment token expired")
 	}
-	return &tok, nil
+	return matched, nil
+}
+
+const enrollmentTokenCandidatesQuery = `
+	SELECT id, token_hash, target_type, node_name, expires_at, used, created_at
+	FROM enrollment_tokens
+	WHERE used = 0
+	ORDER BY id DESC
+	LIMIT 1000
+`
+
+func (s *Store) GetValidEnrollmentToken(ctx context.Context, tokenHash string) (*models.EnrollmentToken, error) {
+	rows, err := s.query(ctx, enrollmentTokenCandidatesQuery)
+	if err != nil {
+		return nil, fmt.Errorf("select enrollment token: %w", err)
+	}
+	return scanEnrollmentTokenCandidates(rows, tokenHash)
 }
 
 func (s *Store) ConsumeEnrollmentToken(ctx context.Context, tokenHash string) (*models.EnrollmentToken, error) {
@@ -56,29 +81,13 @@ func (s *Store) ConsumeEnrollmentToken(ctx context.Context, tokenHash string) (*
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var tok models.EnrollmentToken
-	var expiresRaw, createdRaw string
-	var usedInt int
-	err = s.txQueryRow(ctx, tx, `
-		SELECT id, token_hash, target_type, node_name, expires_at, used, created_at
-		FROM enrollment_tokens
-		WHERE token_hash = ?
-	`, tokenHash).Scan(&tok.ID, &tok.TokenHash, &tok.TargetType, &tok.NodeName, &expiresRaw, &usedInt, &createdRaw)
+	rows, err := tx.QueryContext(ctx, TranslateQuery(s.engine, enrollmentTokenCandidatesQuery))
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		}
 		return nil, fmt.Errorf("select enrollment token: %w", err)
 	}
-	tok.ExpiresAt = parseSQLiteTime(expiresRaw)
-	tok.CreatedAt = parseSQLiteTime(createdRaw)
-	tok.Used = usedInt == 1
-
-	if tok.Used {
-		return nil, errors.New("enrollment token already used")
-	}
-	if time.Now().UTC().After(tok.ExpiresAt) {
-		return nil, errors.New("enrollment token expired")
+	tok, err := scanEnrollmentTokenCandidates(rows, tokenHash)
+	if err != nil {
+		return nil, err
 	}
 
 	res, err := s.txExec(ctx, tx, "UPDATE enrollment_tokens SET used = 1 WHERE id = ? AND used = 0", tok.ID)
@@ -93,7 +102,7 @@ func (s *Store) ConsumeEnrollmentToken(ctx context.Context, tokenHash string) (*
 		return nil, fmt.Errorf("commit token consumption: %w", err)
 	}
 	tok.Used = true
-	return &tok, nil
+	return tok, nil
 }
 
 func (s *Store) CreateNode(ctx context.Context, node *models.Node) (int64, error) {

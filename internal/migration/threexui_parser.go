@@ -2,7 +2,6 @@ package migration
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -39,8 +38,7 @@ type rawThreeXUITraffic struct {
 }
 
 func Parse3xUISQLite(ctx context.Context, dbPath string) (*ParseResult, error) {
-	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(3000)", dbPath)
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openReadOnlySQLite(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open 3x-ui sqlite: %w", err)
 	}

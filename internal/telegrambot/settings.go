@@ -31,6 +31,8 @@ const (
 	KeyBackupPassphrase = "backup_passphrase"
 	keyLastReportDate   = "tg_last_report_date"
 	keyLastBackupAt     = "tg_last_backup_at"
+	keyLastBackupSkip   = "tg_last_backup_skip_date"
+	keyLastBackupTry    = "tg_last_backup_attempt_at"
 	keyTrafficSnapshot  = "tg_traffic_snapshot"
 )
 

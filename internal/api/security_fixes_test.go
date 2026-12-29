@@ -42,6 +42,7 @@ func TestSecurityBootstrapHasNoInsecureAndVerifiesMenuChecksum(t *testing.T) {
 	_ = json.Unmarshal(tokRec.Body.Bytes(), &tokResp)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/bootstrap/node/"+tokResp.Token, nil)
+	req.RemoteAddr = "127.0.0.1:12345"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Host = "panel.example.com"
 	rec := httptest.NewRecorder()

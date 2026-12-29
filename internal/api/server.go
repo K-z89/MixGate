@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,20 +32,21 @@ import (
 )
 
 type Server struct {
-	cfg     *config.Config
-	store   *database.Store
-	authMgr *auth.Manager
-	limiter *auth.RateLimiter
-	webFS   fs.FS
-	ca      *pki.CA
-	hub     *agenthub.Hub
-	events  *events.Bus
-	hooks   *publicapi.WebhookDispatcher
-	tgBot     *telegrambot.Service
-	notifySvc *notify.Service
-	tlsMgr    *tlsmgr.Manager
-	pubAPI    *publicapi.Handler
-	botMgr    *botlauncher.Manager
+	cfg                  *config.Config
+	store                *database.Store
+	authMgr              *auth.Manager
+	limiter              *auth.RateLimiter
+	enrollLimiter        *auth.RateLimiter
+	webFS                fs.FS
+	ca                   *pki.CA
+	hub                  *agenthub.Hub
+	events               *events.Bus
+	hooks                *publicapi.WebhookDispatcher
+	tgBot                *telegrambot.Service
+	notifySvc            *notify.Service
+	tlsMgr               *tlsmgr.Manager
+	pubAPI               *publicapi.Handler
+	botMgr               *botlauncher.Manager
 	startedAt            time.Time
 	restartFn            func()
 	migCache             *migrationPreviewCache
@@ -52,6 +55,9 @@ type Server struct {
 }
 
 func NewServer(cfg *config.Config, store *database.Store, authMgr *auth.Manager, limiter *auth.RateLimiter, webFS fs.FS) *Server {
+	if authMgr != nil && store != nil {
+		authMgr.SetRevocationChecker(store)
+	}
 	dataDir := cfg.DataDir
 	if strings.TrimSpace(dataDir) == "" {
 		dataDir = os.TempDir()
@@ -64,19 +70,20 @@ func NewServer(cfg *config.Config, store *database.Store, authMgr *auth.Manager,
 	tm := tlsmgr.New(store, dataDir)
 
 	srv := &Server{
-		cfg:       cfg,
-		store:     store,
-		authMgr:   authMgr,
-		limiter:   limiter,
-		webFS:     webFS,
-		events:    bus,
-		tgBot:     tg,
-		notifySvc: ns,
-		tlsMgr:    tm,
-		botMgr:    botlauncher.NewManager(botlauncher.Options{}),
-		startedAt: time.Now().UTC(),
-		migCache:  newMigrationPreviewCache(),
-		relCache:  newReleaseCacheState(),
+		cfg:           cfg,
+		store:         store,
+		authMgr:       authMgr,
+		limiter:       limiter,
+		enrollLimiter: auth.NewRateLimiter(20, 5*time.Minute, 5*time.Minute),
+		webFS:         webFS,
+		events:        bus,
+		tgBot:         tg,
+		notifySvc:     ns,
+		tlsMgr:        tm,
+		botMgr:        botlauncher.NewManager(botlauncher.Options{}),
+		startedAt:     time.Now().UTC(),
+		migCache:      newMigrationPreviewCache(),
+		relCache:      newReleaseCacheState(),
 	}
 	srv.pubAPI = publicapi.New(publicapi.Deps{
 		Store:                store,
@@ -161,9 +168,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/version", s.handleVersion)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
-	mux.HandleFunc("POST /api/enroll", s.handleEnrollAgent)
-	mux.HandleFunc("GET /api/bootstrap/node/{token}", s.handleBootstrapNode)
-	mux.HandleFunc("GET /api/bootstrap/mixel/{token}", s.handleBootstrapMixel)
+	mux.HandleFunc("POST /api/enroll", s.enrollRateLimit(s.handleEnrollAgent))
+	mux.HandleFunc("GET /api/bootstrap/node/{token}", s.enrollRateLimit(s.handleBootstrapNode))
+	mux.HandleFunc("GET /api/bootstrap/mixel/{token}", s.enrollRateLimit(s.handleBootstrapMixel))
 
 	protected := func(h http.HandlerFunc) http.Handler {
 		return middleware.RequireAuth(
@@ -429,11 +436,61 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("/", s.handleSPA)
 
-	return middleware.SecurityHeaders(
-		middleware.StrictDomainLock(s.store,
-			middleware.DynamicPathRouter(s.store, maxBodyLimitMiddleware(mux)),
+	corsOrigins := []string{}
+	if s.cfg != nil && s.cfg.CORSOrigins != "" {
+		corsOrigins = middleware.ParseCORSAllowlist(s.cfg.CORSOrigins)
+	}
+	return middleware.RequestID(
+		middleware.Recover(
+			middleware.AccessLog(
+				middleware.SecurityHeaders(
+					middleware.CORS(corsOrigins, s.store,
+						middleware.StrictDomainLock(s.store,
+							middleware.DynamicPathRouter(s.store, maxBodyLimitMiddleware(mux)),
+						),
+					),
+				),
+			),
 		),
 	)
+}
+
+type enrollStatusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *enrollStatusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *enrollStatusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (s *Server) enrollRateLimit(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.enrollLimiter == nil {
+			next(w, r)
+			return
+		}
+		key := "enroll:" + auth.ClientIP(r)
+		if blocked, retryAfter := s.enrollLimiter.IsBlocked(key); blocked {
+			seconds := int(retryAfter.Seconds())
+			if seconds < 1 {
+				seconds = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+			writeError(w, http.StatusTooManyRequests, "too many enrollment attempts")
+			return
+		}
+		rec := &enrollStatusWriter{ResponseWriter: w, status: http.StatusOK}
+		next(rec, r)
+		if rec.status >= 400 {
+			s.enrollLimiter.RecordFailure(key)
+		}
+	}
 }
 
 func maxBodyLimitMiddleware(next http.Handler) http.Handler {
@@ -518,11 +575,31 @@ func serveAsset(w http.ResponseWriter, r *http.Request, name string, data []byte
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
+	if status >= 500 {
+		requestID := w.Header().Get(middleware.RequestIDHeader)
+		log.Printf("http error request_id=%s status=%d error=%s", requestID, status, msg)
+		clean := msg
+		if idx := strings.Index(clean, ": "); idx > 0 {
+			clean = clean[:idx]
+		}
+		if len(clean) > 160 || strings.Contains(clean, "/") || strings.Contains(clean, "\\") {
+			clean = "internal server error"
+		}
+		payload := map[string]any{"error": clean}
+		if requestID != "" {
+			payload["request_id"] = requestID
+		}
+		writeJSON(w, status, payload)
+		return
+	}
 	writeJSON(w, status, map[string]any{"error": msg})
 }
 
