@@ -649,6 +649,7 @@ func (s *Server) handleNodePanelCreateInbound(w http.ResponseWriter, r *http.Req
 		if list, lErr := client.ListInbounds(r.Context()); lErr == nil {
 			_ = s.store.UpdateNodePanelTelemetry(r.Context(), panel.ID, models.PanelStatusOnline, panel.DetectedVersion, "", panel.CPUUsage, panel.RAMUsage, panel.OnlineClients, len(list), "")
 		}
+		created.SettingsJSON = redactSettingsJSONSecrets(created.SettingsJSON)
 		writeJSON(w, http.StatusCreated, map[string]any{"inbound": created})
 		return
 	}
@@ -694,6 +695,8 @@ func (s *Server) handleNodePanelCreateInbound(w http.ResponseWriter, r *http.Req
 	if list, lErr := client.ListInbounds(r.Context()); lErr == nil {
 		_ = s.store.UpdateNodePanelTelemetry(r.Context(), panel.ID, models.PanelStatusOnline, panel.DetectedVersion, "", panel.CPUUsage, panel.RAMUsage, panel.OnlineClients, len(list), "")
 	}
+	created.Settings = redactSettingsJSONSecrets(created.Settings)
+	created.StreamSettings = redactSettingsJSONSecrets(created.StreamSettings)
 	writeJSON(w, http.StatusCreated, map[string]any{"inbound": created})
 }
 
@@ -755,6 +758,7 @@ func (s *Server) handleNodePanelUpdateInbound(w http.ResponseWriter, r *http.Req
 			writeRemoteErr(w, err)
 			return
 		}
+		updated.SettingsJSON = redactSettingsJSONSecrets(updated.SettingsJSON)
 		writeJSON(w, http.StatusOK, map[string]any{"inbound": updated})
 		return
 	}
@@ -832,6 +836,8 @@ func (s *Server) handleNodePanelUpdateInbound(w http.ResponseWriter, r *http.Req
 		writeRemoteErr(w, err)
 		return
 	}
+	updated.Settings = redactSettingsJSONSecrets(updated.Settings)
+	updated.StreamSettings = redactSettingsJSONSecrets(updated.StreamSettings)
 	writeJSON(w, http.StatusOK, map[string]any{"inbound": updated})
 }
 
@@ -1059,15 +1065,15 @@ func (s *Server) handleNodePanelCreateClient(w http.ResponseWriter, r *http.Requ
 	}
 
 	var req struct {
-		InboundID            string `json:"inbound_id"`
-		Email                string `json:"email"`
-		TrafficLimitBytes    int64  `json:"traffic_limit_bytes"`
-		ExpiryTime           string `json:"expiry_time"`
-		ExpiryTimeMs         int64  `json:"expiry_time_ms"`
-		LimitIP              int    `json:"limit_ip"`
-		Flow                 string `json:"flow"`
-		Enabled              *bool  `json:"enabled"`
-		LinkToLocalClientID  int64  `json:"link_to_local_client_id"`
+		InboundID           string `json:"inbound_id"`
+		Email               string `json:"email"`
+		TrafficLimitBytes   int64  `json:"traffic_limit_bytes"`
+		ExpiryTime          string `json:"expiry_time"`
+		ExpiryTimeMs        int64  `json:"expiry_time_ms"`
+		LimitIP             int    `json:"limit_ip"`
+		Flow                string `json:"flow"`
+		Enabled             *bool  `json:"enabled"`
+		LinkToLocalClientID int64  `json:"link_to_local_client_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid remote client payload")

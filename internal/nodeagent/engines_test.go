@@ -37,9 +37,16 @@ type mockClassicDriver struct {
 	reloaded []string
 }
 
-func (m *mockClassicDriver) ApplyFiles(_ string, files map[string][]byte) error {
-	for k, v := range files {
-		m.files[k] = v
+func (m *mockClassicDriver) ApplyFiles(files []classicvpn.RenderedFile) error {
+	for _, f := range files {
+		m.files[f.Path] = f.Content
+	}
+	return nil
+}
+
+func (m *mockClassicDriver) RemoveFiles(paths []string) error {
+	for _, path := range paths {
+		delete(m.files, path)
 	}
 	return nil
 }
@@ -268,14 +275,14 @@ func TestClassicVPNConfigGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("classicvpn Reconcile: %v", err)
 	}
-	if _, ok := drv.files["l2tp_10_chap.secrets"]; !ok {
-		t.Fatalf("expected l2tp chap-secrets file")
+	if _, ok := drv.files["/etc/ppp/chap-secrets"]; !ok {
+		t.Fatalf("expected l2tp chap-secrets at daemon path, got %v", drv.files)
 	}
-	if _, ok := drv.files["ikev2_11_swanctl.conf"]; !ok {
-		t.Fatalf("expected ikev2 swanctl.conf file")
+	if _, ok := drv.files["/etc/swanctl/conf.d/mixgate-ikev2-11.conf"]; !ok {
+		t.Fatalf("expected ikev2 swanctl conf at daemon path")
 	}
-	if _, ok := drv.files["openvpn_12.conf"]; !ok {
-		t.Fatalf("expected openvpn.conf file")
+	if _, ok := drv.files["/etc/openvpn/server/mixgate-12.conf"]; !ok {
+		t.Fatalf("expected openvpn conf at daemon path")
 	}
 
 	ovpnProfile := classicvpn.BuildOpenVPNClientProfile("203.0.113.10", 1194, ovpnSettingsObj, classicvpn.ClientConfig{Username: "alice", Password: "secretpassword"})

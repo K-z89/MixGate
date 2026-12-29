@@ -185,12 +185,24 @@ func TestV070ChronologicalOrderingAndProxyProtocolSync(t *testing.T) {
 			},
 		},
 	})
+	inb2ID, err := store.CreateInbound(ctx, &models.Inbound{
+		NodeID: node2ID, Tag: "vless-node2", Protocol: "vless", Engine: "xray", ListenPort: 8445,
+		SettingsJSON: `{"decryption":"none"}`, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("create node2 inbound: %v", err)
+	}
+	if _, err := store.UpsertClientInbound(ctx, &models.ClientInbound{
+		ClientID: c1Resp.Client.ID, InboundID: inb2ID, NodeID: node2ID, Enabled: true,
+	}); err != nil {
+		t.Fatalf("attach client to node2 inbound: %v", err)
+	}
 	hub.ProcessHeartbeat(ctx, node2ID, agenthub.HeartbeatPayload{
 		AgentVersion: "v0.7.0",
 		PeerStats: []agenthub.PeerTrafficStat{
 			{
 				ClientID:          c1Resp.Client.ID,
-				InboundID:         inbResp.Inbound.ID,
+				InboundID:         inb2ID,
 				RxBytes:           50,
 				TxBytes:           50,
 				IsDelta:           true,

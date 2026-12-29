@@ -51,10 +51,17 @@ type principal struct {
 }
 
 func (p *principal) isSuper() bool {
-	return p.admin.Role == models.RoleSuperAdmin
+	return p != nil && p.admin != nil && p.admin.Role == models.RoleSuperAdmin
+}
+
+func (p *principal) isKnownRole() bool {
+	return p != nil && p.admin != nil && (p.admin.Role == models.RoleSuperAdmin || p.admin.Role == models.RoleReseller)
 }
 
 func (p *principal) hasScope(scope string) bool {
+	if p == nil || p.key == nil || !IsValidScope(scope) {
+		return false
+	}
 	for _, s := range p.key.Scopes {
 		if s == scope {
 			return true
@@ -64,6 +71,9 @@ func (p *principal) hasScope(scope string) bool {
 }
 
 func (p *principal) allowsNode(nodeID int64) bool {
+	if !p.isKnownRole() || nodeID <= 0 {
+		return false
+	}
 	if p.isSuper() || len(p.admin.Permissions.AllowedNodes) == 0 {
 		return true
 	}
@@ -76,6 +86,9 @@ func (p *principal) allowsNode(nodeID int64) bool {
 }
 
 func (p *principal) allowsInbound(inb *models.Inbound) bool {
+	if !p.isKnownRole() || inb == nil || inb.ID <= 0 {
+		return false
+	}
 	if p.isSuper() {
 		return true
 	}
@@ -223,6 +236,16 @@ func (h *Handler) authenticate(scope string, next handlerFunc) http.HandlerFunc 
 		if admin.ExpiresAt != nil && now.After(*admin.ExpiresAt) {
 			writeError(w, http.StatusForbidden, "owner_expired", "API key owner account has expired")
 			return
+		}
+		if admin.Role != models.RoleSuperAdmin && admin.Role != models.RoleReseller {
+			writeError(w, http.StatusForbidden, "owner_role_unknown", "API key owner role is not recognized")
+			return
+		}
+		for _, keyScope := range key.Scopes {
+			if !IsValidScope(keyScope) {
+				writeError(w, http.StatusForbidden, "invalid_scope", "API key carries an unrecognized scope")
+				return
+			}
 		}
 		if ok, wait := h.limiter.allow(key.ID, key.RateLimitRPM, now); !ok {
 			secs := int(wait.Seconds())

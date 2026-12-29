@@ -101,30 +101,25 @@ func IsTrustedProxyRequest(r *http.Request) bool {
 
 func ClientIPWithTrustedProxies(r *http.Request, nets []*net.IPNet) string {
 	remote := remoteIP(r)
-	if strings.EqualFold(remote, "localhost") {
-		if forwarded := validIPString(r.Header.Get("X-Real-IP")); forwarded != "" {
-			return forwarded
-		}
-		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
-		for i := len(parts) - 1; i >= 0; i-- {
-			if forwarded := validIPString(parts[i]); forwarded != "" {
-				return forwarded
-			}
-		}
+	if !strings.EqualFold(remote, "localhost") && !IsTrustedProxyIP(net.ParseIP(remote), nets) {
 		return remote
 	}
-	remoteAddr := net.ParseIP(remote)
-	if !IsTrustedProxyIP(remoteAddr, nets) {
-		return remote
-	}
-	if forwarded := validIPString(r.Header.Get("X-Real-IP")); forwarded != "" {
+	if forwarded := validIPString(r.Header.Get("X-Real-IP")); forwarded != "" && !IsTrustedProxyIP(net.ParseIP(forwarded), nets) {
 		return forwarded
 	}
 	parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
 	for i := len(parts) - 1; i >= 0; i-- {
-		if forwarded := validIPString(parts[i]); forwarded != "" {
-			return forwarded
+		if strings.TrimSpace(parts[i]) == "" {
+			continue
 		}
+		forwarded := validIPString(parts[i])
+		if forwarded == "" {
+			return remote
+		}
+		if IsTrustedProxyIP(net.ParseIP(forwarded), nets) {
+			continue
+		}
+		return forwarded
 	}
 	return remote
 }

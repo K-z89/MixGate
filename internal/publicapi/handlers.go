@@ -301,6 +301,15 @@ func (h *Handler) handleInbounds(w http.ResponseWriter, r *http.Request, p *prin
 		if onlyEnabled && !inb.Enabled {
 			continue
 		}
+		clientCount := inb.ClientCount
+		if !p.isSuper() {
+			own, cErr := h.deps.Store.ListClients(r.Context(), database.ClientFilter{AdminID: p.admin.ID, InboundID: inb.ID})
+			if cErr != nil {
+				writeError(w, http.StatusInternalServerError, "internal_error", "failed to load inbound client count")
+				return
+			}
+			clientCount = int64(len(own))
+		}
 		out = append(out, map[string]any{
 			"id":             inb.ID,
 			"tag":            inb.Tag,
@@ -315,8 +324,8 @@ func (h *Handler) handleInbounds(w http.ResponseWriter, r *http.Request, p *prin
 			"total_bytes":    inb.TotalBytes,
 			"used_bytes":     inb.UsedBytes,
 			"expiry_time":    inb.ExpiryTime,
-			"client_count":   inb.ClientCount,
-			"active_clients": inb.ClientCount,
+			"client_count":   clientCount,
+			"active_clients": clientCount,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"inbounds": out})
@@ -324,7 +333,7 @@ func (h *Handler) handleInbounds(w http.ResponseWriter, r *http.Request, p *prin
 
 func (h *Handler) handleGroups(w http.ResponseWriter, r *http.Request, p *principal) {
 	ctx := r.Context()
-	groups, err := h.deps.Store.ListClientGroups(ctx)
+	groups, err := h.deps.Store.ListClientGroupsForAdmin(ctx, p.admin.ID, p.isSuper())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load client groups")
 		return
@@ -371,6 +380,9 @@ func parseID(r *http.Request) (int64, bool) {
 }
 
 func (h *Handler) clientInScope(ctx context.Context, p *principal, c *models.Client) bool {
+	if !p.isKnownRole() || c == nil {
+		return false
+	}
 	if p.isSuper() {
 		return true
 	}
@@ -378,13 +390,18 @@ func (h *Handler) clientInScope(ctx context.Context, p *principal, c *models.Cli
 		return false
 	}
 	attached, err := h.deps.Store.ListClientInboundsByClient(ctx, c.ID)
-	if err == nil && len(attached) > 0 {
+	if err != nil {
+		return false
+	}
+	if len(attached) > 0 {
 		for _, ci := range attached {
 			nodeID := ci.NodeID
 			if nodeID == 0 {
-				if inb, iErr := h.deps.Store.GetInboundByID(ctx, ci.InboundID); iErr == nil && inb != nil {
-					nodeID = inb.NodeID
+				inb, iErr := h.deps.Store.GetInboundByID(ctx, ci.InboundID)
+				if iErr != nil || inb == nil {
+					return false
 				}
+				nodeID = inb.NodeID
 			}
 			if !p.allowsInbound(&models.Inbound{ID: ci.InboundID, NodeID: nodeID}) {
 				return false
@@ -395,16 +412,34 @@ func (h *Handler) clientInScope(ctx context.Context, p *principal, c *models.Cli
 	if c.InboundID > 0 {
 		nodeID := c.NodeID
 		if nodeID == 0 {
-			if inb, iErr := h.deps.Store.GetInboundByID(ctx, c.InboundID); iErr == nil && inb != nil {
-				nodeID = inb.NodeID
+			inb, iErr := h.deps.Store.GetInboundByID(ctx, c.InboundID)
+			if iErr != nil || inb == nil {
+				return false
 			}
+			nodeID = inb.NodeID
 		}
 		return p.allowsInbound(&models.Inbound{ID: c.InboundID, NodeID: nodeID})
 	}
 	if c.NodeID > 0 {
 		return p.allowsNode(c.NodeID)
 	}
-	return true
+	return false
+}
+
+func checkPrincipalClientExpiry(p *principal, expiry *time.Time, onHold bool, onHoldDurationSec int64, firstConnectedAt *time.Time) error {
+	if p.isSuper() || p.admin.ExpiresAt == nil {
+		return nil
+	}
+	if onHold && firstConnectedAt == nil {
+		if onHoldDurationSec <= 0 || time.Now().UTC().Add(time.Duration(onHoldDurationSec)*time.Second).After(*p.admin.ExpiresAt) {
+			return errors.New("client expiry exceeds the reseller expiry limit")
+		}
+		return nil
+	}
+	if expiry == nil || expiry.After(*p.admin.ExpiresAt) {
+		return errors.New("client expiry exceeds the reseller expiry limit")
+	}
+	return nil
 }
 
 func (h *Handler) loadOwnedClient(w http.ResponseWriter, r *http.Request, p *principal) (*models.Client, bool) {
@@ -437,10 +472,20 @@ func (h *Handler) handleListClients(w http.ResponseWriter, r *http.Request, p *p
 	q := r.URL.Query()
 	filter := database.ClientFilter{Status: q.Get("status"), Search: q.Get("search")}
 	if raw := q.Get("node_id"); raw != "" {
-		filter.NodeID, _ = strconv.ParseInt(raw, 10, 64)
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_query", "node_id must be a positive integer")
+			return
+		}
+		filter.NodeID = v
 	}
 	if raw := q.Get("inbound_id"); raw != "" {
-		filter.InboundID, _ = strconv.ParseInt(raw, 10, 64)
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_query", "inbound_id must be a positive integer")
+			return
+		}
+		filter.InboundID = v
 	}
 	if !p.isSuper() {
 		filter.AdminID = p.admin.ID
@@ -691,7 +736,8 @@ func (h *Handler) handleCreateClient(w http.ResponseWriter, r *http.Request, p *
 	}
 	inb := inboundsList[0]
 	if req.GroupID != nil && *req.GroupID > 0 {
-		if _, err := h.deps.Store.GetClientGroupByID(ctx, *req.GroupID); err != nil {
+		group, err := h.deps.Store.GetClientGroupByID(ctx, *req.GroupID)
+		if err != nil || (!p.isSuper() && (group.AdminID == nil || *group.AdminID != p.admin.ID)) {
 			writeError(w, http.StatusBadRequest, "invalid_body", "client group not found")
 			return
 		}
@@ -717,12 +763,8 @@ func (h *Handler) handleCreateClient(w http.ResponseWriter, r *http.Request, p *
 		utc := t.UTC()
 		expiry = &utc
 	}
-	if !p.isSuper() && p.admin.ExpiresAt != nil && expiry != nil && expiry.After(*p.admin.ExpiresAt) {
-		writeError(w, http.StatusForbidden, "quota_exceeded", "client expiry exceeds the reseller expiry limit")
-		return
-	}
-	if !p.isSuper() && p.admin.ExpiresAt != nil && expiry == nil && !req.OnHold {
-		writeError(w, http.StatusForbidden, "quota_exceeded", "an expiry_time within the reseller expiry limit is required")
+	if err := checkPrincipalClientExpiry(p, expiry, req.OnHold, req.OnHoldDurationSec, nil); err != nil {
+		writeError(w, http.StatusForbidden, "quota_exceeded", err.Error())
 		return
 	}
 	if h.deps.GenerateClientConfig == nil {
@@ -913,7 +955,15 @@ func (h *Handler) handleUpdateClient(w http.ResponseWriter, r *http.Request, p *
 		}
 		c.Enabled = *req.Enabled
 	}
-	if err := h.deps.Store.UpdateClient(r.Context(), c); err != nil {
+	if err := checkPrincipalClientExpiry(p, c.ExpiryTime, c.OnHold, c.OnHoldDurationSec, c.FirstConnectedAt); err != nil {
+		writeError(w, http.StatusForbidden, "quota_exceeded", err.Error())
+		return
+	}
+	if err := h.deps.Store.UpdateClientWithQuotaCheck(r.Context(), c, !p.isSuper()); err != nil {
+		if errors.Is(err, database.ErrQuotaExceeded) {
+			writeError(w, http.StatusForbidden, "quota_exceeded", err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update client")
 		return
 	}
@@ -1012,14 +1062,26 @@ func (h *Handler) handleRenewClient(w http.ResponseWriter, r *http.Request, p *p
 		}
 		c.Enabled = true
 	}
+	if err := checkPrincipalClientExpiry(p, c.ExpiryTime, c.OnHold, c.OnHoldDurationSec, c.FirstConnectedAt); err != nil {
+		writeError(w, http.StatusForbidden, "quota_exceeded", err.Error())
+		return
+	}
 	ctx := r.Context()
 	if req.ResetTraffic {
-		if err := h.deps.Store.ResetClientTraffic(ctx, c.ID); err != nil {
+		if err := h.deps.Store.ResetClientTrafficWithQuotaCheck(ctx, c.ID, !p.isSuper()); err != nil {
+			if errors.Is(err, database.ErrQuotaExceeded) {
+				writeError(w, http.StatusForbidden, "quota_exceeded", err.Error())
+				return
+			}
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to reset traffic")
 			return
 		}
 	}
-	if err := h.deps.Store.UpdateClient(ctx, c); err != nil {
+	if err := h.deps.Store.UpdateClientWithQuotaCheck(ctx, c, !p.isSuper()); err != nil {
+		if errors.Is(err, database.ErrQuotaExceeded) {
+			writeError(w, http.StatusForbidden, "quota_exceeded", err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to renew client")
 		return
 	}
@@ -1050,7 +1112,11 @@ func (h *Handler) handleResetTraffic(w http.ResponseWriter, r *http.Request, p *
 	if !ok {
 		return
 	}
-	if err := h.deps.Store.ResetClientTraffic(r.Context(), c.ID); err != nil {
+	if err := h.deps.Store.ResetClientTrafficWithQuotaCheck(r.Context(), c.ID, !p.isSuper()); err != nil {
+		if errors.Is(err, database.ErrQuotaExceeded) {
+			writeError(w, http.StatusForbidden, "quota_exceeded", err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to reset traffic")
 		return
 	}
@@ -1071,6 +1137,12 @@ func (h *Handler) handleToggleClient(w http.ResponseWriter, r *http.Request, p *
 	next := !c.Enabled
 	if next && !h.resellerActive(w, p) {
 		return
+	}
+	if next {
+		if err := checkPrincipalClientExpiry(p, c.ExpiryTime, c.OnHold, c.OnHoldDurationSec, c.FirstConnectedAt); err != nil {
+			writeError(w, http.StatusForbidden, "quota_exceeded", err.Error())
+			return
+		}
 	}
 	if err := h.deps.Store.SetClientEnabled(r.Context(), c.ID, next); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to toggle client")

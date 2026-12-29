@@ -236,8 +236,8 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.GroupID != nil && *req.GroupID > 0 {
-		if _, err := s.store.GetClientGroupByID(r.Context(), *req.GroupID); err != nil {
-			writeError(w, http.StatusBadRequest, "client group not found")
+		if _, status, loadErr := s.loadAccessibleClientGroup(r.Context(), admin, *req.GroupID); loadErr != nil {
+			writeError(w, status, "client group not found")
 			return
 		}
 	}
@@ -279,6 +279,13 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 		}
 		utc := t.UTC()
 		expiryTime = &utc
+	}
+
+	if admin.Role != models.RoleSuperAdmin {
+		if err := checkResellerClientExpiry(admin, expiryTime, req.OnHold, req.OnHoldDurationSec, nil); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
 	}
 
 	enabled := true
@@ -397,8 +404,8 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		if *req.GroupID <= 0 {
 			existing.GroupID = nil
 		} else {
-			if _, err := s.store.GetClientGroupByID(r.Context(), *req.GroupID); err != nil {
-				writeError(w, http.StatusBadRequest, "client group not found")
+			if _, status, loadErr := s.loadAccessibleClientGroup(r.Context(), admin, *req.GroupID); loadErr != nil {
+				writeError(w, status, "client group not found")
 				return
 			}
 			v := *req.GroupID
@@ -523,7 +530,11 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.store.UpdateClient(r.Context(), existing); err != nil {
+	if err := s.store.UpdateClientWithQuotaCheck(r.Context(), existing, admin.Role != models.RoleSuperAdmin); err != nil {
+		if errors.Is(err, database.ErrQuotaExceeded) {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to update client")
 		return
 	}
@@ -561,7 +572,11 @@ func (s *Server) handleResetClientTraffic(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusForbidden, "permission denied")
 		return
 	}
-	if err := s.store.ResetClientTraffic(r.Context(), id); err != nil {
+	if err := s.store.ResetClientTrafficWithQuotaCheck(r.Context(), id, admin.Role != models.RoleSuperAdmin); err != nil {
+		if errors.Is(err, database.ErrQuotaExceeded) {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to reset traffic")
 		return
 	}
@@ -598,6 +613,10 @@ func (s *Server) handleToggleClient(w http.ResponseWriter, r *http.Request) {
 	nextEnabled := !existing.Enabled
 	if nextEnabled && admin.Role != models.RoleSuperAdmin {
 		if err := checkResellerTrafficAndExpiry(admin); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		if err := checkResellerClientExpiry(admin, existing.ExpiryTime, existing.OnHold, existing.OnHoldDurationSec, existing.FirstConnectedAt); err != nil {
 			writeError(w, http.StatusForbidden, err.Error())
 			return
 		}
@@ -915,6 +934,22 @@ func (s *Server) checkResellerCanCreateClient(r *http.Request, admin *models.Adm
 		if !found {
 			return errors.New("reseller is not permitted on this inbound")
 		}
+	}
+	return nil
+}
+
+func checkResellerClientExpiry(admin *models.Admin, expiry *time.Time, onHold bool, onHoldDurationSec int64, firstConnectedAt *time.Time) error {
+	if admin == nil || admin.Role == models.RoleSuperAdmin || admin.ExpiresAt == nil {
+		return nil
+	}
+	if onHold && firstConnectedAt == nil {
+		if onHoldDurationSec <= 0 || time.Now().UTC().Add(time.Duration(onHoldDurationSec)*time.Second).After(*admin.ExpiresAt) {
+			return errors.New("client expiry exceeds the reseller expiry limit")
+		}
+		return nil
+	}
+	if expiry == nil || expiry.After(*admin.ExpiresAt) {
+		return errors.New("client expiry exceeds the reseller expiry limit")
 	}
 	return nil
 }

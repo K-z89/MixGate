@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from database import configs_pool, orders, save_all, users, TEHRAN_TZ, now_tehran_iso
+from wallet_store import get_wallet_store
 from db_storage import DATA_DIR, DB_FILES, save_json
 
 logger = logging.getLogger(__name__)
@@ -409,6 +410,12 @@ def get_user(user_id: int, username: str = None) -> dict:
         schedule_file_save('users', delay=2.0)
         logger.debug(f"💾 user changes {user_id} saved")
     
+    try:
+        _stored_balance = get_wallet_store().get_balance(user_id, seed_balance=int(user.get('balance') or 0))
+        if _stored_balance is not None:
+            user['balance'] = int(_stored_balance)
+    except Exception as _wallet_err:
+        logger.error(f"Wallet balance sync failed for {user_id}: {_wallet_err}")
     return user
 
 
@@ -1006,6 +1013,9 @@ def resolve_category_package_discount(
 
 def update_user(user_id: int, key: str, value):
     """بروزرسانی یک فیلد از کاربر"""
+    if key == 'balance':
+        set_balance(user_id, int(value or 0))
+        return
     uid = str(user_id)
     if uid in users:
         old_value = users[uid].get(key)
@@ -1043,6 +1053,14 @@ def get_locked_balance_details(
     """
     user = users.get(str(user_id))
     total_balance = max(0, int((user or {}).get("balance") or 0))
+    try:
+        _stored = get_wallet_store().get_balance(user_id, seed_balance=total_balance)
+        if _stored is not None:
+            total_balance = max(0, int(_stored))
+            if user is not None:
+                user["balance"] = int(_stored)
+    except Exception:
+        pass
     if total_balance <= 0:
         return 0, []
 
@@ -1099,43 +1117,96 @@ def get_available_balance(
     """موجودی قابل استفاده (قابل خرج) کاربر = کل موجودی منهای موجودی قفل‌شده."""
     user = users.get(str(user_id))
     total_balance = max(0, int((user or {}).get("balance") or 0))
+    try:
+        _stored = get_wallet_store().get_balance(user_id, seed_balance=total_balance)
+        if _stored is not None:
+            total_balance = max(0, int(_stored))
+            if user is not None:
+                user["balance"] = int(_stored)
+    except Exception:
+        pass
     locked, _ = get_locked_balance_details(user_id, exclude_order_id=exclude_order_id)
     return max(0, total_balance - locked)
 
 
-def add_balance(user_id: int, amount: int) -> int:
-    """افزایش موجودی کاربر"""
+def _mirror_balance(user_id: int, balance: int) -> int:
     user = get_user(user_id)
-    old_balance = user.get('balance', 0)
-    user['balance'] = old_balance + amount
+    user['balance'] = int(balance)
     user['updated_at'] = now_tehran_iso()
     schedule_file_save('users', delay=0.5)
-    logger.info(f"💰 user {user_id}: {old_balance} + {amount} = {user['balance']}")
-    return user['balance']
+    return int(balance)
+
+
+def add_balance(user_id: int, amount: int, reason: str = "credit", ref_key=None) -> int:
+    """افزایش موجودی کاربر به‌صورت اتمیک"""
+    user = get_user(user_id)
+    seed = int(user.get('balance') or 0)
+    balance, applied = get_wallet_store().credit(
+        user_id, int(amount), reason=reason, ref_key=ref_key, seed_balance=seed
+    )
+    logger.info(f"💰 user {user_id}: +{amount} = {balance} (applied={applied})")
+    return _mirror_balance(user_id, balance)
+
+
+def debit_balance(user_id: int, amount: int, reason: str = "debit", ref_key=None, locked_balance: int = 0):
+    """کسر اتمیک موجودی؛ در صورت کمبود None برمی‌گرداند"""
+    user = get_user(user_id)
+    seed = int(user.get('balance') or 0)
+    balance = get_wallet_store().debit(
+        user_id,
+        int(amount),
+        reason=reason,
+        ref_key=ref_key,
+        seed_balance=seed,
+        locked_balance=int(locked_balance or 0),
+    )
+    if balance is None:
+        return None
+    logger.info(f"💰 user {user_id}: -{amount} = {balance}")
+    return _mirror_balance(user_id, balance)
+
+
+def refund_balance(user_id: int, amount: int, debit_ref_key: str, reason: str = "refund") -> int:
+    """بازگرداندن اتمیک و یک‌باره مبلغ کسرشده"""
+    user = get_user(user_id)
+    seed = int(user.get('balance') or 0)
+    balance, applied = get_wallet_store().refund_debit(
+        user_id, int(amount), str(debit_ref_key), reason=reason, seed_balance=seed
+    )
+    logger.info(f"💰 user {user_id}: refund +{amount} = {balance} (applied={applied})")
+    return _mirror_balance(user_id, balance)
+
+
+def set_balance(user_id: int, balance: int, reason: str = "set_balance") -> int:
+    """تنظیم اتمیک موجودی توسط ادمین یا بازیابی"""
+    get_user(user_id)
+    result = get_wallet_store().set_balance(user_id, int(balance), reason=reason)
+    return _mirror_balance(user_id, result)
+
+
+def fresh_balance(user_id: int) -> int:
+    """خواندن تازه‌ترین موجودی از فروشگاه تراکنشی"""
+    user = get_user(user_id)
+    return int(user.get('balance') or 0)
 
 
 def reduce_balance(user_id: int, amount: int) -> int:
     """کاهش موجودی کاربر (بررسی میشود که موجودی کافی باشد)"""
     user = get_user(user_id)
-    old_balance = user['balance']
-    
-    if amount > old_balance:
-        amount = old_balance  # نمیتوان بیشتر از موجودی کم کرد
-    
-    user['balance'] -= amount
-    logger.info(f"user balance decreased {user_id}: {old_balance} - {amount} = {user['balance']}")
-    schedule_save(0.5)
-    return user['balance']
+    seed = int(user.get('balance') or 0)
+    balance = get_wallet_store().debit_up_to(
+        user_id, int(amount), reason="admin_reduce", seed_balance=seed
+    )
+    logger.info(f"user balance decreased {user_id}: {seed} - {amount} = {balance}")
+    return _mirror_balance(user_id, balance)
 
 
 def reset_balance(user_id: int) -> int:
     """صفر کردن کامل موجودی کاربر"""
-    user = get_user(user_id)
-    old_balance = user['balance']
-    user['balance'] = 0
-    logger.info(f"user balance reached zero {user_id}: {old_balance} -> 0")
-    schedule_save(0.5)
-    return 0
+    get_user(user_id)
+    balance = get_wallet_store().set_balance(user_id, 0, reason="admin_reset")
+    logger.info(f"user balance reached zero {user_id}: -> 0")
+    return _mirror_balance(user_id, balance)
 
 
 def calculate_price(volume: int, days: int, user_id: int = None) -> int:

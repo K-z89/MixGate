@@ -74,7 +74,15 @@ func scanAPIKey(scanner rowScanner) (*models.APIKey, error) {
 		}
 		return nil, fmt.Errorf("scan api key: %w", err)
 	}
-	k.Scopes = unmarshalStringList(scopesRaw)
+	if scopesRaw == "" {
+		return nil, fmt.Errorf("parse api key scopes: empty scopes")
+	}
+	if err := json.Unmarshal([]byte(scopesRaw), &k.Scopes); err != nil {
+		return nil, fmt.Errorf("parse api key scopes: %w", err)
+	}
+	if k.Scopes == nil {
+		k.Scopes = []string{}
+	}
 	k.Enabled = enabled == 1
 	k.LastUsedAt = optionalTime(lastUsed)
 	k.ExpiresAt = optionalTime(expires)

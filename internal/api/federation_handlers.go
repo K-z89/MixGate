@@ -48,6 +48,9 @@ func isValidPermissionLevel(level string) bool {
 }
 
 func fedKeyAllowsNode(k *models.FederationKey, nodeID int64) bool {
+	if k == nil || nodeID <= 0 {
+		return false
+	}
 	if len(k.AllowedNodeIDs) == 0 {
 		return true
 	}
@@ -57,6 +60,30 @@ func fedKeyAllowsNode(k *models.FederationKey, nodeID int64) bool {
 		}
 	}
 	return false
+}
+
+func (s *Server) fedKeyAllowsClient(ctx context.Context, k *models.FederationKey, client *models.Client) bool {
+	if k == nil || client == nil || !fedKeyAllowsNode(k, client.NodeID) {
+		return false
+	}
+	attached, err := s.store.ListClientInboundsByClient(ctx, client.ID)
+	if err != nil {
+		return false
+	}
+	for _, ci := range attached {
+		nodeID := ci.NodeID
+		if nodeID == 0 {
+			inb, iErr := s.store.GetInboundByID(ctx, ci.InboundID)
+			if iErr != nil || inb == nil {
+				return false
+			}
+			nodeID = inb.NodeID
+		}
+		if !fedKeyAllowsNode(k, nodeID) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) requireFederationKey(minPerm string, next http.HandlerFunc) http.Handler {
@@ -367,9 +394,10 @@ func (s *Server) handleFedListInbounds(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filtered := make([]models.Inbound, 0, len(list))
-	for _, inb := range list {
-		if fedKeyAllowsNode(fedKey, inb.NodeID) {
-			filtered = append(filtered, inb)
+	for i := range list {
+		if fedKeyAllowsNode(fedKey, list[i].NodeID) {
+			redactInboundSecrets(&list[i])
+			filtered = append(filtered, list[i])
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"inbounds": filtered})
@@ -482,6 +510,7 @@ func (s *Server) handleFedCreateInbound(w http.ResponseWriter, r *http.Request) 
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), created.NodeID)
 	}
+	redactInboundSecrets(created)
 	writeJSON(w, http.StatusCreated, map[string]any{"inbound": created})
 }
 
@@ -557,6 +586,7 @@ func (s *Server) handleFedUpdateInbound(w http.ResponseWriter, r *http.Request) 
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), updated.NodeID)
 	}
+	redactInboundSecrets(updated)
 	writeJSON(w, http.StatusOK, map[string]any{"inbound": updated})
 }
 
@@ -597,6 +627,7 @@ func (s *Server) handleFedToggleInbound(w http.ResponseWriter, r *http.Request) 
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), updated.NodeID)
 	}
+	redactInboundSecrets(updated)
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": updated.Enabled, "inbound": updated})
 }
 
@@ -646,9 +677,9 @@ func (s *Server) handleFedListClients(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filtered := make([]models.Client, 0, len(clients))
-	for _, c := range clients {
-		if fedKeyAllowsNode(fedKey, c.NodeID) {
-			filtered = append(filtered, c)
+	for i := range clients {
+		if s.fedKeyAllowsClient(r.Context(), fedKey, &clients[i]) {
+			filtered = append(filtered, clients[i])
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"clients": filtered})
@@ -698,6 +729,20 @@ func (s *Server) handleFedCreateClient(w http.ResponseWriter, r *http.Request) {
 	if !fedKeyAllowsNode(fedKey, inb.NodeID) {
 		writeError(w, http.StatusForbidden, "federation key is not authorized for target node")
 		return
+	}
+	for _, extraID := range req.InboundIDs {
+		if extraID == req.InboundID {
+			continue
+		}
+		extraInb, extraErr := s.store.GetInboundByID(r.Context(), extraID)
+		if extraErr != nil {
+			writeError(w, http.StatusNotFound, "inbound not found")
+			return
+		}
+		if !fedKeyAllowsNode(fedKey, extraInb.NodeID) {
+			writeError(w, http.StatusForbidden, "federation key is not authorized for target node")
+			return
+		}
 	}
 
 	ownerID, err := s.findDefaultOwnerAdminID(r.Context())
@@ -789,7 +834,7 @@ func (s *Server) handleFedUpdateClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load client")
 		return
 	}
-	if !fedKeyAllowsNode(fedKey, existing.NodeID) {
+	if !s.fedKeyAllowsClient(r.Context(), fedKey, existing) {
 		writeError(w, http.StatusForbidden, "federation key is not authorized for this client")
 		return
 	}
@@ -798,6 +843,17 @@ func (s *Server) handleFedUpdateClient(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid update payload")
 		return
+	}
+	for _, targetID := range req.InboundIDs {
+		targetInb, targetErr := s.store.GetInboundByID(r.Context(), targetID)
+		if targetErr != nil {
+			writeError(w, http.StatusNotFound, "inbound not found")
+			return
+		}
+		if !fedKeyAllowsNode(fedKey, targetInb.NodeID) {
+			writeError(w, http.StatusForbidden, "federation key is not authorized for target node")
+			return
+		}
 	}
 	if strings.TrimSpace(req.EmailOrName) != "" {
 		existing.EmailOrName = strings.TrimSpace(req.EmailOrName)
@@ -867,7 +923,7 @@ func (s *Server) handleFedToggleClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load client")
 		return
 	}
-	if !fedKeyAllowsNode(fedKey, existing.NodeID) {
+	if !s.fedKeyAllowsClient(r.Context(), fedKey, existing) {
 		writeError(w, http.StatusForbidden, "federation key is not authorized for this client")
 		return
 	}
@@ -902,7 +958,7 @@ func (s *Server) handleFedResetClientTraffic(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "failed to load client")
 		return
 	}
-	if !fedKeyAllowsNode(fedKey, existing.NodeID) {
+	if !s.fedKeyAllowsClient(r.Context(), fedKey, existing) {
 		writeError(w, http.StatusForbidden, "federation key is not authorized for this client")
 		return
 	}
@@ -936,7 +992,7 @@ func (s *Server) handleFedDeleteClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load client")
 		return
 	}
-	if !fedKeyAllowsNode(fedKey, existing.NodeID) {
+	if !s.fedKeyAllowsClient(r.Context(), fedKey, existing) {
 		writeError(w, http.StatusForbidden, "federation key is not authorized for this client")
 		return
 	}
@@ -970,7 +1026,7 @@ func (s *Server) handleFedExportClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load client")
 		return
 	}
-	if !fedKeyAllowsNode(fedKey, client.NodeID) {
+	if !s.fedKeyAllowsClient(r.Context(), fedKey, client) {
 		writeError(w, http.StatusForbidden, "federation key is not authorized for this client")
 		return
 	}

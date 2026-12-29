@@ -89,7 +89,9 @@ from user_manager import (
     add_balance,
     reduce_balance,
     reset_balance,
+    fresh_balance,
 )
+from wallet_store import get_wallet_store
 from core.state_stores import (
     USER_INBOUND_SELECTION,
 )
@@ -1073,7 +1075,7 @@ async def admin_test_panel(callback: CallbackQuery):
         for name, url in http_targets:
             try:
                 start = time.time()
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=5), ssl=True) as resp:
                     elapsed = int((time.time() - start) * 1000)
                     ping_results[f'🌐 {name}'] = f'{elapsed}ms'
             except Exception:
@@ -1796,7 +1798,7 @@ async def sync_deleted_configs(batch_size: int = 20, max_retries: int = 3):
                 }
         for uid, balance in user_balances.items():
             if uid in users:
-                users[uid]['balance'] = balance
+                users[uid]['balance'] = fresh_balance(int(uid))
                 if uid in user_coupons:
                     users[uid]['coupon_code'] = user_coupons[uid]['coupon_code']
                     users[uid]['coupon_discount'] = user_coupons[uid]['coupon_discount']
@@ -1938,7 +1940,7 @@ async def sync_user_configs(user_id: int) -> dict:
 
     # ─── 5. بازگرداندن موجودی و کوپن ───
     if user_balance is not None and uid_str in users:
-        users[uid_str]['balance'] = user_balance
+        users[uid_str]['balance'] = fresh_balance(user_id)
         if user_coupon:
             users[uid_str]['coupon_code'] = user_coupon['coupon_code']
             users[uid_str]['coupon_discount'] = user_coupon['coupon_discount']
@@ -2394,6 +2396,11 @@ async def restore_from_backup(backup_file: str, restore_panel: bool = False) -> 
         backup_referrals = data.get('referrals', {})
         referrals.clear()
         referrals.update(backup_referrals)
+        try:
+            get_wallet_store().replace_balances(users)
+            get_wallet_store().sync_legacy(users, orders, referrals)
+        except Exception as wallet_err:
+            logger.error(f"Wallet store restore sync failed: {wallet_err}", exc_info=True)
         logger.info(f"✅ {len(backup_referrals)} referral restored")
         logger.info('📦 Restoring configs and settings...')
         backup_configs = data.get('configs', {})

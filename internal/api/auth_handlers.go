@@ -275,6 +275,10 @@ func (s *Server) handleTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
+	if admin.TOTPEnabled {
+		writeError(w, http.StatusConflict, "two-factor authentication is already enabled; disable it with a verified code before re-enrolling")
+		return
+	}
 
 	secret, err := auth.GenerateTOTPSecret()
 	if err != nil {

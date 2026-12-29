@@ -432,6 +432,7 @@ CREATE TABLE IF NOT EXISTS inbound_hosts (
 
 CREATE TABLE IF NOT EXISTS client_groups (
     id BIGSERIAL PRIMARY KEY,
+    admin_id BIGINT NULL,
     name TEXT NOT NULL UNIQUE,
     color TEXT NOT NULL DEFAULT '#10b981',
     description TEXT NOT NULL DEFAULT '',

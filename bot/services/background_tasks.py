@@ -54,6 +54,7 @@ from database import (
     now_tehran_iso,
 )
 from user_manager import get_user
+from wallet_store import get_wallet_store
 from core.save_scheduler import schedule_save
 from core.state_stores import (
     user_states,
@@ -294,6 +295,21 @@ def _is_iso_older_than(ts: Any, cutoff_dt: datetime) -> bool:
 def optimize_storage(save: bool = True) -> int:
     """بهینه‌سازی فضای ذخیره‌سازی با پاکسازی رکوردهای قدیمی دیتابیس"""
     cleaned = 0
+    try:
+        _max_order_id = 0
+        for _oid_key, _order in list(orders.items()):
+            try:
+                _max_order_id = max(_max_order_id, int(_oid_key))
+            except (TypeError, ValueError):
+                pass
+            if isinstance(_order, dict) and _order.get('order_id') is not None:
+                try:
+                    _max_order_id = max(_max_order_id, int(_order.get('order_id')))
+                except (TypeError, ValueError):
+                    pass
+        get_wallet_store().seed_order_sequence(_max_order_id)
+    except Exception as wallet_err:
+        logger.error(f"Order sequence seed before cleanup failed: {wallet_err}")
     cutoff_date = now_tehran() - timedelta(days=30)
     old_rejected = []
     for oid, order in list(orders.items()):

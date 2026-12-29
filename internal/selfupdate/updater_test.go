@@ -238,7 +238,7 @@ func TestApplyUpdateMasterRelayFirstAndStallRetry(t *testing.T) {
 	}
 }
 
-func TestApplyUpdateNonRootStagesOutsideExeDirAndInvokesHelper(t *testing.T) {
+func TestApplyUpdateNonRootInvokesHelperWithTagOnly(t *testing.T) {
 	payload := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("mixgate-v0.9.5-elf-payload")...)
 	sumBytes := sha256.Sum256(payload)
 	validSHA := hex.EncodeToString(sumBytes[:])
@@ -262,8 +262,6 @@ func TestApplyUpdateNonRootStagesOutsideExeDirAndInvokesHelper(t *testing.T) {
 
 	var capturedName string
 	var capturedArgs []string
-	var stagedExistsDuringHelper bool
-	var stagedDirMatches bool
 
 	err := ApplyUpdate(context.Background(), UpdateOptions{
 		BinaryName:     "mixgate-master",
@@ -278,16 +276,6 @@ func TestApplyUpdateNonRootStagesOutsideExeDirAndInvokesHelper(t *testing.T) {
 		ExecCommand: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			capturedName = name
 			capturedArgs = append([]string(nil), args...)
-			if len(args) == 3 {
-				stagedPath := args[2]
-				if filepath.Dir(stagedPath) == stagingDir {
-					stagedDirMatches = true
-				}
-				if data, readErr := os.ReadFile(stagedPath); readErr == nil && string(data) == string(payload) {
-					stagedExistsDuringHelper = true
-				}
-				_ = os.Remove(stagedPath)
-			}
 			return []byte("ok"), nil
 		},
 	})
@@ -301,8 +289,8 @@ func TestApplyUpdateNonRootStagesOutsideExeDirAndInvokesHelper(t *testing.T) {
 	if len(capturedArgs) != 3 || capturedArgs[0] != "-n" || capturedArgs[1] != DefaultApplyHelperPath {
 		t.Fatalf("unexpected helper args: %v", capturedArgs)
 	}
-	if !stagedDirMatches || !stagedExistsDuringHelper {
-		t.Fatalf("expected staged binary to reside in %s with verified payload during helper call, got args=%v", stagingDir, capturedArgs)
+	if capturedArgs[2] != "v0.9.5" {
+		t.Fatalf("privileged helper must receive only the release tag, got args=%v", capturedArgs)
 	}
 
 	entries, err := os.ReadDir(exeDir)
@@ -313,7 +301,7 @@ func TestApplyUpdateNonRootStagesOutsideExeDirAndInvokesHelper(t *testing.T) {
 		t.Fatalf("expected no temp files created in exeDir, found: %v", entries)
 	}
 
-	var failedStagedPath string
+	var failedHelperArg string
 	err = ApplyUpdate(context.Background(), UpdateOptions{
 		BinaryName:     "mixgate-master",
 		TargetVersion:  "v0.9.5",
@@ -326,7 +314,7 @@ func TestApplyUpdateNonRootStagesOutsideExeDirAndInvokesHelper(t *testing.T) {
 		IsNonRoot:      func() bool { return true },
 		ExecCommand: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			if len(args) == 3 {
-				failedStagedPath = args[2]
+				failedHelperArg = args[2]
 			}
 			return []byte("sudo: a password is required"), fmt.Errorf("exit status 1")
 		},
@@ -334,9 +322,7 @@ func TestApplyUpdateNonRootStagesOutsideExeDirAndInvokesHelper(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "privileged apply helper") {
 		t.Fatalf("expected privileged helper error, got: %v", err)
 	}
-	if failedStagedPath != "" {
-		if _, statErr := os.Stat(failedStagedPath); !os.IsNotExist(statErr) {
-			t.Fatalf("expected staged binary to be cleaned up after helper failure: %s", failedStagedPath)
-		}
+	if failedHelperArg != "v0.9.5" {
+		t.Fatalf("privileged helper must receive only the release tag on failure path, got %q", failedHelperArg)
 	}
 }

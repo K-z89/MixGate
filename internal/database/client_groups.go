@@ -132,6 +132,8 @@ func ExtractClientInboundFields(cfgJSON string) ExtractedInboundFields {
 	return out
 }
 
+var ErrGroupHasClients = errors.New("client group still has active clients")
+
 func (s *Store) CreateClientGroup(ctx context.Context, g *models.ClientGroup) (int64, error) {
 	ids := g.DefaultInboundIDs
 	if ids == nil {
@@ -142,10 +144,14 @@ func (s *Store) CreateClientGroup(ctx context.Context, g *models.ClientGroup) (i
 	if color == "" {
 		color = "#10b981"
 	}
+	var adminVal any
+	if g.AdminID != nil && *g.AdminID > 0 {
+		adminVal = *g.AdminID
+	}
 	id, err := s.insertID(ctx, `
-		INSERT INTO client_groups (name, color, description, default_inbound_ids_json)
-		VALUES (?, ?, ?, ?)
-	`, strings.TrimSpace(g.Name), color, strings.TrimSpace(g.Description), string(rawIDs))
+		INSERT INTO client_groups (admin_id, name, color, description, default_inbound_ids_json)
+		VALUES (?, ?, ?, ?, ?)
+	`, adminVal, strings.TrimSpace(g.Name), color, strings.TrimSpace(g.Description), string(rawIDs))
 	if err != nil {
 		return 0, fmt.Errorf("insert client group: %w", err)
 	}
@@ -163,7 +169,17 @@ func (s *Store) GetClientGroupByName(ctx context.Context, name string) (*models.
 }
 
 func (s *Store) ListClientGroups(ctx context.Context) ([]models.ClientGroup, error) {
-	rows, err := s.query(ctx, clientGroupSelectQuery+" ORDER BY g.created_at ASC, g.id ASC")
+	return s.ListClientGroupsForAdmin(ctx, 0, true)
+}
+
+func (s *Store) ListClientGroupsForAdmin(ctx context.Context, adminID int64, superAdmin bool) ([]models.ClientGroup, error) {
+	query := clientGroupSelectQuery
+	var args []any
+	if !superAdmin {
+		query = clientGroupScopedSelectQuery + " WHERE g.admin_id = ?"
+		args = append(args, adminID)
+	}
+	rows, err := s.query(ctx, query+" ORDER BY g.created_at ASC, g.id ASC", args...)
 	if err != nil {
 		return nil, fmt.Errorf("list client groups: %w", err)
 	}
@@ -205,6 +221,13 @@ func (s *Store) UpdateClientGroup(ctx context.Context, g *models.ClientGroup) er
 }
 
 func (s *Store) DeleteClientGroup(ctx context.Context, id int64) error {
+	var active int64
+	if err := s.queryRow(ctx, "SELECT COUNT(1) FROM clients WHERE group_id = ? AND deleted_at IS NULL", id).Scan(&active); err != nil {
+		return fmt.Errorf("count client group clients: %w", err)
+	}
+	if active > 0 {
+		return ErrGroupHasClients
+	}
 	res, err := s.exec(ctx, "DELETE FROM client_groups WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete client group: %w", err)
@@ -218,24 +241,38 @@ func (s *Store) DeleteClientGroup(ctx context.Context, id int64) error {
 
 const clientGroupSelectQuery = `
 	SELECT
-		g.id, g.name, g.color, g.description, g.default_inbound_ids_json, g.created_at,
+		g.id, g.admin_id, g.name, g.color, g.description, g.default_inbound_ids_json, g.created_at,
 		(SELECT COUNT(1) FROM clients c WHERE c.group_id = g.id AND c.deleted_at IS NULL) AS client_count
+	FROM client_groups g
+`
+
+const clientGroupScopedSelectQuery = `
+	SELECT
+		g.id, g.admin_id, g.name, g.color, g.description, g.default_inbound_ids_json, g.created_at,
+		(SELECT COUNT(1) FROM clients c WHERE c.group_id = g.id AND c.deleted_at IS NULL AND c.admin_id = g.admin_id) AS client_count
 	FROM client_groups g
 `
 
 func scanClientGroup(scanner rowScanner) (*models.ClientGroup, error) {
 	var g models.ClientGroup
+	var adminID sql.NullInt64
 	var defaultJSON, createdRaw string
-	err := scanner.Scan(&g.ID, &g.Name, &g.Color, &g.Description, &defaultJSON, &createdRaw, &g.ClientCount)
+	err := scanner.Scan(&g.ID, &adminID, &g.Name, &g.Color, &g.Description, &defaultJSON, &createdRaw, &g.ClientCount)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, fmt.Errorf("scan client group: %w", err)
 	}
+	if adminID.Valid {
+		v := adminID.Int64
+		g.AdminID = &v
+	}
 	g.CreatedAt = parseSQLiteTime(createdRaw)
 	if defaultJSON != "" {
-		_ = json.Unmarshal([]byte(defaultJSON), &g.DefaultInboundIDs)
+		if err := json.Unmarshal([]byte(defaultJSON), &g.DefaultInboundIDs); err != nil {
+			return nil, fmt.Errorf("parse client group default inbounds: %w", err)
+		}
 	}
 	if g.DefaultInboundIDs == nil {
 		g.DefaultInboundIDs = []int64{}
@@ -584,6 +621,10 @@ func (s *Store) ApplyClientInboundDeltaTelemetry(
 
 	if deltaBytes > 0 {
 		_, _ = s.exec(ctx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID)
+		if s.enforceResellerTrafficCap(ctx, c.AdminID) && enabled {
+			autoDisabled = true
+			disableReason = "quota_reached"
+		}
 	}
 	return deltaBytes, autoDisabled, disableReason, clientName, nil
 }
@@ -719,6 +760,10 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 
 	if deltaBytes > 0 {
 		_, _ = s.exec(ctx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID)
+		if s.enforceResellerTrafficCap(ctx, c.AdminID) && enabled {
+			autoDisabled = true
+			disableReason = "quota_reached"
+		}
 	}
 	return deltaBytes, autoDisabled, disableReason, clientName, nil
 }

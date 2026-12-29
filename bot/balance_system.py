@@ -26,6 +26,8 @@ from utils.guards import admin_only
 from utils.helpers import safe_answer
 from utils.payment_guard import order_guard, payment_guard, PaymentInProgressError
 from services.panel_api import get_category_panel_type, get_category_wg_config_file
+from wallet_store import get_wallet_store, receipt_keys_for_order
+import uuid
 
 
 def _cancel_balance_sms_reservation_safe(order_id: int) -> None:
@@ -613,11 +615,21 @@ def create_balance_order(
     orders = _main.orders
     now = now_tehran()
 
-    max_id = max(
-        [o.get('order_id', 0) for o in orders.values() if isinstance(o, dict)],
-        default=0
-    )
-    order_id = max_id + 1
+    if hasattr(_main, 'get_next_order_id'):
+        order_id = _main.get_next_order_id()
+    else:
+        _max_id = 0
+        for _key, _value in list(orders.items()):
+            try:
+                _max_id = max(_max_id, int(_key))
+            except (TypeError, ValueError):
+                pass
+            if isinstance(_value, dict) and _value.get('order_id') is not None:
+                try:
+                    _max_id = max(_max_id, int(_value.get('order_id')))
+                except (TypeError, ValueError):
+                    pass
+        order_id = get_wallet_store().allocate_order_id(_max_id)
 
     base_price = amount
     payable_amount = amount
@@ -1728,19 +1740,6 @@ async def _fulfill_balance_order_impl(
             }
 
     try:
-        _main.update_order(
-            order_id,
-            status='approved',
-            delivery_status='delivered',
-            approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
-            payment_method=payment_method,
-            payment_verified=True,
-        )
-        if approved_by != "sms_auto":
-            _cancel_balance_sms_reservation_safe(order_id)
-
-        new_balance = _main.add_balance(user_id, amount)
-
         topup_bonus = 0
         if not order.get('is_shortage_topup'):
             try:
@@ -1751,13 +1750,40 @@ async def _fulfill_balance_order_impl(
                     pct = max(0, min(50, int(tb.get("bonus_percent") or 0)))
                     if pct > 0 and amount >= min_amt:
                         topup_bonus = (amount * pct) // 100
-                        if topup_bonus > 0:
-                            new_balance = _main.add_balance(user_id, topup_bonus)
-                            _main.update_order(order_id, topup_bonus=topup_bonus)
             except Exception as tb_err:
+                topup_bonus = 0
                 logger_inst = getattr(_main, 'logger', None)
                 if logger_inst:
                     logger_inst.warning(f"Wallet top-up bonus error for #{order_id}: {tb_err}")
+
+        _seed_balance = int(_main.get_user(user_id).get('balance') or 0)
+        new_balance, _credited = get_wallet_store().claim_and_credit(
+            order_id,
+            str(order.get('status') or ''),
+            ('pending_balance_charge', 'pending', 'awaiting_payment'),
+            'approved',
+            user_id,
+            int(amount) + int(topup_bonus),
+            processed_by=approved_by,
+            receipt_keys=receipt_keys_for_order(order),
+            reason='balance_topup',
+            seed_balance=_seed_balance,
+            ref_key=f'balance-topup:{order_id}',
+        )
+        if not _credited:
+            return False, "already_processed_or_duplicate_receipt"
+        _main.get_user(user_id)['balance'] = int(new_balance)
+        _main.update_order(
+            order_id,
+            status='approved',
+            delivery_status='delivered',
+            approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
+            payment_method=payment_method,
+            payment_verified=True,
+            topup_bonus=topup_bonus,
+        )
+        if approved_by != "sms_auto":
+            _cancel_balance_sms_reservation_safe(order_id)
 
         if coupon_applied and coupon_code:
             is_valid, reason = _main.is_coupon_valid_for_user(coupon_code, user_id)
@@ -1822,7 +1848,7 @@ async def _fulfill_balance_order_impl(
 
             # ─── پیام به کاربر (یک پیام یکپارچه برای شارژ عادی یا عدم امکان فعال‌سازی خودکار) ───
             user_lang = _main.get_user(user_id).get('lang', 'fa')
-            cur_bal = int(_main.get_user(user_id).get('balance') or new_balance)
+            cur_bal = int(_main.fresh_balance(user_id))
             try:
                 if isinstance(intent, dict) and intent:
                     retry_cb = str(auto_detail.get("retry_cb") or "buy_service")
@@ -1908,7 +1934,7 @@ async def _fulfill_balance_order_impl(
 
         if log_sys:
             try:
-                bal_after_final = int(_main.get_user(user_id).get('balance') or new_balance)
+                bal_after_final = int(_main.fresh_balance(user_id))
                 if order.get('is_shortage_topup') and auto_purchase_completed:
                     auto_oid_log = auto_detail.get("order_id") or order.get("auto_purchase_order_id")
                     detail_str = f"Shortage payment #{order_id} auto-activated service #{auto_oid_log} (by {approved_by})"
@@ -2074,8 +2100,23 @@ async def _complete_auto_purchase_intent(
                 st_user['coupon_applied'] = True
                 st_user['coupon_discount'] = disc_info.get('coupon_effective_discount', disc_pct)
 
+            debit_ref = f"wallet-debit:{uuid.uuid4().hex}"
             if live_price > 0:
-                _main.update_user(user_id, 'balance', current_balance - live_price)
+                _locked_for_auto = max(0, current_balance - available_for_auto)
+                _debited_balance = _main.debit_balance(
+                    user_id,
+                    live_price,
+                    reason='balance_shortage_auto',
+                    ref_key=debit_ref,
+                    locked_balance=_locked_for_auto,
+                )
+                if _debited_balance is None:
+                    _main.update_order(balance_order_id, auto_purchase_outcome="insufficient_balance")
+                    return False, "insufficient_balance", {
+                        "required": live_price,
+                        "balance": available_for_auto,
+                        "retry_cb": default_retry_cb,
+                    }
 
             new_order_id = _main.create_order(
                 user_id, vol, days, live_price, order_type, ip_limit=ip_limit
@@ -2091,6 +2132,7 @@ async def _complete_auto_purchase_intent(
                 'payment_method': 'balance_shortage_auto',
                 'payment_label': '⚡ تکمیل کسری خودکار',
                 'source_shortage_order_id': balance_order_id,
+                'wallet_debit_ref': debit_ref if live_price > 0 else None,
             }
             if disc_src == 'coupon' and live_coupon_code:
                 order_updates['coupon_code'] = live_coupon_code
@@ -2135,8 +2177,16 @@ async def _complete_auto_purchase_intent(
 
             # Refund deducted price back into wallet cleanly when panel doesn't fulfill
             if live_price > 0:
-                _main.add_balance(user_id, live_price)
+                _main.refund_balance(user_id, live_price, debit_ref, reason='balance_shortage_auto_refund')
             outcome = "manual_required" if status_res == "manual_fulfillment_required" else "panel_failed"
+            get_wallet_store().claim_order(
+                new_order_id,
+                'awaiting_payment',
+                ('awaiting_payment', 'pending', 'pending_balance_charge'),
+                'cancelled',
+                processed_by='balance_auto',
+                terminal=True,
+            )
             _main.update_order(
                 new_order_id,
                 status='cancelled',
@@ -2323,6 +2373,20 @@ async def reject_balance(callback: CallbackQuery):
         await callback.answer(t('i18n_order_not_found', lang), show_alert=True)
         return
 
+    _claim_token = get_wallet_store().claim_order(
+        order_id,
+        str(order.get('status') or ''),
+        ('pending_balance_charge', 'pending', 'awaiting_payment'),
+        'rejected',
+        processed_by=callback.from_user.id,
+        terminal=True,
+    )
+    if not _claim_token:
+        await callback.answer(
+            "⚠️ این سفارش قبلاً پردازش شده است." if lang == "fa" else "⚠️ This order has already been processed.",
+            show_alert=True,
+        )
+        return
     _main.update_order(order_id, status='rejected')
     _cancel_balance_sms_reservation_safe(order_id)
     is_shortage = bool(order.get('is_shortage_topup'))

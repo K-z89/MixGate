@@ -1431,24 +1431,11 @@ func generateRealityKeypair() (privRawURL, pubRawURL, shortID string, err error)
 }
 
 func filterInboundsForReseller(admin *models.Admin, list []models.Inbound) []models.Inbound {
-	allowedNodes := make(map[int64]bool, len(admin.Permissions.AllowedNodes))
-	for _, id := range admin.Permissions.AllowedNodes {
-		allowedNodes[id] = true
-	}
-	allowedInbounds := make(map[int64]bool, len(admin.Permissions.AllowedInbounds))
-	for _, id := range admin.Permissions.AllowedInbounds {
-		allowedInbounds[id] = true
-	}
-
 	out := make([]models.Inbound, 0, len(list))
-	for _, inb := range list {
-		if len(allowedInbounds) > 0 && !allowedInbounds[inb.ID] {
-			continue
+	for i := range list {
+		if canAccessInbound(admin, &list[i]) {
+			out = append(out, list[i])
 		}
-		if len(allowedNodes) > 0 && !allowedNodes[inb.NodeID] {
-			continue
-		}
-		out = append(out, inb)
 	}
 	return out
 }

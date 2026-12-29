@@ -227,7 +227,12 @@ func scanFederationKey(scanner interface{ Scan(...any) error }) (*models.Federat
 	k.Enabled = enabledInt == 1
 	k.AllowedNodeIDs = []int64{}
 	if allowedRaw != "" {
-		_ = json.Unmarshal([]byte(allowedRaw), &k.AllowedNodeIDs)
+		if err := json.Unmarshal([]byte(allowedRaw), &k.AllowedNodeIDs); err != nil {
+			return nil, fmt.Errorf("parse federation allowed nodes: %w", err)
+		}
+		if k.AllowedNodeIDs == nil {
+			k.AllowedNodeIDs = []int64{}
+		}
 	}
 	if lastUsed.Valid && lastUsed.String != "" {
 		t := parseSQLiteTime(lastUsed.String)

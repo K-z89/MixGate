@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -26,7 +25,7 @@ func TestSudoersRuleMatchesSelfUpdatePrivilegedHelperInvocation(t *testing.T) {
 		text := string(raw)
 		for _, want := range []string{
 			`APPLY_UPDATE_HELPER="` + DefaultApplyHelperPath + `"`,
-			`${APPLY_UPDATE_HELPER} *`,
+			`${APPLY_UPDATE_HELPER} v[0-9]*`,
 			`chown root:root "${tmp_sudoers}"`,
 			`chmod 0440 "${tmp_sudoers}"`,
 			`visudo -cf "${tmp_sudoers}"`,
@@ -36,6 +35,14 @@ func TestSudoersRuleMatchesSelfUpdatePrivilegedHelperInvocation(t *testing.T) {
 			`chmod 0755 "${APPLY_UPDATE_HELPER}"`,
 			`ELF_MAGIC`,
 			`7f454c46`,
+			`usage: mixgate-apply-update <release-tag>`,
+			`^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$`,
+			`https://github.com/Mrzinex/MixGate/releases/download/${TAG}`,
+			`mixgate-master-linux-${ARCH}`,
+			`checksums.txt`,
+			`sha256sum -c -`,
+			`mktemp -d /root/.mixgate-apply-update.XXXXXX`,
+			`chmod 0700 "${TMP_DIR}"`,
 		} {
 			if !strings.Contains(text, want) {
 				t.Fatalf("%s missing required sudoers/helper check %q", scriptPath, want)
@@ -97,13 +104,8 @@ func TestSudoersRuleMatchesSelfUpdatePrivilegedHelperInvocation(t *testing.T) {
 	if gotName != "sudo" || len(gotArgs) != 3 || gotArgs[0] != "-n" || gotArgs[1] != DefaultApplyHelperPath {
 		t.Fatalf("unexpected privileged helper command: %s %v", gotName, gotArgs)
 	}
-	stagedPath := gotArgs[2]
-	if filepath.Dir(stagedPath) != stageDir {
-		t.Fatalf("staged binary %q not inside stageDir %q", stagedPath, stageDir)
+	if gotArgs[2] != "v0.9.7" {
+		t.Fatalf("privileged helper must receive only the release tag, got %q", gotArgs[2])
 	}
-	baseName := filepath.Base(stagedPath)
-	helperPattern := regexp.MustCompile(`^\.mixgate-master-update-[A-Za-z0-9._-]+\.tmp$`)
-	if !helperPattern.MatchString(baseName) {
-		t.Fatalf("staged binary filename %q does not match helper validation regex", baseName)
-	}
+	_ = stageDir
 }

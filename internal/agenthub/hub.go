@@ -152,14 +152,14 @@ func NewHub(store *database.Store, ca *pki.CA) *Hub {
 		engineInstallWaiters: make(map[string]chan InstallEngineResponsePayload),
 		xrayConfigWaiters:    make(map[string]chan QueryXrayConfigResponsePayload),
 		xrayMetricsWaiters:   make(map[string]chan QueryXrayMetricsResponsePayload),
-		staleTimeout:      30 * time.Second,
-		monitorStopCh:     make(chan struct{}),
-		monitorStopped:    make(chan struct{}),
-		releaseBaseURL:    selfupdate.DefaultReleaseBaseURL,
-		httpClient:        selfupdate.NewStreamingHTTPClient(nil),
-		checksumCache:     make(map[string]checksumCacheEntry),
-		updateTrackers:    make(map[int64]*nodeUpdateTracker),
-		artifactCache:     NewArtifactCache(DefaultArtifactCacheDir),
+		staleTimeout:         30 * time.Second,
+		monitorStopCh:        make(chan struct{}),
+		monitorStopped:       make(chan struct{}),
+		releaseBaseURL:       selfupdate.DefaultReleaseBaseURL,
+		httpClient:           selfupdate.NewStreamingHTTPClient(nil),
+		checksumCache:        make(map[string]checksumCacheEntry),
+		updateTrackers:       make(map[int64]*nodeUpdateTracker),
+		artifactCache:        NewArtifactCache(DefaultArtifactCacheDir),
 	}
 }
 
@@ -1419,7 +1419,7 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 			var tel TunnelTelemetryPayload
 			if err := json.Unmarshal(env.Payload, &tel); err == nil {
 				for _, item := range tel.Tunnels {
-					h.applyTunnelTelemetry(context.Background(), item)
+					h.applyTunnelTelemetry(context.Background(), node.ID, item)
 				}
 			}
 		case TypeUpdateStatus:
@@ -1496,12 +1496,24 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Hub) applyTunnelTelemetry(ctx context.Context, item TunnelTelemetryItem) {
+func (h *Hub) applyTunnelTelemetry(ctx context.Context, nodeID int64, item TunnelTelemetryItem) {
 	role := strings.ToLower(strings.TrimSpace(item.Role))
 	if role == "" {
 		role = "iran"
 	}
+	if role != "iran" && role != "foreign" {
+		return
+	}
 	prev, prevErr := h.store.GetTunnelByID(ctx, item.TunnelID)
+	if prevErr != nil || prev == nil {
+		return
+	}
+	if role == "iran" && prev.IranNodeID != nodeID {
+		return
+	}
+	if role == "foreign" && prev.ForeignNodeID != nodeID {
+		return
+	}
 	_ = h.store.UpdateTunnelRoleTelemetry(ctx, item.TunnelID, role, item.Status, item.LatencyMs, item.PacketLoss, item.RxBytes, item.TxBytes, item.ActiveConns, item.LastError)
 	if role != "iran" || prevErr != nil || h.events == nil || prev.Status == item.Status {
 		return
@@ -1872,6 +1884,52 @@ func (h *Hub) EnrichNodesWithOnlineState(nodes []models.Node) {
 	}
 }
 
+func (h *Hub) validatePeerStatForNode(ctx context.Context, nodeID int64, clientID, inboundID int64) bool {
+	if nodeID <= 0 || clientID <= 0 {
+		return false
+	}
+	client, err := h.store.GetClientByID(ctx, clientID)
+	if err != nil || client == nil {
+		return false
+	}
+	attached, err := h.store.ListClientInboundsByClient(ctx, clientID)
+	if err != nil {
+		return false
+	}
+	if inboundID > 0 {
+		inb, iErr := h.store.GetInboundByID(ctx, inboundID)
+		if iErr != nil || inb == nil || inb.NodeID != nodeID {
+			return false
+		}
+		if client.InboundID == inboundID {
+			return true
+		}
+		for _, ci := range attached {
+			if ci.InboundID == inboundID {
+				return true
+			}
+		}
+		return false
+	}
+	if client.NodeID == nodeID {
+		return true
+	}
+	for _, ci := range attached {
+		ciNodeID := ci.NodeID
+		if ciNodeID == 0 {
+			inb, iErr := h.store.GetInboundByID(ctx, ci.InboundID)
+			if iErr != nil || inb == nil {
+				return false
+			}
+			ciNodeID = inb.NodeID
+		}
+		if ciNodeID == nodeID {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPayload) {
 	if strings.TrimSpace(hb.AgentArch) != "" {
 		h.mu.Lock()
@@ -1918,6 +1976,10 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 
 	nodesToResync := make(map[int64]bool)
 	for _, stat := range hb.PeerStats {
+		if !h.validatePeerStatForNode(ctx, nodeID, stat.ClientID, stat.InboundID) {
+			log.Printf("telemetry rejected: client %d inbound %d does not belong to authenticated node %d", stat.ClientID, stat.InboundID, nodeID)
+			continue
+		}
 		var hs *time.Time
 		if stat.LastHandshakeUnix > 0 {
 			t := time.Unix(stat.LastHandshakeUnix, 0).UTC()
@@ -2069,11 +2131,19 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 	}
 
 	h.metricsMu.Lock()
-	reportedXrayInbound := make(map[int64]bool, len(hb.InboundStats))
+	validatedInboundStats := make([]InboundTrafficStat, 0, len(hb.InboundStats))
 	for _, ist := range hb.InboundStats {
 		if ist.InboundID <= 0 {
 			continue
 		}
+		inb, iErr := h.store.GetInboundByID(ctx, ist.InboundID)
+		if iErr != nil || inb == nil || inb.NodeID != nodeID {
+			continue
+		}
+		validatedInboundStats = append(validatedInboundStats, ist)
+	}
+	reportedXrayInbound := make(map[int64]bool, len(validatedInboundStats))
+	for _, ist := range validatedInboundStats {
 		reportedXrayInbound[ist.InboundID] = true
 		h.inboundMetrics[ist.InboundID] = inboundLiveMetric{
 			RxRate:    ist.RxRate,
@@ -2131,6 +2201,9 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 	)
 
 	for _, flap := range hb.FlappingEvents {
+		if !h.validatePeerStatForNode(ctx, nodeID, flap.ClientID, flap.InboundID) {
+			continue
+		}
 		_ = h.store.RecordClientFlapping(ctx, flap.ClientID, true)
 		_ = h.store.InsertAuditLog(ctx, nil, "client.ip_flapping", "client", fmt.Sprintf("%d", flap.ClientID), "", map[string]any{
 			"node_id":        nodeID,
@@ -2141,7 +2214,7 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 	}
 
 	for _, item := range hb.TunnelStats {
-		h.applyTunnelTelemetry(ctx, item)
+		h.applyTunnelTelemetry(ctx, nodeID, item)
 	}
 
 	for nid := range nodesToResync {
