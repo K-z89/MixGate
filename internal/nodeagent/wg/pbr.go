@@ -1,6 +1,7 @@
 package wg
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -108,12 +109,17 @@ func (m *Manager) ReconcilePBR(inbounds []agenthub.SyncInbound, rules []agenthub
 	}
 
 	desired := make(map[int64]PBRBridgeSpec)
+	var errs []error
 	for _, spec := range m.active {
 		if _, hasRule := activeRulesByInbound[spec.InboundID]; !hasRule {
 			continue
 		}
 		subnet, err := normalizeSubnetCIDR(spec.AddressCIDR)
 		if err != nil {
+			errs = append(errs, fmt.Errorf("wg pbr inbound %d: %w", spec.InboundID, err))
+			if prev, existed := m.activePBR[spec.InboundID]; existed {
+				desired[spec.InboundID] = prev
+			}
 			continue
 		}
 		desired[spec.InboundID] = PBRBridgeSpec{
@@ -125,21 +131,31 @@ func (m *Manager) ReconcilePBR(inbounds []agenthub.SyncInbound, rules []agenthub
 		}
 	}
 
-	var firstErr error
+	nextActive := make(map[int64]PBRBridgeSpec)
 	for inboundID, prev := range m.activePBR {
-		if _, keep := desired[inboundID]; !keep {
-			if err := m.pbrDriver.RemoveBridge(prev); err != nil && firstErr == nil {
-				firstErr = err
+		want, keep := desired[inboundID]
+		if keep && want == prev {
+			continue
+		}
+		if err := m.pbrDriver.RemoveBridge(prev); err != nil {
+			errs = append(errs, fmt.Errorf("remove wg pbr bridge for inbound %d: %w", inboundID, err))
+			nextActive[inboundID] = prev
+			if keep {
+				delete(desired, inboundID)
 			}
 		}
 	}
-
-	for _, spec := range desired {
-		if err := m.pbrDriver.ApplyBridge(spec); err != nil && firstErr == nil {
-			firstErr = err
+	for inboundID, spec := range desired {
+		if err := m.pbrDriver.ApplyBridge(spec); err != nil {
+			errs = append(errs, fmt.Errorf("apply wg pbr bridge for inbound %d: %w", inboundID, err))
+			if prev, existed := m.activePBR[inboundID]; existed {
+				nextActive[inboundID] = prev
+			}
+			continue
 		}
+		nextActive[inboundID] = spec
 	}
 
-	m.activePBR = desired
-	return firstErr
+	m.activePBR = nextActive
+	return errors.Join(errs...)
 }

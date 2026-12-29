@@ -2,8 +2,10 @@ package wg
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -222,7 +224,17 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 	defer m.mu.Unlock()
 
 	desired := make(map[string]InterfaceSpec)
-	newLookup := make(map[string]PeerSpec)
+	var errs []error
+	preservePrevious := func(inboundID int64) {
+		for name, spec := range m.active {
+			if spec.InboundID == inboundID {
+				if _, taken := desired[name]; !taken {
+					desired[name] = spec
+				}
+				return
+			}
+		}
+	}
 
 	for _, inb := range inbounds {
 		if inb.Engine != "kernel_wg" || !inb.Enabled {
@@ -230,11 +242,22 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 		}
 		var settings InboundSettings
 		if err := json.Unmarshal(inb.Settings, &settings); err != nil {
-			return fmt.Errorf("parse wg inbound %s settings: %w", inb.Tag, err)
+			errs = append(errs, fmt.Errorf("parse wg inbound %s settings: %w", inb.Tag, err))
+			preservePrevious(inb.InboundID)
+			continue
 		}
 		ifaceName := settings.InterfaceName
 		if ifaceName == "" {
 			ifaceName = fmt.Sprintf("wg%d", inb.InboundID)
+		}
+		if err := ValidateInterfaceName(ifaceName); err != nil {
+			errs = append(errs, fmt.Errorf("wg inbound %s: %w", inb.Tag, err))
+			preservePrevious(inb.InboundID)
+			continue
+		}
+		if _, taken := desired[ifaceName]; taken {
+			errs = append(errs, fmt.Errorf("wg inbound %s: interface %s is already claimed by another inbound", inb.Tag, ifaceName))
+			continue
 		}
 		mtu := settings.MTU
 		if mtu <= 0 {
@@ -245,21 +268,46 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			var legacy struct {
 				SubnetCIDR string `json:"subnet_cidr"`
 			}
-			if _ = json.Unmarshal(inb.Settings, &legacy); legacy.SubnetCIDR != "" {
-				addrCIDR = legacy.SubnetCIDR
+			if err := json.Unmarshal(inb.Settings, &legacy); err != nil {
+				errs = append(errs, fmt.Errorf("parse wg inbound %s legacy settings: %w", inb.Tag, err))
+				preservePrevious(inb.InboundID)
+				continue
 			}
+			addrCIDR = legacy.SubnetCIDR
 		}
 		if addrCIDR == "" {
 			addrCIDR = "10.66.66.1/24"
 		}
+		if _, _, err := net.ParseCIDR(addrCIDR); err != nil {
+			errs = append(errs, fmt.Errorf("wg inbound %s: invalid address cidr %q: %w", inb.Tag, addrCIDR, err))
+			preservePrevious(inb.InboundID)
+			continue
+		}
+		if inb.ListenPort < 1 || inb.ListenPort > 65535 {
+			errs = append(errs, fmt.Errorf("wg inbound %s: invalid listen port %d", inb.Tag, inb.ListenPort))
+			preservePrevious(inb.InboundID)
+			continue
+		}
+		if strings.TrimSpace(settings.PrivateKey) == "" {
+			errs = append(errs, fmt.Errorf("wg inbound %s: private key is required", inb.Tag))
+			preservePrevious(inb.InboundID)
+			continue
+		}
 
 		peers := make([]PeerSpec, 0, len(inb.Clients))
+		seenPubKeys := make(map[string]int64)
+		seenIPs := make(map[string]int64)
 		for _, cl := range inb.Clients {
 			if !cl.Enabled {
 				continue
 			}
+			if len(cl.Config) == 0 {
+				errs = append(errs, fmt.Errorf("wg inbound %s client %d: config is empty", inb.Tag, cl.ClientID))
+				continue
+			}
 			var cc ClientConfig
 			if err := json.Unmarshal(cl.Config, &cc); err != nil {
+				errs = append(errs, fmt.Errorf("wg inbound %s client %d: parse config: %w", inb.Tag, cl.ClientID, err))
 				continue
 			}
 			var pubKey, psk, assignedIP string
@@ -267,25 +315,44 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 				pubKey = cc.PublicKey
 				psk = cc.PresharedKey
 				assignedIP = cc.AssignedIP
-			} else if len(cc.Peers) > 0 && cc.Peers[0].PublicKey != "" && cc.Peers[0].AssignedIP != "" {
+			} else if len(cc.Peers) > 0 {
 				pubKey = cc.Peers[0].PublicKey
 				psk = cc.Peers[0].PresharedKey
 				assignedIP = cc.Peers[0].AssignedIP
 			}
-			if pubKey != "" && assignedIP != "" {
-				ps := PeerSpec{
-					ClientID:     cl.ClientID,
-					InboundID:    inb.InboundID,
-					PublicKey:    pubKey,
-					PresharedKey: psk,
-					AllowedIPs:   []string{ensureHostCIDR(assignedIP)},
-				}
-				peers = append(peers, ps)
-				newLookup[pubKey] = ps
+			pubKey = strings.TrimSpace(pubKey)
+			assignedIP = strings.TrimSpace(assignedIP)
+			if pubKey == "" || assignedIP == "" {
+				errs = append(errs, fmt.Errorf("wg inbound %s client %d: public key and assigned ip are required", inb.Tag, cl.ClientID))
+				continue
 			}
+			hostCIDR := ensureHostCIDR(assignedIP)
+			peerIP, _, err := net.ParseCIDR(hostCIDR)
+			if err != nil || peerIP == nil {
+				errs = append(errs, fmt.Errorf("wg inbound %s client %d: invalid assigned ip %q", inb.Tag, cl.ClientID, assignedIP))
+				continue
+			}
+			if other, dup := seenPubKeys[pubKey]; dup {
+				errs = append(errs, fmt.Errorf("wg inbound %s client %d: public key duplicates client %d", inb.Tag, cl.ClientID, other))
+				continue
+			}
+			ipKey := peerIP.String()
+			if other, dup := seenIPs[ipKey]; dup {
+				errs = append(errs, fmt.Errorf("wg inbound %s client %d: assigned ip %s duplicates client %d", inb.Tag, cl.ClientID, ipKey, other))
+				continue
+			}
+			seenPubKeys[pubKey] = cl.ClientID
+			seenIPs[ipKey] = cl.ClientID
+			peers = append(peers, PeerSpec{
+				ClientID:     cl.ClientID,
+				InboundID:    inb.InboundID,
+				PublicKey:    pubKey,
+				PresharedKey: strings.TrimSpace(psk),
+				AllowedIPs:   []string{hostCIDR},
+			})
 		}
 
-		spec := InterfaceSpec{
+		desired[ifaceName] = InterfaceSpec{
 			InboundID:     inb.InboundID,
 			InterfaceName: ifaceName,
 			PrivateKey:    settings.PrivateKey,
@@ -295,32 +362,43 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			Amnezia:       settings.Amnezia,
 			Peers:         peers,
 		}
-		desired[ifaceName] = spec
 	}
 
-	var firstErr error
-	for name := range m.active {
-		if _, keep := desired[name]; !keep {
-			if err := m.driver.RemoveInterface(name); err != nil && firstErr == nil {
-				firstErr = err
+	nextActive := make(map[string]InterfaceSpec)
+	for name, spec := range m.active {
+		if _, keep := desired[name]; keep {
+			continue
+		}
+		if err := m.driver.RemoveInterface(name); err != nil {
+			errs = append(errs, fmt.Errorf("remove wg interface %s: %w", name, err))
+			nextActive[name] = spec
+		}
+	}
+	for name, spec := range desired {
+		if err := m.driver.ReconcileInterface(spec); err != nil {
+			errs = append(errs, fmt.Errorf("reconcile wg interface %s: %w", name, err))
+			if prev, existed := m.active[name]; existed {
+				nextActive[name] = prev
 			}
+			continue
 		}
+		nextActive[name] = spec
 	}
 
-	for _, spec := range desired {
-		if err := m.driver.ReconcileInterface(spec); err != nil && firstErr == nil {
-			firstErr = err
+	m.active = nextActive
+	m.peerLookup = make(map[string]PeerSpec)
+	for _, spec := range nextActive {
+		for _, peer := range spec.Peers {
+			m.peerLookup[peer.PublicKey] = peer
 		}
 	}
-
-	m.active = desired
-	m.peerLookup = newLookup
-	if firstErr != nil {
-		m.lastError = firstErr.Error()
+	joined := errors.Join(errs...)
+	if joined != nil {
+		m.lastError = joined.Error()
 	} else {
 		m.lastError = ""
 	}
-	return firstErr
+	return joined
 }
 
 func (m *Manager) Status() EngineStatus {
@@ -400,13 +478,21 @@ func (m *Manager) CollectStats() ([]agenthub.PeerTrafficStat, []agenthub.Flappin
 			}
 
 			counterKey := ifaceName + "|" + obs.PublicKey
+			rxNow := obs.RxBytes
+			if rxNow < 0 {
+				rxNow = 0
+			}
+			txNow := obs.TxBytes
+			if txNow < 0 {
+				txNow = 0
+			}
 			m.mu.Lock()
 			prev := m.lastCounters[counterKey]
-			deltaRx := computeCounterDelta(obs.RxBytes, prev.RxBytes)
-			deltaTx := computeCounterDelta(obs.TxBytes, prev.TxBytes)
+			deltaRx := computeCounterDelta(rxNow, prev.RxBytes)
+			deltaTx := computeCounterDelta(txNow, prev.TxBytes)
 			m.lastCounters[counterKey] = peerCounter{
-				RxBytes: obs.RxBytes,
-				TxBytes: obs.TxBytes,
+				RxBytes: rxNow,
+				TxBytes: txNow,
 			}
 			m.mu.Unlock()
 
@@ -471,16 +557,32 @@ func (m *Manager) CollectStats() ([]agenthub.PeerTrafficStat, []agenthub.Flappin
 func (m *Manager) StopAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var errs []error
 	if m.pbrDriver != nil {
-		for _, spec := range m.activePBR {
-			_ = m.pbrDriver.RemoveBridge(spec)
+		for inboundID, spec := range m.activePBR {
+			if err := m.pbrDriver.RemoveBridge(spec); err != nil {
+				errs = append(errs, fmt.Errorf("remove wg pbr bridge for inbound %d: %w", inboundID, err))
+				continue
+			}
+			delete(m.activePBR, inboundID)
 		}
 	}
-	m.activePBR = make(map[int64]PBRBridgeSpec)
 	for name := range m.active {
-		_ = m.driver.RemoveInterface(name)
+		if err := m.driver.RemoveInterface(name); err != nil {
+			errs = append(errs, fmt.Errorf("remove wg interface %s: %w", name, err))
+			continue
+		}
+		delete(m.active, name)
 	}
-	m.active = make(map[string]InterfaceSpec)
+	m.peerLookup = make(map[string]PeerSpec)
+	for _, spec := range m.active {
+		for _, peer := range spec.Peers {
+			m.peerLookup[peer.PublicKey] = peer
+		}
+	}
+	if joined := errors.Join(errs...); joined != nil {
+		m.lastError = joined.Error()
+	}
 }
 
 func ensureHostCIDR(ipOrCIDR string) string {

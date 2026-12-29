@@ -4,12 +4,16 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
-	"net"
+	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -63,11 +67,30 @@ type Driver interface {
 	ReloadService(service string) error
 }
 
+type stopDriver interface {
+	StopService(service string) error
+}
+
+type readDriver interface {
+	ReadFile(path string) ([]byte, error)
+}
+
+type managedFilesDriver interface {
+	ManagedFiles(root string) ([]string, error)
+}
+
+const managedMarker = "# mixgate-managed"
+
 type MemoryDriver struct {
 	mu        sync.RWMutex
 	files     map[string]RenderedFile
 	reloaded  []string
+	stopped   []string
+	removed   []string
+	ApplyErr  error
+	RemoveErr error
 	ReloadErr error
+	StopErr   error
 }
 
 func NewMemoryDriver() *MemoryDriver {
@@ -77,6 +100,9 @@ func NewMemoryDriver() *MemoryDriver {
 func (d *MemoryDriver) ApplyFiles(files []RenderedFile) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.ApplyErr != nil {
+		return d.ApplyErr
+	}
 	for _, f := range files {
 		cp := make([]byte, len(f.Content))
 		copy(cp, f.Content)
@@ -89,8 +115,12 @@ func (d *MemoryDriver) ApplyFiles(files []RenderedFile) error {
 func (d *MemoryDriver) RemoveFiles(paths []string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.RemoveErr != nil {
+		return d.RemoveErr
+	}
 	for _, path := range paths {
 		delete(d.files, path)
+		d.removed = append(d.removed, path)
 	}
 	return nil
 }
@@ -100,6 +130,38 @@ func (d *MemoryDriver) ReloadService(service string) error {
 	defer d.mu.Unlock()
 	d.reloaded = append(d.reloaded, service)
 	return d.ReloadErr
+}
+
+func (d *MemoryDriver) StopService(service string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stopped = append(d.stopped, service)
+	return d.StopErr
+}
+
+func (d *MemoryDriver) ReadFile(path string) ([]byte, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	f, ok := d.files[path]
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	cp := make([]byte, len(f.Content))
+	copy(cp, f.Content)
+	return cp, nil
+}
+
+func (d *MemoryDriver) ManagedFiles(root string) ([]string, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	var out []string
+	for path, f := range d.files {
+		if isManagedPath(root, path, f.Content) {
+			out = append(out, path)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func (d *MemoryDriver) Files() map[string]RenderedFile {
@@ -120,12 +182,29 @@ func (d *MemoryDriver) Reloaded() []string {
 	return out
 }
 
+func (d *MemoryDriver) Stopped() []string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	out := make([]string, len(d.stopped))
+	copy(out, d.stopped)
+	return out
+}
+
+func (d *MemoryDriver) Removed() []string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	out := make([]string, len(d.removed))
+	copy(out, d.removed)
+	return out
+}
+
 type Manager struct {
-	root    string
-	driver  Driver
-	mu      sync.Mutex
-	active  map[int64]string
-	applied map[string]bool
+	root     string
+	driver   Driver
+	mu       sync.Mutex
+	active   map[int64]string
+	applied  map[string]bool
+	services map[string]bool
 }
 
 func NewManager(dataDir string, driver Driver) *Manager {
@@ -140,16 +219,27 @@ func NewManagerWithRoot(_ string, root string, driver Driver) *Manager {
 		root = "/"
 	}
 	return &Manager{
-		root:    root,
-		driver:  driver,
-		active:  make(map[int64]string),
-		applied: make(map[string]bool),
+		root:     root,
+		driver:   driver,
+		active:   make(map[int64]string),
+		applied:  make(map[string]bool),
+		services: make(map[string]bool),
 	}
 }
 
 func (m *Manager) etcPath(parts ...string) string {
 	all := append([]string{m.root, "etc"}, parts...)
 	return filepath.Join(all...)
+}
+
+func (m *Manager) ActiveInbounds() map[int64]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[int64]string, len(m.active))
+	for k, v := range m.active {
+		out[k] = v
+	}
+	return out
 }
 
 func GenerateTLSCryptKey() (string, error) {
@@ -166,53 +256,297 @@ func GenerateTLSCryptKey() (string, error) {
 	return b.String(), nil
 }
 
+func ValidateUsername(username string) error {
+	if len(username) == 0 || len(username) > 64 {
+		return fmt.Errorf("username must be 1-64 characters")
+	}
+	for i, r := range username {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' || r == '@'
+		if !ok {
+			return fmt.Errorf("username contains forbidden character %q", r)
+		}
+		if i == 0 && (r == '-' || r == '.') {
+			return fmt.Errorf("username must not start with %q", r)
+		}
+	}
+	return nil
+}
+
+func validateSecretValue(field, value string) error {
+	if len(value) == 0 || len(value) > 256 {
+		return fmt.Errorf("%s must be 1-256 characters", field)
+	}
+	for _, r := range value {
+		if r < 0x21 || r > 0x7e || r == '"' || r == '\'' || r == '\\' || r == '`' {
+			return fmt.Errorf("%s contains forbidden character %q", field, r)
+		}
+	}
+	return nil
+}
+
+func ValidateClientCredentials(username, password string) error {
+	if err := ValidateUsername(username); err != nil {
+		return err
+	}
+	return validateSecretValue("password", password)
+}
+
+func ValidatePreSharedKey(psk string) error {
+	return validateSecretValue("psk", psk)
+}
+
+func validateMTU(mtu int) (int, error) {
+	if mtu == 0 {
+		return 1400, nil
+	}
+	if mtu < 576 || mtu > 9000 {
+		return 0, fmt.Errorf("mtu %d out of range 576-9000", mtu)
+	}
+	return mtu, nil
+}
+
+func parseSubnet(cidr, fallback string) (netip.Prefix, error) {
+	raw := strings.TrimSpace(cidr)
+	if raw == "" {
+		raw = fallback
+	}
+	prefix, err := netip.ParsePrefix(raw)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("invalid subnet_cidr %q: %w", cidr, err)
+	}
+	if !prefix.Addr().Is4() {
+		return netip.Prefix{}, fmt.Errorf("subnet_cidr %q must be IPv4", cidr)
+	}
+	if prefix.Bits() < 8 || prefix.Bits() > 30 {
+		return netip.Prefix{}, fmt.Errorf("subnet_cidr %q prefix length must be /8-/30", cidr)
+	}
+	return prefix.Masked(), nil
+}
+
+func parseDNS(raw, fallback string) ([]string, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		value = fallback
+	}
+	parts := strings.Split(value, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		addr, err := netip.ParseAddr(trimmed)
+		if err != nil || addr.Zone() != "" {
+			return nil, fmt.Errorf("invalid dns address %q", trimmed)
+		}
+		out = append(out, addr.String())
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("dns must not be empty")
+	}
+	return out, nil
+}
+
+func subnetRange(prefix netip.Prefix) (localIP, startIP, endIP string) {
+	base := prefix.Addr().As4()
+	network := uint32(base[0])<<24 | uint32(base[1])<<16 | uint32(base[2])<<8 | uint32(base[3])
+	size := uint32(1) << uint(32-prefix.Bits())
+	startOffset := uint32(2)
+	if size >= 128 {
+		startOffset = 10
+	}
+	endOffset := size - 2
+	if prefix.Bits() == 24 {
+		endOffset = 250
+	}
+	if endOffset > startOffset+4093 {
+		endOffset = startOffset + 4093
+	}
+	format := func(offset uint32) string {
+		v := network + offset
+		return netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}).String()
+	}
+	return format(1), format(startOffset), format(endOffset)
+}
+
+func cidrToNetworkMask(prefix netip.Prefix) (string, string) {
+	bits := prefix.Bits()
+	mask := uint32(0xffffffff) << uint(32-bits)
+	maskAddr := netip.AddrFrom4([4]byte{byte(mask >> 24), byte(mask >> 16), byte(mask >> 8), byte(mask)})
+	return prefix.Addr().String(), maskAddr.String()
+}
+
+var serverIDRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$`)
+
+func validateServerID(serverID string) (string, error) {
+	value := strings.TrimSpace(serverID)
+	if value == "" {
+		return "vpn.mixgate.local", nil
+	}
+	if len(value) > 253 || !serverIDRe.MatchString(value) || strings.Contains(value, "..") {
+		return "", fmt.Errorf("invalid server_id %q", serverID)
+	}
+	return value, nil
+}
+
+var openVPNCiphers = map[string]bool{
+	"AES-256-GCM":       true,
+	"AES-128-GCM":       true,
+	"AES-256-CBC":       true,
+	"AES-128-CBC":       true,
+	"CHACHA20-POLY1305": true,
+}
+
+var openVPNDigests = map[string]bool{
+	"SHA256": true,
+	"SHA384": true,
+	"SHA512": true,
+}
+
+func validateOpenVPNCipher(cipher string) (string, error) {
+	value := strings.ToUpper(strings.TrimSpace(cipher))
+	if value == "" {
+		return "AES-256-GCM", nil
+	}
+	if !openVPNCiphers[value] {
+		return "", fmt.Errorf("unsupported openvpn cipher %q", cipher)
+	}
+	return value, nil
+}
+
+func validateOpenVPNDigest(digest string) (string, error) {
+	value := strings.ToUpper(strings.TrimSpace(digest))
+	if value == "" {
+		return "SHA256", nil
+	}
+	if !openVPNDigests[value] {
+		return "", fmt.Errorf("unsupported openvpn auth digest %q", digest)
+	}
+	return value, nil
+}
+
+func validateTransport(transport string) (string, error) {
+	value := strings.ToLower(strings.TrimSpace(transport))
+	if value == "" {
+		return "udp", nil
+	}
+	if value != "udp" && value != "tcp" {
+		return "", fmt.Errorf("unsupported openvpn transport %q", transport)
+	}
+	return value, nil
+}
+
+var tlsCryptLineRe = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
+
+func validateTLSCryptKey(key string) error {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return nil
+	}
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "-----BEGIN OpenVPN Static key V1-----" || strings.TrimSpace(lines[len(lines)-1]) != "-----END OpenVPN Static key V1-----" {
+		return fmt.Errorf("tls_crypt_key is not a valid OpenVPN static key")
+	}
+	for _, line := range lines[1 : len(lines)-1] {
+		if !tlsCryptLineRe.MatchString(strings.TrimSpace(line)) {
+			return fmt.Errorf("tls_crypt_key contains invalid key material")
+		}
+	}
+	return nil
+}
+
+type certMaterial struct {
+	ca   string
+	cert string
+	key  string
+}
+
+func (m *Manager) resolveCerts(inboundID int64, caPEM, certPEM, keyPEM, caPath, certPath, keyPath, serverName string, requireCA bool) (certMaterial, error) {
+	caPEM = strings.TrimSpace(caPEM)
+	certPEM = strings.TrimSpace(certPEM)
+	keyPEM = strings.TrimSpace(keyPEM)
+	if caPEM != "" || certPEM != "" || keyPEM != "" {
+		if certPEM == "" || keyPEM == "" || (requireCA && caPEM == "") {
+			return certMaterial{}, fmt.Errorf("classicvpn inbound %d has incomplete provisioned certificate material", inboundID)
+		}
+		return certMaterial{ca: caPEM, cert: certPEM, key: keyPEM}, nil
+	}
+	existing := certMaterial{}
+	if reader, ok := m.driver.(readDriver); ok {
+		for _, item := range []struct {
+			path string
+			dst  *string
+		}{{caPath, &existing.ca}, {certPath, &existing.cert}, {keyPath, &existing.key}} {
+			raw, err := reader.ReadFile(item.path)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return certMaterial{}, fmt.Errorf("classicvpn inbound %d read existing %s: %w", inboundID, item.path, err)
+			}
+			if err == nil {
+				*item.dst = strings.TrimSpace(string(raw))
+			}
+		}
+	}
+	if existing.cert != "" && existing.key != "" && (!requireCA || existing.ca != "") {
+		return existing, nil
+	}
+	if existing.ca != "" || existing.cert != "" || existing.key != "" {
+		return certMaterial{}, fmt.Errorf("classicvpn inbound %d has incomplete existing certificate material on disk; refusing to rotate it silently", inboundID)
+	}
+	ca, cert, key, err := generateServerCerts(serverName)
+	if err != nil {
+		return certMaterial{}, fmt.Errorf("classicvpn inbound %d generate server certificate: %w", inboundID, err)
+	}
+	return certMaterial{ca: strings.TrimSpace(ca), cert: strings.TrimSpace(cert), key: strings.TrimSpace(key)}, nil
+}
+
 type l2tpInbound struct {
 	inb      agenthub.SyncInbound
 	settings L2TPSettings
 	clients  []ClientConfig
 }
 
-func (m *Manager) buildL2TPFiles(items []l2tpInbound) []RenderedFile {
+func (m *Manager) buildL2TPFiles(items []l2tpInbound) ([]RenderedFile, error) {
 	var ipsecConf strings.Builder
 	ipsecConf.WriteString("config setup\n  charondebug=\"ike 1, knl 1, cfg 0\"\n  uniqueids=no\n\n")
 	var ipsecSecrets strings.Builder
+	ipsecSecrets.WriteString(managedMarker + "\n")
 	var xl2tpdConf strings.Builder
 	xl2tpdConf.WriteString("[global]\nport = 1701\n\n")
 	var chap strings.Builder
+	chap.WriteString(managedMarker + "\n")
 	files := make([]RenderedFile, 0, len(items)+4)
 	for _, item := range items {
 		inb := item.inb
 		settings := item.settings
-		subnet := settings.SubnetCIDR
-		if subnet == "" {
-			subnet = "10.77.0.0/24"
+		if err := ValidatePreSharedKey(settings.PSK); err != nil {
+			return nil, fmt.Errorf("classicvpn l2tp inbound %d: %w", inb.InboundID, err)
 		}
-		dns := settings.DNS
-		if dns == "" {
-			dns = "1.1.1.1, 8.8.8.8"
+		prefix, err := parseSubnet(settings.SubnetCIDR, "10.77.0.0/24")
+		if err != nil {
+			return nil, fmt.Errorf("classicvpn l2tp inbound %d: %w", inb.InboundID, err)
 		}
-		mtu := settings.MTU
-		if mtu <= 0 {
-			mtu = 1400
+		dnsList, err := parseDNS(settings.DNS, "1.1.1.1, 8.8.8.8")
+		if err != nil {
+			return nil, fmt.Errorf("classicvpn l2tp inbound %d: %w", inb.InboundID, err)
 		}
-		localIP, rangeStart, rangeEnd := subnetRange(subnet)
+		mtu, err := validateMTU(settings.MTU)
+		if err != nil {
+			return nil, fmt.Errorf("classicvpn l2tp inbound %d: %w", inb.InboundID, err)
+		}
+		localIP, rangeStart, rangeEnd := subnetRange(prefix)
 		ipsecConf.WriteString(fmt.Sprintf("conn l2tp-%d\n  keyexchange=ikev1\n  authby=secret\n  type=transport\n  leftprotoport=17/1701\n  rightprotoport=17/%%any\n  auto=add\n\n", inb.InboundID))
-		if strings.TrimSpace(settings.PSK) != "" {
-			ipsecSecrets.WriteString(fmt.Sprintf(": PSK \"%s\"\n", escapeQuotes(settings.PSK)))
-		}
+		ipsecSecrets.WriteString(fmt.Sprintf(": PSK \"%s\"\n", settings.PSK))
 		xl2tpdConf.WriteString(fmt.Sprintf("[lns l2tp-%d]\nip range = %s-%s\nlocal ip = %s\nrequire chap = yes\nrefuse pap = yes\nrequire authentication = yes\npppoptfile = %s\n\n",
 			inb.InboundID, rangeStart, rangeEnd, localIP, m.etcPath("ppp", fmt.Sprintf("options.xl2tpd.%d", inb.InboundID))))
-		pppOpts := fmt.Sprintf("ms-dns %s\nmtu %d\nmru %d\nauth\nlock\nnodefaultroute\nproxyarp\n", strings.TrimSpace(strings.Split(dns, ",")[0]), mtu, mtu)
+		var pppOpts strings.Builder
+		for _, dns := range dnsList {
+			pppOpts.WriteString("ms-dns " + dns + "\n")
+		}
+		pppOpts.WriteString(fmt.Sprintf("mtu %d\nmru %d\nauth\nlock\nnodefaultroute\nproxyarp\n", mtu, mtu))
 		files = append(files, RenderedFile{
 			Path:    m.etcPath("ppp", fmt.Sprintf("options.xl2tpd.%d", inb.InboundID)),
-			Content: []byte(pppOpts),
+			Content: []byte(pppOpts.String()),
 			Perm:    0o644,
 		})
 		for _, cl := range item.clients {
-			if cl.Username == "" || cl.Password == "" {
-				continue
-			}
-			chap.WriteString(fmt.Sprintf("%s * %s *\n", sanitizeToken(cl.Username), sanitizeToken(cl.Password)))
+			chap.WriteString(fmt.Sprintf("%s * %s *\n", cl.Username, cl.Password))
 		}
 	}
 	files = append(files,
@@ -221,43 +555,44 @@ func (m *Manager) buildL2TPFiles(items []l2tpInbound) []RenderedFile {
 		RenderedFile{Path: m.etcPath("xl2tpd", "xl2tpd.conf"), Content: []byte(xl2tpdConf.String()), Perm: 0o644},
 		RenderedFile{Path: m.etcPath("ppp", "chap-secrets"), Content: []byte(chap.String()), Perm: 0o600},
 	)
-	return files
+	return files, nil
 }
 
-func (m *Manager) buildIKEv2Files(inb agenthub.SyncInbound, settings IKEv2Settings, clients []ClientConfig) []RenderedFile {
-	subnet := settings.SubnetCIDR
-	if subnet == "" {
-		subnet = "10.78.0.0/24"
+func (m *Manager) buildIKEv2Files(inb agenthub.SyncInbound, settings IKEv2Settings, clients []ClientConfig) ([]RenderedFile, error) {
+	prefix, err := parseSubnet(settings.SubnetCIDR, "10.78.0.0/24")
+	if err != nil {
+		return nil, fmt.Errorf("classicvpn ikev2 inbound %d: %w", inb.InboundID, err)
 	}
-	dns := settings.DNS
-	if dns == "" {
-		dns = "1.1.1.1"
+	dnsList, err := parseDNS(settings.DNS, "1.1.1.1")
+	if err != nil {
+		return nil, fmt.Errorf("classicvpn ikev2 inbound %d: %w", inb.InboundID, err)
 	}
-	serverID := settings.ServerID
-	if serverID == "" {
-		serverID = "vpn.mixgate.local"
+	if _, err := validateMTU(settings.MTU); err != nil {
+		return nil, fmt.Errorf("classicvpn ikev2 inbound %d: %w", inb.InboundID, err)
+	}
+	serverID, err := validateServerID(settings.ServerID)
+	if err != nil {
+		return nil, fmt.Errorf("classicvpn ikev2 inbound %d: %w", inb.InboundID, err)
 	}
 	certName := fmt.Sprintf("mixgate-%d-cert.pem", inb.InboundID)
 	keyName := fmt.Sprintf("mixgate-%d-key.pem", inb.InboundID)
 	caName := fmt.Sprintf("mixgate-%d-ca.pem", inb.InboundID)
+	caPath := m.etcPath("swanctl", "x509ca", caName)
+	certPath := m.etcPath("swanctl", "x509", certName)
+	keyPath := m.etcPath("swanctl", "private", keyName)
+	certs, err := m.resolveCerts(inb.InboundID, settings.CAPEM, settings.CertPEM, settings.KeyPEM, caPath, certPath, keyPath, serverID, false)
+	if err != nil {
+		return nil, err
+	}
 
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("connections {\n  ikev2-%d {\n    version = 2\n    pools = pool-%d\n    local {\n      auth = pubkey\n      id = %s\n", inb.InboundID, inb.InboundID, sanitizeToken(serverID)))
-	if strings.TrimSpace(settings.CertPEM) != "" {
-		b.WriteString(fmt.Sprintf("      certs = %s\n", certName))
-	}
-	b.WriteString("    }\n    remote {\n      auth = eap-mschapv2\n      eap_id = %any\n    }\n    children {\n      net {\n        local_ts = 0.0.0.0/0\n      }\n    }\n  }\n}\n")
-	b.WriteString(fmt.Sprintf("pools {\n  pool-%d {\n    addrs = %s\n    dns = %s\n  }\n}\n", inb.InboundID, subnet, strings.TrimSpace(strings.Split(dns, ",")[0])))
+	b.WriteString(fmt.Sprintf("connections {\n  ikev2-%d {\n    version = 2\n    pools = pool-%d\n    local {\n      auth = pubkey\n      id = \"%s\"\n      certs = %s\n    }\n    remote {\n      auth = eap-mschapv2\n      eap_id = %%any\n    }\n    children {\n      net {\n        local_ts = 0.0.0.0/0\n      }\n    }\n  }\n}\n", inb.InboundID, inb.InboundID, serverID, certName))
+	b.WriteString(fmt.Sprintf("pools {\n  pool-%d {\n    addrs = %s\n    dns = %s\n  }\n}\n", inb.InboundID, prefix.String(), strings.Join(dnsList, ", ")))
 	b.WriteString("secrets {\n")
 	for i, cl := range clients {
-		if cl.Username == "" || cl.Password == "" {
-			continue
-		}
-		b.WriteString(fmt.Sprintf("  eap-%d-%d {\n    id = %s\n    secret = \"%s\"\n  }\n", inb.InboundID, i+1, sanitizeToken(cl.Username), escapeQuotes(cl.Password)))
+		b.WriteString(fmt.Sprintf("  eap-%d-%d {\n    id = \"%s\"\n    secret = \"%s\"\n  }\n", inb.InboundID, i+1, cl.Username, cl.Password))
 	}
-	if strings.TrimSpace(settings.KeyPEM) != "" {
-		b.WriteString(fmt.Sprintf("  private-%d {\n    file = %s\n  }\n", inb.InboundID, keyName))
-	}
+	b.WriteString(fmt.Sprintf("  private-%d {\n    file = %s\n  }\n", inb.InboundID, keyName))
 	b.WriteString("}\n")
 
 	files := []RenderedFile{{
@@ -265,39 +600,50 @@ func (m *Manager) buildIKEv2Files(inb agenthub.SyncInbound, settings IKEv2Settin
 		Content: []byte(b.String()),
 		Perm:    0o600,
 	}}
-	if strings.TrimSpace(settings.CAPEM) != "" {
-		files = append(files, RenderedFile{Path: m.etcPath("swanctl", "x509ca", caName), Content: []byte(settings.CAPEM), Perm: 0o644})
+	if certs.ca != "" {
+		files = append(files, RenderedFile{Path: caPath, Content: []byte(certs.ca + "\n"), Perm: 0o644})
 	}
-	if strings.TrimSpace(settings.CertPEM) != "" {
-		files = append(files, RenderedFile{Path: m.etcPath("swanctl", "x509", certName), Content: []byte(settings.CertPEM), Perm: 0o644})
-	}
-	if strings.TrimSpace(settings.KeyPEM) != "" {
-		files = append(files, RenderedFile{Path: m.etcPath("swanctl", "private", keyName), Content: []byte(settings.KeyPEM), Perm: 0o600})
-	}
-	return files
+	files = append(files,
+		RenderedFile{Path: certPath, Content: []byte(certs.cert + "\n"), Perm: 0o644},
+		RenderedFile{Path: keyPath, Content: []byte(certs.key + "\n"), Perm: 0o600},
+	)
+	return files, nil
 }
 
-func (m *Manager) buildOpenVPNFiles(inb agenthub.SyncInbound, settings OpenVPNSettings, clients []ClientConfig) []RenderedFile {
-	proto := strings.ToLower(strings.TrimSpace(settings.Transport))
-	if proto != "tcp" {
-		proto = "udp"
+func shellSingleQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+func (m *Manager) buildOpenVPNFiles(inb agenthub.SyncInbound, settings OpenVPNSettings, clients []ClientConfig) ([]RenderedFile, error) {
+	if inb.ListenPort < 1 || inb.ListenPort > 65535 {
+		return nil, fmt.Errorf("classicvpn openvpn inbound %d: invalid listen port %d", inb.InboundID, inb.ListenPort)
 	}
-	cipher := settings.Cipher
-	if cipher == "" {
-		cipher = "AES-256-GCM"
+	proto, err := validateTransport(settings.Transport)
+	if err != nil {
+		return nil, fmt.Errorf("classicvpn openvpn inbound %d: %w", inb.InboundID, err)
 	}
-	digest := settings.AuthDigest
-	if digest == "" {
-		digest = "SHA256"
+	cipher, err := validateOpenVPNCipher(settings.Cipher)
+	if err != nil {
+		return nil, fmt.Errorf("classicvpn openvpn inbound %d: %w", inb.InboundID, err)
 	}
-	subnet := settings.SubnetCIDR
-	if subnet == "" {
-		subnet = "10.79.0.0/24"
+	digest, err := validateOpenVPNDigest(settings.AuthDigest)
+	if err != nil {
+		return nil, fmt.Errorf("classicvpn openvpn inbound %d: %w", inb.InboundID, err)
 	}
-	netIP, mask := cidrToNetworkMask(subnet)
-	dns := strings.TrimSpace(strings.Split(settings.DNS, ",")[0])
-	if dns == "" {
-		dns = "1.1.1.1"
+	prefix, err := parseSubnet(settings.SubnetCIDR, "10.79.0.0/24")
+	if err != nil {
+		return nil, fmt.Errorf("classicvpn openvpn inbound %d: %w", inb.InboundID, err)
+	}
+	netIP, mask := cidrToNetworkMask(prefix)
+	dnsList, err := parseDNS(settings.DNS, "1.1.1.1")
+	if err != nil {
+		return nil, fmt.Errorf("classicvpn openvpn inbound %d: %w", inb.InboundID, err)
+	}
+	if _, err := validateMTU(settings.MTU); err != nil {
+		return nil, fmt.Errorf("classicvpn openvpn inbound %d: %w", inb.InboundID, err)
+	}
+	if err := validateTLSCryptKey(settings.TLSCryptKey); err != nil {
+		return nil, fmt.Errorf("classicvpn openvpn inbound %d: %w", inb.InboundID, err)
 	}
 	base := fmt.Sprintf("mixgate-%d", inb.InboundID)
 	caPath := m.etcPath("openvpn", "server", base+"-ca.pem")
@@ -306,64 +652,92 @@ func (m *Manager) buildOpenVPNFiles(inb agenthub.SyncInbound, settings OpenVPNSe
 	taPath := m.etcPath("openvpn", "server", base+"-ta.key")
 	usersPath := m.etcPath("openvpn", "server", base+".users")
 	authPath := m.etcPath("openvpn", "server", base+"-auth.sh")
+	certs, err := m.resolveCerts(inb.InboundID, settings.CAPEM, settings.ServerCertPEM, settings.ServerKeyPEM, caPath, certPath, keyPath, base+".mixgate.local", true)
+	if err != nil {
+		return nil, err
+	}
 
 	var conf strings.Builder
 	conf.WriteString(fmt.Sprintf("port %d\nproto %s\ndev tun\ntopology subnet\nserver %s %s\ndata-ciphers %s\nauth %s\n", inb.ListenPort, proto, netIP, mask, cipher, digest))
-	conf.WriteString(fmt.Sprintf("ca %s\ncert %s\nkey %s\ndh none\necdh-curve prime256v1\n", caPath, certPath, keyPath))
+	conf.WriteString(fmt.Sprintf("ca %s\ncert %s\nkey %s\ndh none\necdh-curve prime256v1\ntls-version-min 1.2\n", caPath, certPath, keyPath))
 	if strings.TrimSpace(settings.TLSCryptKey) != "" {
 		conf.WriteString(fmt.Sprintf("tls-crypt %s\n", taPath))
 	}
-	conf.WriteString(fmt.Sprintf("script-security 2\nauth-user-pass-verify %s via-env\n", authPath))
-	conf.WriteString(fmt.Sprintf("push \"redirect-gateway def1 bypass-dhcp\"\npush \"dhcp-option DNS %s\"\nkeepalive 10 120\npersist-key\npersist-tun\nverify-client-cert none\nusername-as-common-name\n", dns))
+	conf.WriteString(fmt.Sprintf("script-security 2\nauth-user-pass-verify %s via-env\nverify-client-cert none\nusername-as-common-name\n", authPath))
+	conf.WriteString("push \"redirect-gateway def1 bypass-dhcp\"\n")
+	for _, dns := range dnsList {
+		conf.WriteString(fmt.Sprintf("push \"dhcp-option DNS %s\"\n", dns))
+	}
+	conf.WriteString("keepalive 10 120\npersist-key\npersist-tun\n")
 
 	var users strings.Builder
 	for _, cl := range clients {
-		if cl.Username == "" || cl.Password == "" || strings.ContainsAny(cl.Username, ":\n\r") || strings.ContainsAny(cl.Password, "\n\r") {
-			continue
-		}
-		users.WriteString(fmt.Sprintf("%s:%s\n", sanitizeToken(cl.Username), cl.Password))
+		users.WriteString(fmt.Sprintf("%s:%s\n", cl.Username, cl.Password))
 	}
-	authScript := fmt.Sprintf("#!/bin/sh\nset -eu\nusers_file=%q\nwhile IFS=: read -r stored_user stored_pass; do\n  if [ \"$stored_user\" = \"${username:-}\" ] && [ \"$stored_pass\" = \"${password:-}\" ]; then\n    exit 0\n  fi\ndone < \"$users_file\"\nexit 1\n", usersPath)
+	authScript := "#!/bin/sh\nset -eu\nusers_file=" + shellSingleQuote(usersPath) + "\n" +
+		"if [ -z \"${username:-}\" ] || [ -z \"${password:-}\" ]; then\n  exit 1\nfi\n" +
+		"while IFS=: read -r stored_user stored_pass || [ -n \"$stored_user\" ]; do\n" +
+		"  if [ \"$stored_user\" = \"$username\" ] && [ \"$stored_pass\" = \"$password\" ]; then\n    exit 0\n  fi\n" +
+		"done < \"$users_file\"\nexit 1\n"
 
 	files := []RenderedFile{
 		{Path: m.etcPath("openvpn", "server", base+".conf"), Content: []byte(conf.String()), Perm: 0o600},
 		{Path: usersPath, Content: []byte(users.String()), Perm: 0o600},
 		{Path: authPath, Content: []byte(authScript), Perm: 0o700},
-	}
-	if strings.TrimSpace(settings.CAPEM) != "" {
-		files = append(files, RenderedFile{Path: caPath, Content: []byte(settings.CAPEM), Perm: 0o644})
-	}
-	if strings.TrimSpace(settings.ServerCertPEM) != "" {
-		files = append(files, RenderedFile{Path: certPath, Content: []byte(settings.ServerCertPEM), Perm: 0o644})
-	}
-	if strings.TrimSpace(settings.ServerKeyPEM) != "" {
-		files = append(files, RenderedFile{Path: keyPath, Content: []byte(settings.ServerKeyPEM), Perm: 0o600})
+		{Path: caPath, Content: []byte(certs.ca + "\n"), Perm: 0o644},
+		{Path: certPath, Content: []byte(certs.cert + "\n"), Perm: 0o644},
+		{Path: keyPath, Content: []byte(certs.key + "\n"), Perm: 0o600},
 	}
 	if strings.TrimSpace(settings.TLSCryptKey) != "" {
-		files = append(files, RenderedFile{Path: taPath, Content: []byte(settings.TLSCryptKey), Perm: 0o600})
+		files = append(files, RenderedFile{Path: taPath, Content: []byte(strings.TrimSpace(settings.TLSCryptKey) + "\n"), Perm: 0o600})
 	}
-	return files
+	return files, nil
+}
+
+func stripControlAndSpace(value string) string {
+	for i, r := range value {
+		if r <= 0x20 || r == 0x7f {
+			return value[:i]
+		}
+	}
+	return value
+}
+
+var pemLineRe = regexp.MustCompile(`^(-----BEGIN [A-Za-z0-9 ]+-----|-----END [A-Za-z0-9 ]+-----|[A-Za-z0-9+/=_-]+)$`)
+
+func sanitizePEMBlock(value string) string {
+	var kept []string
+	for _, line := range strings.Split(value, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && pemLineRe.MatchString(trimmed) {
+			kept = append(kept, trimmed)
+		}
+	}
+	return strings.Join(kept, "\n")
 }
 
 func BuildOpenVPNClientProfile(host string, port int, settings OpenVPNSettings, client ClientConfig) string {
-	proto := strings.ToLower(strings.TrimSpace(settings.Transport))
-	if proto != "tcp" {
+	proto, err := validateTransport(settings.Transport)
+	if err != nil {
 		proto = "udp"
 	}
-	cipher := settings.Cipher
-	if cipher == "" {
+	cipher, err := validateOpenVPNCipher(settings.Cipher)
+	if err != nil {
 		cipher = "AES-256-GCM"
 	}
-	digest := settings.AuthDigest
-	if digest == "" {
+	digest, err := validateOpenVPNDigest(settings.AuthDigest)
+	if err != nil {
 		digest = "SHA256"
 	}
+	safeHost := stripControlAndSpace(host)
+	username := stripControlAndSpace(client.Username)
+	password := stripControlAndSpace(client.Password)
 
 	var b strings.Builder
 	b.WriteString("client\n")
 	b.WriteString("dev tun\n")
 	b.WriteString(fmt.Sprintf("proto %s\n", proto))
-	b.WriteString(fmt.Sprintf("remote %s %d\n", host, port))
+	b.WriteString(fmt.Sprintf("remote %s %d\n", safeHost, port))
 	b.WriteString("resolv-retry infinite\n")
 	b.WriteString("nobind\n")
 	b.WriteString("persist-key\n")
@@ -371,16 +745,25 @@ func BuildOpenVPNClientProfile(host string, port int, settings OpenVPNSettings, 
 	b.WriteString(fmt.Sprintf("data-ciphers %s\n", cipher))
 	b.WriteString(fmt.Sprintf("auth %s\n", digest))
 	b.WriteString("remote-cert-tls server\n")
-	b.WriteString("<auth-user-pass>\n")
-	b.WriteString(client.Username + "\n")
-	b.WriteString(client.Password + "\n")
-	b.WriteString("</auth-user-pass>\n")
-	if settings.CAPEM != "" {
-		b.WriteString("<ca>\n" + strings.TrimSpace(settings.CAPEM) + "\n</ca>\n")
+	b.WriteString("auth-nocache\n")
+	if username != "" && password != "" {
+		b.WriteString("<auth-user-pass>\n")
+		b.WriteString(username + "\n")
+		b.WriteString(password + "\n")
+		b.WriteString("</auth-user-pass>\n")
 	}
-	if settings.TLSCryptKey != "" {
-		b.WriteString("<tls-crypt>\n" + strings.TrimSpace(settings.TLSCryptKey) + "\n</tls-crypt>\n")
+	if ca := sanitizePEMBlock(settings.CAPEM); ca != "" {
+		b.WriteString("<ca>\n" + ca + "\n</ca>\n")
 	}
+	if ta := sanitizePEMBlock(settings.TLSCryptKey); ta != "" {
+		b.WriteString("<tls-crypt>\n" + ta + "\n</tls-crypt>\n")
+	}
+	return b.String()
+}
+
+func xmlEscape(value string) string {
+	var b strings.Builder
+	_ = xml.EscapeText(&b, []byte(value))
 	return b.String()
 }
 
@@ -414,7 +797,18 @@ func BuildIKEv2MobileConfig(host string, settings IKEv2Settings, client ClientCo
     </dict>
   </array>
 </dict>
-</plist>`, host, host, serverID, client.Username, client.Password)
+</plist>`, xmlEscape(host), xmlEscape(host), xmlEscape(serverID), xmlEscape(client.Username), xmlEscape(client.Password))
+}
+
+func (m *Manager) stopService(service string) error {
+	driver, ok := m.driver.(stopDriver)
+	if !ok {
+		return fmt.Errorf("classicvpn driver cannot stop service %s", service)
+	}
+	if err := driver.StopService(service); err != nil {
+		return fmt.Errorf("classicvpn stop %s: %w", service, err)
+	}
+	return nil
 }
 
 func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
@@ -425,26 +819,50 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 	services := make(map[string]bool)
 	var l2tpItems []l2tpInbound
 	nextActive := make(map[int64]string)
+	seenInbound := make(map[int64]bool)
+	chapCredentials := make(map[string]string)
 
 	for _, inb := range inbounds {
 		if inb.Engine != "classic_vpn" || !inb.Enabled {
 			continue
 		}
+		if inb.InboundID <= 0 {
+			return fmt.Errorf("classicvpn inbound id %d is invalid", inb.InboundID)
+		}
+		if seenInbound[inb.InboundID] {
+			return fmt.Errorf("classicvpn inbound %d appears more than once in sync state", inb.InboundID)
+		}
+		seenInbound[inb.InboundID] = true
 		clients := make([]ClientConfig, 0, len(inb.Clients))
+		seenUsername := make(map[string]bool)
 		for _, cl := range inb.Clients {
 			if !cl.Enabled {
 				continue
 			}
 			var cc ClientConfig
-			if err := json.Unmarshal(cl.Config, &cc); err == nil && cc.Username != "" {
-				clients = append(clients, cc)
+			if err := json.Unmarshal(cl.Config, &cc); err != nil {
+				return fmt.Errorf("classicvpn inbound %d client %d config: %w", inb.InboundID, cl.ClientID, err)
 			}
+			if err := ValidateClientCredentials(cc.Username, cc.Password); err != nil {
+				return fmt.Errorf("classicvpn inbound %d client %d: %w", inb.InboundID, cl.ClientID, err)
+			}
+			if seenUsername[cc.Username] {
+				return fmt.Errorf("classicvpn inbound %d has duplicate username %q", inb.InboundID, cc.Username)
+			}
+			seenUsername[cc.Username] = true
+			clients = append(clients, cc)
 		}
 		switch inb.Protocol {
 		case "l2tp_ipsec":
 			var st L2TPSettings
 			if err := json.Unmarshal(inb.Settings, &st); err != nil {
 				return fmt.Errorf("classicvpn l2tp inbound %d settings: %w", inb.InboundID, err)
+			}
+			for _, cc := range clients {
+				if existing, ok := chapCredentials[cc.Username]; ok && existing != cc.Password {
+					return fmt.Errorf("classicvpn l2tp username %q has conflicting passwords across inbounds", cc.Username)
+				}
+				chapCredentials[cc.Username] = cc.Password
 			}
 			l2tpItems = append(l2tpItems, l2tpInbound{inb: inb, settings: st, clients: clients})
 			services["strongswan"] = true
@@ -454,7 +872,11 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			if err := json.Unmarshal(inb.Settings, &st); err != nil {
 				return fmt.Errorf("classicvpn ikev2 inbound %d settings: %w", inb.InboundID, err)
 			}
-			files = append(files, m.buildIKEv2Files(inb, st, clients)...)
+			built, err := m.buildIKEv2Files(inb, st, clients)
+			if err != nil {
+				return err
+			}
+			files = append(files, built...)
 			services["strongswan"] = true
 			services["swanctl"] = true
 		case "openvpn":
@@ -462,43 +884,89 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			if err := json.Unmarshal(inb.Settings, &st); err != nil {
 				return fmt.Errorf("classicvpn openvpn inbound %d settings: %w", inb.InboundID, err)
 			}
-			files = append(files, m.buildOpenVPNFiles(inb, st, clients)...)
+			built, err := m.buildOpenVPNFiles(inb, st, clients)
+			if err != nil {
+				return err
+			}
+			files = append(files, built...)
 			services[fmt.Sprintf("openvpn-server@mixgate-%d", inb.InboundID)] = true
 		default:
-			continue
+			return fmt.Errorf("classicvpn inbound %d has unsupported protocol %q", inb.InboundID, inb.Protocol)
 		}
 		nextActive[inb.InboundID] = inb.Protocol
 	}
 	if len(l2tpItems) > 0 {
-		files = append(files, m.buildL2TPFiles(l2tpItems)...)
+		built, err := m.buildL2TPFiles(l2tpItems)
+		if err != nil {
+			return err
+		}
+		files = append(files, built...)
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	nextApplied := make(map[string]bool, len(files))
+	for _, f := range files {
+		if nextApplied[f.Path] {
+			return fmt.Errorf("classicvpn generated duplicate file path %s", f.Path)
+		}
+		nextApplied[f.Path] = true
+	}
+
+	staleSet := make(map[string]bool)
+	for path := range m.applied {
+		if !nextApplied[path] {
+			staleSet[path] = true
+		}
+	}
+	if scanner, ok := m.driver.(managedFilesDriver); ok {
+		managed, err := scanner.ManagedFiles(m.root)
+		if err != nil {
+			return fmt.Errorf("classicvpn scan managed files: %w", err)
+		}
+		for _, path := range managed {
+			if !nextApplied[path] {
+				staleSet[path] = true
+			}
+		}
+	}
 
 	if err := m.driver.ApplyFiles(files); err != nil {
 		return fmt.Errorf("classicvpn apply files: %w", err)
 	}
-	nextApplied := make(map[string]bool, len(files))
-	for _, f := range files {
-		nextApplied[f.Path] = true
-	}
-	var stale []string
-	for path := range m.applied {
-		if !nextApplied[path] {
-			stale = append(stale, path)
-		}
+
+	var errs []error
+	stale := make([]string, 0, len(staleSet))
+	for path := range staleSet {
+		stale = append(stale, path)
 	}
 	sort.Strings(stale)
-	var errs []error
 	if len(stale) > 0 {
 		if err := m.driver.RemoveFiles(stale); err != nil {
 			errs = append(errs, fmt.Errorf("classicvpn remove stale files: %w", err))
 		}
 	}
-	m.applied = nextApplied
-	m.active = nextActive
 
-	ordered := make([]string, 0, len(services))
+	var removedServices []string
+	for svc := range m.services {
+		if !services[svc] {
+			removedServices = append(removedServices, svc)
+		}
+	}
+	sort.Strings(removedServices)
+	reloadSet := make(map[string]bool, len(services))
 	for svc := range services {
+		reloadSet[svc] = true
+	}
+	for _, svc := range removedServices {
+		if svc == "swanctl" && services["strongswan"] {
+			reloadSet["swanctl"] = true
+			continue
+		}
+		if err := m.stopService(svc); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	ordered := make([]string, 0, len(reloadSet))
+	for svc := range reloadSet {
 		ordered = append(ordered, svc)
 	}
 	sort.Strings(ordered)
@@ -507,45 +975,112 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			errs = append(errs, fmt.Errorf("classicvpn reload %s: %w", svc, err))
 		}
 	}
-	return errors.Join(errs...)
+	if len(errs) > 0 {
+		for path := range nextApplied {
+			m.applied[path] = true
+		}
+		for svc := range services {
+			m.services[svc] = true
+		}
+		return errors.Join(errs...)
+	}
+	m.applied = nextApplied
+	m.active = nextActive
+	m.services = services
+	return nil
+}
+
+func (m *Manager) StopAllWithError() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ordered := make([]string, 0, len(m.services))
+	for svc := range m.services {
+		ordered = append(ordered, svc)
+	}
+	sort.Strings(ordered)
+	var errs []error
+	failed := make(map[string]bool)
+	for _, svc := range ordered {
+		if err := m.stopService(svc); err != nil {
+			errs = append(errs, err)
+			failed[svc] = true
+		}
+	}
+	if len(errs) > 0 {
+		m.services = failed
+		return errors.Join(errs...)
+	}
+	m.services = make(map[string]bool)
+	m.active = make(map[int64]string)
+	return nil
 }
 
 func (m *Manager) StopAll() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.active = make(map[int64]string)
-}
-
-func subnetRange(cidr string) (localIP, startIP, endIP string) {
-	ip, ipNet, err := net.ParseCIDR(cidr)
-	if err != nil || ip.To4() == nil {
-		return "10.77.0.1", "10.77.0.10", "10.77.0.250"
+	if err := m.StopAllWithError(); err != nil {
+		fmt.Fprintf(os.Stderr, "classicvpn stop: %v\n", err)
 	}
-	b := ipNet.IP.To4()
-	return fmt.Sprintf("%d.%d.%d.1", b[0], b[1], b[2]),
-		fmt.Sprintf("%d.%d.%d.10", b[0], b[1], b[2]),
-		fmt.Sprintf("%d.%d.%d.250", b[0], b[1], b[2])
 }
 
-func cidrToNetworkMask(cidr string) (string, string) {
-	_, ipNet, err := net.ParseCIDR(cidr)
-	if err != nil || ipNet.IP.To4() == nil {
-		return "10.79.0.0", "255.255.255.0"
+var (
+	optionsXL2TPDRe = regexp.MustCompile(`^options\.xl2tpd\.[0-9]+$`)
+	openVPNFileRe   = regexp.MustCompile(`^mixgate-[0-9]+(\.conf|\.users|-auth\.sh|-ca\.pem|-cert\.pem|-key\.pem|-ta\.key)$`)
+	ikeConfRe       = regexp.MustCompile(`^mixgate-ikev2-[0-9]+\.conf$`)
+	ikeCARe         = regexp.MustCompile(`^mixgate-[0-9]+-ca\.pem$`)
+	ikeCertRe       = regexp.MustCompile(`^mixgate-[0-9]+-cert\.pem$`)
+	ikeKeyRe        = regexp.MustCompile(`^mixgate-[0-9]+-key\.pem$`)
+)
+
+func isManagedPath(root, path string, content []byte) bool {
+	rel, err := filepath.Rel(filepath.Join(root, "etc"), path)
+	if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
 	}
-	m := ipNet.Mask
-	return ipNet.IP.To4().String(), fmt.Sprintf("%d.%d.%d.%d", m[0], m[1], m[2], m[3])
-}
-
-func sanitizeToken(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' || r == '@' {
-			b.WriteRune(r)
-		}
+	parts := strings.Split(rel, string(filepath.Separator))
+	switch {
+	case len(parts) == 1 && parts[0] == "ipsec.conf":
+		return strings.Contains(string(content), "conn l2tp-")
+	case len(parts) == 1 && parts[0] == "ipsec.secrets":
+		return strings.Contains(string(content), managedMarker)
+	case len(parts) == 2 && parts[0] == "xl2tpd" && parts[1] == "xl2tpd.conf":
+		return strings.Contains(string(content), "[lns l2tp-")
+	case len(parts) == 2 && parts[0] == "ppp" && parts[1] == "chap-secrets":
+		return strings.Contains(string(content), managedMarker)
+	case len(parts) == 2 && parts[0] == "ppp":
+		return optionsXL2TPDRe.MatchString(parts[1])
+	case len(parts) == 3 && parts[0] == "openvpn" && parts[1] == "server":
+		return openVPNFileRe.MatchString(parts[2])
+	case len(parts) == 3 && parts[0] == "swanctl" && parts[1] == "conf.d":
+		return ikeConfRe.MatchString(parts[2])
+	case len(parts) == 3 && parts[0] == "swanctl" && parts[1] == "x509ca":
+		return ikeCARe.MatchString(parts[2])
+	case len(parts) == 3 && parts[0] == "swanctl" && parts[1] == "x509":
+		return ikeCertRe.MatchString(parts[2])
+	case len(parts) == 3 && parts[0] == "swanctl" && parts[1] == "private":
+		return ikeKeyRe.MatchString(parts[2])
+	default:
+		return false
 	}
-	return b.String()
 }
 
-func escapeQuotes(s string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(s, "\\", ""), "\"", "")
+func managedCandidateDirs(root string) []string {
+	etc := filepath.Join(root, "etc")
+	return []string{
+		etc,
+		filepath.Join(etc, "xl2tpd"),
+		filepath.Join(etc, "ppp"),
+		filepath.Join(etc, "openvpn", "server"),
+		filepath.Join(etc, "swanctl", "conf.d"),
+		filepath.Join(etc, "swanctl", "x509ca"),
+		filepath.Join(etc, "swanctl", "x509"),
+		filepath.Join(etc, "swanctl", "private"),
+	}
+}
+
+func inboundIDFromService(service string) (int64, bool) {
+	const prefix = "openvpn-server@mixgate-"
+	if !strings.HasPrefix(service, prefix) {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(service, prefix), 10, 64)
+	return id, err == nil && id > 0
 }

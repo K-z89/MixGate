@@ -4,6 +4,7 @@ package wg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -44,8 +45,53 @@ type trackedNAT struct {
 }
 
 type LinuxDriver struct {
-	mu         sync.Mutex
-	appliedNAT map[string]trackedNAT
+	mu           sync.Mutex
+	appliedNAT   map[string]trackedNAT
+	runner       CommandRunner
+	linkByName   func(string) (netlink.Link, error)
+	linkDel      func(netlink.Link) error
+	writeFile    func(string, []byte, os.FileMode) error
+	detectEgress func(bool) (string, error)
+}
+
+func (d *LinuxDriver) commandRunner() CommandRunner {
+	if d.runner != nil {
+		return d.runner
+	}
+	return execCommandRunner{}
+}
+
+func (d *LinuxDriver) lookupLink(name string) (netlink.Link, error) {
+	if d.linkByName != nil {
+		return d.linkByName(name)
+	}
+	return netlink.LinkByName(name)
+}
+
+func (d *LinuxDriver) deleteLink(link netlink.Link) error {
+	if d.linkDel != nil {
+		return d.linkDel(link)
+	}
+	return netlink.LinkDel(link)
+}
+
+func (d *LinuxDriver) writeProcFile(path string, data []byte) error {
+	if d.writeFile != nil {
+		return d.writeFile(path, data, 0o644)
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+func (d *LinuxDriver) egressInterface(isIPv6 bool) (string, error) {
+	if d.detectEgress != nil {
+		return d.detectEgress(isIPv6)
+	}
+	return detectDefaultEgressInterface(isIPv6)
+}
+
+func isLinkNotFound(err error) bool {
+	var notFound netlink.LinkNotFoundError
+	return errors.As(err, &notFound)
 }
 
 func NewDefaultDriver() Driver {
@@ -58,9 +104,55 @@ func (d *LinuxDriver) ReconcileInterface(spec InterfaceSpec) error {
 	if err := ValidateInterfaceName(spec.InterfaceName); err != nil {
 		return err
 	}
-
-	link, err := netlink.LinkByName(spec.InterfaceName)
+	privKey, err := wgtypes.ParseKey(spec.PrivateKey)
 	if err != nil {
+		return fmt.Errorf("parse wg private key for %s: %w", spec.InterfaceName, err)
+	}
+	peerConfigs := make([]wgtypes.PeerConfig, 0, len(spec.Peers))
+	for _, peer := range spec.Peers {
+		pubKey, err := wgtypes.ParseKey(peer.PublicKey)
+		if err != nil {
+			return fmt.Errorf("parse wg peer public key for client %d on %s: %w", peer.ClientID, spec.InterfaceName, err)
+		}
+		if len(peer.AllowedIPs) == 0 {
+			return fmt.Errorf("wg peer for client %d on %s has no allowed ips", peer.ClientID, spec.InterfaceName)
+		}
+		allowed := make([]net.IPNet, 0, len(peer.AllowedIPs))
+		for _, cidr := range peer.AllowedIPs {
+			_, ipNet, parseErr := net.ParseCIDR(cidr)
+			if parseErr != nil || ipNet == nil {
+				return fmt.Errorf("parse wg peer allowed ip %q for client %d on %s: %w", cidr, peer.ClientID, spec.InterfaceName, parseErr)
+			}
+			allowed = append(allowed, *ipNet)
+		}
+		pc := wgtypes.PeerConfig{
+			PublicKey:         pubKey,
+			ReplaceAllowedIPs: true,
+			AllowedIPs:        allowed,
+		}
+		if peer.PresharedKey != "" {
+			psk, pskErr := wgtypes.ParseKey(peer.PresharedKey)
+			if pskErr != nil {
+				return fmt.Errorf("parse wg peer preshared key for client %d on %s: %w", peer.ClientID, spec.InterfaceName, pskErr)
+			}
+			pc.PresharedKey = &psk
+		}
+		peerConfigs = append(peerConfigs, pc)
+	}
+	var addr *netlink.Addr
+	if spec.AddressCIDR != "" {
+		parsed, err := netlink.ParseAddr(spec.AddressCIDR)
+		if err != nil {
+			return fmt.Errorf("parse cidr %s: %w", spec.AddressCIDR, err)
+		}
+		addr = parsed
+	}
+
+	link, err := d.lookupLink(spec.InterfaceName)
+	if err != nil {
+		if !isLinkNotFound(err) {
+			return fmt.Errorf("lookup wg interface %s: %w", spec.InterfaceName, err)
+		}
 		la := netlink.NewLinkAttrs()
 		la.Name = spec.InterfaceName
 		la.MTU = spec.MTU
@@ -68,7 +160,7 @@ func (d *LinuxDriver) ReconcileInterface(spec InterfaceSpec) error {
 		if addErr := netlink.LinkAdd(wgLink); addErr != nil {
 			return fmt.Errorf("create wg interface %s: %w", spec.InterfaceName, addErr)
 		}
-		link, err = netlink.LinkByName(spec.InterfaceName)
+		link, err = d.lookupLink(spec.InterfaceName)
 		if err != nil {
 			return fmt.Errorf("lookup created wg interface %s: %w", spec.InterfaceName, err)
 		}
@@ -80,12 +172,11 @@ func (d *LinuxDriver) ReconcileInterface(spec InterfaceSpec) error {
 		}
 	}
 
-	if spec.AddressCIDR != "" {
-		addr, err := netlink.ParseAddr(spec.AddressCIDR)
+	if addr != nil {
+		existingAddrs, err := netlink.AddrList(link, netlink.FAMILY_ALL)
 		if err != nil {
-			return fmt.Errorf("parse cidr %s: %w", spec.AddressCIDR, err)
+			return fmt.Errorf("list addresses on %s: %w", spec.InterfaceName, err)
 		}
-		existingAddrs, _ := netlink.AddrList(link, netlink.FAMILY_ALL)
 		hasAddr := false
 		for _, ea := range existingAddrs {
 			if ea.IPNet.String() == addr.IPNet.String() {
@@ -110,37 +201,6 @@ func (d *LinuxDriver) ReconcileInterface(spec InterfaceSpec) error {
 	}
 	defer client.Close()
 
-	privKey, err := wgtypes.ParseKey(spec.PrivateKey)
-	if err != nil {
-		return fmt.Errorf("parse wg private key: %w", err)
-	}
-
-	peerConfigs := make([]wgtypes.PeerConfig, 0, len(spec.Peers))
-	for _, p := range spec.Peers {
-		pubKey, err := wgtypes.ParseKey(p.PublicKey)
-		if err != nil {
-			continue
-		}
-		allowed := make([]net.IPNet, 0, len(p.AllowedIPs))
-		for _, cidr := range p.AllowedIPs {
-			_, ipNet, parseErr := net.ParseCIDR(cidr)
-			if parseErr == nil && ipNet != nil {
-				allowed = append(allowed, *ipNet)
-			}
-		}
-		pc := wgtypes.PeerConfig{
-			PublicKey:         pubKey,
-			ReplaceAllowedIPs: true,
-			AllowedIPs:        allowed,
-		}
-		if p.PresharedKey != "" {
-			if psk, pskErr := wgtypes.ParseKey(p.PresharedKey); pskErr == nil {
-				pc.PresharedKey = &psk
-			}
-		}
-		peerConfigs = append(peerConfigs, pc)
-	}
-
 	listenPort := spec.ListenPort
 	cfg := wgtypes.Config{
 		PrivateKey:   &privKey,
@@ -159,7 +219,7 @@ func (d *LinuxDriver) ReconcileInterface(spec InterfaceSpec) error {
 }
 
 func (d *LinuxDriver) configureNATAndForwarding(spec InterfaceSpec) error {
-	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n"), 0o644); err != nil {
+	if err := d.writeProcFile("/proc/sys/net/ipv4/ip_forward", []byte("1\n")); err != nil {
 		return fmt.Errorf("enable ipv4 ip_forward: %w", err)
 	}
 	if spec.AddressCIDR == "" {
@@ -170,10 +230,12 @@ func (d *LinuxDriver) configureNATAndForwarding(spec InterfaceSpec) error {
 		return err
 	}
 	if isIPv6 {
-		_ = os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("1\n"), 0o644)
+		if err := d.writeProcFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("1\n")); err != nil {
+			return fmt.Errorf("enable ipv6 forwarding: %w", err)
+		}
 	}
 
-	wanIface, err := detectDefaultEgressInterface(isIPv6)
+	wanIface, err := d.egressInterface(isIPv6)
 	if err != nil {
 		return fmt.Errorf("detect default egress interface: %w", err)
 	}
@@ -186,20 +248,26 @@ func (d *LinuxDriver) configureNATAndForwarding(spec InterfaceSpec) error {
 		bin = "ip6tables"
 	}
 
-	runner := execCommandRunner{}
+	runner := d.commandRunner()
 	d.mu.Lock()
-	if prev, exists := d.appliedNAT[spec.InterfaceName]; exists {
-		_ = RemoveNATRules(runner, prev.bin, prev.rules)
+	if d.appliedNAT == nil {
+		d.appliedNAT = make(map[string]trackedNAT)
 	}
+	prev, exists := d.appliedNAT[spec.InterfaceName]
 	d.mu.Unlock()
-
-	if err := ApplyNATRules(runner, bin, rules); err != nil {
-		return err
+	if exists && (prev.bin != bin || !natRulesEqual(prev.rules, rules)) {
+		if err := RemoveNATRules(runner, prev.bin, prev.rules); err != nil {
+			return fmt.Errorf("remove previous wg nat rules on %s: %w", spec.InterfaceName, err)
+		}
 	}
 
 	d.mu.Lock()
 	d.appliedNAT[spec.InterfaceName] = trackedNAT{bin: bin, rules: rules}
 	d.mu.Unlock()
+
+	if err := ApplyNATRules(runner, bin, rules); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -237,18 +305,31 @@ func isDefaultRoute(dst *net.IPNet) bool {
 func (d *LinuxDriver) RemoveInterface(name string) error {
 	d.mu.Lock()
 	prev, exists := d.appliedNAT[name]
-	delete(d.appliedNAT, name)
 	d.mu.Unlock()
 
 	if exists {
-		_ = RemoveNATRules(execCommandRunner{}, prev.bin, prev.rules)
+		if err := RemoveNATRules(d.commandRunner(), prev.bin, prev.rules); err != nil {
+			return fmt.Errorf("remove wg nat rules on %s: %w", name, err)
+		}
 	}
 
-	link, err := netlink.LinkByName(name)
+	link, err := d.lookupLink(name)
 	if err != nil {
-		return nil
+		if isLinkNotFound(err) {
+			d.mu.Lock()
+			delete(d.appliedNAT, name)
+			d.mu.Unlock()
+			return nil
+		}
+		return fmt.Errorf("lookup wg interface %s for removal: %w", name, err)
 	}
-	return netlink.LinkDel(link)
+	if err := d.deleteLink(link); err != nil {
+		return fmt.Errorf("delete wg interface %s: %w", name, err)
+	}
+	d.mu.Lock()
+	delete(d.appliedNAT, name)
+	d.mu.Unlock()
+	return nil
 }
 
 func (d *LinuxDriver) ListPeers(ifaceName string) ([]PeerObservation, error) {
