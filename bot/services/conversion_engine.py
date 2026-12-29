@@ -892,7 +892,7 @@ async def apply_loyalty_cashback(
 
     from user_manager import add_balance
 
-    new_balance = add_balance(user_id, cashback)
+    new_balance = add_balance(user_id, cashback, reason='loyalty_cashback', ref_key=f'loyalty-cashback:{order_id}')
     update_order(order_id, cashback_granted=True, cashback_amount=cashback)
 
     try:
@@ -974,7 +974,7 @@ async def try_grant_optional_channel_reward(
         amt = max(1000, int(reward_cfg.get("amount_toman") or 10000))
         from user_manager import add_balance
 
-        new_bal = add_balance(user_id, amt)
+        new_bal = add_balance(user_id, amt, reason='optional_channel_reward', ref_key=f'optional-channel-reward:{user_id}')
         reward_desc_fa = f"<b>{amt:,} تومان اعتبار هدیه</b> به کیف پول شما (موجودی: {new_bal:,} تومان)"
         reward_desc_en = f"<b>{amt:,} Toman wallet credit</b> (Balance: {new_bal:,} Toman)"
 

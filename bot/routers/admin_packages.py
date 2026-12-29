@@ -433,7 +433,7 @@ async def admin_pgift_create_select_pkg(callback: CallbackQuery):
         await callback.answer(t('admin_pgift_no_packages', lang), show_alert=True)
         return
     pass
-    _pgift_is_wg = False
+    _pgift_is_wg = str(cat.get('panel_type') or '') == 'mixgate_wg'
     cat_name = (cat.get('name') if lang == "fa" else cat.get('name_en') or cat.get('name')) or f"#{cat_id}"
     buttons = []
     for pkg in cat.get('packages', []):
@@ -1505,7 +1505,7 @@ async def get_ready_packages_text(lang: str = "fa") -> tuple:
                 pkg_count = len(cat.get('packages', []))
                 cat_disc = int(cat.get('discount_percent') or 0)
                 disc_tag = f" · 🏷️ {cat_disc}%" if cat_disc > 0 else ""
-                _cat_is_wg = False
+                _cat_is_wg = str(cat.get('panel_type') or '') == 'mixgate_wg'
                 text += f"\n{cat.get('icon', '📦')} {safe_html(cat.get('name'))} - {status} ({pkg_count}){disc_tag}\n"
                 for pkg in cat.get('packages', []):
                     pkg_status = "✅" if pkg.get('is_active', True) else "❌"
@@ -1600,7 +1600,7 @@ async def get_ready_packages_text(lang: str = "fa") -> tuple:
                 pkg_count = len(cat.get('packages', []))
                 cat_disc = int(cat.get('discount_percent') or 0)
                 disc_tag = f" · 🏷️ {cat_disc}%" if cat_disc > 0 else ""
-                _cat_is_wg = False
+                _cat_is_wg = str(cat.get('panel_type') or '') == 'mixgate_wg'
                 text += f"\n{cat.get('icon', '📦')} {safe_html(cat.get('name_en', cat.get('name')))} - {status} ({pkg_count}){disc_tag}\n"
                 for pkg in cat.get('packages', []):
                     pkg_status = "✅" if pkg.get('is_active', True) else "❌"
@@ -2678,8 +2678,8 @@ async def admin_category_edit(callback: CallbackQuery):
     
     status_text = ("🟢 فعال" if lang == "fa" else "🟢 Active") if category.get('is_active', True) else ("🔴 غیرفعال" if lang == "fa" else "🔴 Inactive")
     pass
-    is_wg_cat = False
-    wg_cfg = get_category_wg_config_file(category) if is_wg_cat else None
+    is_wg_cat = str(category.get('panel_type') or '') == 'mixgate_wg'
+    wg_cfg = (category.get('wg_config_file') or get_category_wg_config_file(category)) if is_wg_cat else None
 
     inbound_ids = category.get('inbound_ids', [])
     if not inbound_ids:
@@ -2893,8 +2893,7 @@ async def admin_package_edit(callback: CallbackQuery):
         await callback.answer(t('i18n_package_or_category_not_found', lang), show_alert=True)
         return
     
-    pass
-    is_wg_cat = False
+    is_wg_cat = str(category.get('panel_type') or '') == 'mixgate_wg'
 
     volume_display = "♾️ نامحدود" if package.get('volume', 0) == 0 else f"{package.get('volume', 0)} GB"
     
@@ -3183,7 +3182,7 @@ async def save_package_edit(message: Message):
     try:
         pass
         target_cat = find_category_by_id(category_id)
-        is_wg_cat = False
+        is_wg_cat = str((target_cat or {}).get('panel_type') or '') == 'mixgate_wg'
 
         new_value = int(message.text.replace(',', '').replace(' ', '').strip())
         if edit_field == 'volume':
@@ -3990,7 +3989,7 @@ async def admin_category_panel_menu(callback: CallbackQuery):
         await safe_answer(callback, t('i18n_category_not_found_bang', lang), alert=True)
         return
 
-    is_wg = False
+    is_wg = str(category.get('panel_type') or '') == 'mixgate_wg'
     cur_label = ("🔴 وایرگارد (MixGate WG)" if is_wg else "🔵 MixGate (MixGate)") if lang == "fa" else ("🔴 WireGuard (MixGate WG)" if is_wg else "🔵 MixGate (MixGate)")
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
@@ -4617,10 +4616,9 @@ async def admin_package_add_category(callback: CallbackQuery):
         'package_data': {}
     }
     
-    pass
     target_cat = find_category_by_id(category_id)
     prompt_msg = t('b_add_new_package_step_1_of_315fb6aa4f', lang)
-    if False:
+    if str((target_cat or {}).get('panel_type') or '') == 'mixgate_wg':
         wg_note = (
             "\n\n⚠️ <i>این دسته روی پنل وایرگارد است (حجم بین 1 تا 1024 گیگابایت؛ عدد 0 مجاز نیست).</i>"
             if lang == "fa"
@@ -4717,7 +4715,7 @@ async def admin_package_add_process(message: Message):
     try:
         pass
         target_cat = find_category_by_id(category_id)
-        is_wg_cat = False
+        is_wg_cat = str((target_cat or {}).get('panel_type') or '') == 'mixgate_wg'
 
         if step == 'volume':
             volume = int(message.text.replace(',', '').replace(' ', '').strip())

@@ -986,7 +986,7 @@ async def show_category_packages(callback: CallbackQuery):
         if order:
             email = order.get('email', '')
             pass
-            _is_wg_order = False
+            _is_wg_order = str(order.get('panel_type') or '') == 'mixgate_wg'
 
             total_bytes = None
             used_bytes = 0
@@ -1128,7 +1128,7 @@ async def show_category_packages(callback: CallbackQuery):
     )
 
     pass
-    _is_wg_category = False
+    _is_wg_category = str(category.get('panel_type') or '') == 'mixgate_wg'
 
     auto_popular_pid = None
     if not is_extend:
@@ -1500,7 +1500,7 @@ async def buy_specific_package(callback: CallbackQuery):
     days = package.get('days', 30)
     original_price = package.get('price', 0)
     pass
-    _pkg_is_wg = False
+    _pkg_is_wg = str(category.get('panel_type') or '') == 'mixgate_wg'
     ip_limit = 0 if _pkg_is_wg else package.get('ip_limit', 0)
     volume_display = format_package_volume(volume, lang)
     if _pkg_is_wg:
@@ -1868,171 +1868,84 @@ async def _process_pay_ready_package_balance(callback: CallbackQuery, user_id: i
     except (ValueError, IndexError):
         await callback.answer(t('i18n_process_error', get_user(callback.from_user.id).get('lang', 'fa')), show_alert=True)
         return
-    
     category = None
     package = None
-    
     for c in READY_PACKAGES.get('categories', []):
         if c.get('id') == category_id and c.get('is_active', True):
             category = c
-            for p in c.get('packages', []):
-                if p.get('id') == package_id and p.get('is_active', True):
-                    package = p
+            for pkg in c.get('packages', []):
+                if pkg.get('id') == package_id and pkg.get('is_active', True):
+                    package = pkg
                     break
             break
-    
     if not category or not package:
         await callback.answer(t('package_not_found_1847864740', get_user(user_id).get('lang', 'fa')), show_alert=True)
         return
-    
     lang = get_user(user_id).get('lang', 'fa')
-    user = get_user(user_id)
-    
-    volume = package.get('volume', 0)
-    days = package.get('days', 30)
-    orig_price = package.get('price', 0)
-    disc_info = resolve_category_package_discount(user_id, category)
-    discount_percent = disc_info['discount_percent']
-    discount_source = disc_info['discount_source']
+    volume = int(package.get('volume') or 0)
+    days = int(package.get('days') or 30)
+    orig_price = int(package.get('price') or 0)
+    old_state = user_states.get(user_id, {}) if isinstance(user_states.get(user_id, {}), dict) else {}
+    disc_info = resolve_category_package_discount(user_id, category, old_state)
+    discount_percent = int(disc_info.get('discount_percent') or 0)
+    discount_source = disc_info.get('discount_source', 'none')
     price = max(0, orig_price - (orig_price * discount_percent // 100)) if discount_percent > 0 else orig_price
-    from services.conversion_engine import expire_stale_open_invoices
-    from user_manager import get_locked_balance_details
-    expire_stale_open_invoices(user_id)
-    balance = int(user.get('balance', 0) or 0)
-    locked_balance, lock_oids = get_locked_balance_details(user_id)
-    available_balance = max(0, balance - locked_balance)
-    inbound_id = category.get('inbound_id')
-    
-    if available_balance < price:
-        if locked_balance > 0:
-            oids_str = "، ".join(f"#{i}" for i in lock_oids) if lock_oids else ""
-            lock_alert = (
-                f"🔒 {locked_balance:,} تومان از موجودی شما برای سفارش باز ({oids_str}) قفل است و قابل استفاده نیست.\n"
-                f"موجودی قابل استفاده: {available_balance:,} تومان | مبلغ بسته: {price:,} تومان"
-                if lang == "fa"
-                else f"🔒 {locked_balance:,} Toman is locked for open order ({oids_str}) and cannot be spent.\n"
-                f"Available: {available_balance:,} Toman | Plan Price: {price:,} Toman"
-            )
-            await callback.answer(lock_alert, show_alert=True)
-        else:
-            await callback.answer(
-                t('insufficient_balance_balance_4c0cf35f27', lang, fa_parts=lambda: (f'{balance:,}', f'{price:,}'), en_parts=lambda: (f'{balance:,}', f'{price:,}')),
-                show_alert=True
-            )
-        return
-    
-    new_balance = balance - price
-    update_user(user_id, 'balance', new_balance)
-
-    await callback.message.edit_text(t('i18n_processing_please_wait', lang))
-    
-    pass
-    is_wg_cat = False
-    wg_cfg_file = get_category_wg_config_file(category) if is_wg_cat else None
-
-    order_id = create_order(user_id, volume, days, price, "ready_package")
-    update_order(order_id, 
-                status='pending',
-                delivery_status='pending',
-                category_id=category_id,
-                category_name=category.get('name'),
-                package_id=package_id,
-                inbound_id=None if is_wg_cat else inbound_id,
-                panel_type=get_category_panel_type(category),
-                wg_config_file=wg_cfg_file,
-                original_price=orig_price,
-                discount_percent=discount_percent,
-                discount_source=discount_source,
-                payment_method='balance')
-    
-    await callback.message.edit_text(t('i18n_processing_config_in_panel', lang))
-    
-    timestamp = int(datetime.now().timestamp())
-    email = f"user{user_id}_{timestamp}"
-    user_name = user.get('name', f'کاربر_{user_id}')
-    
+    panel_type = str(category.get('panel_type') or get_category_panel_type(category) or 'mixgate')
+    is_wg_cat = panel_type == 'mixgate_wg'
+    wg_cfg_file = (
+        category.get('wg_config_file') or get_category_wg_config_file(category)
+        if is_wg_cat
+        else None
+    )
+    inbound_ids = list(category.get('inbound_ids') or [])
+    if not inbound_ids and category.get('inbound_id'):
+        inbound_ids = [category.get('inbound_id')]
     if is_wg_cat:
-        ok_wg, conf_text, wg_err = await wg_create_order_peer(
-            order_id, user_id, volume, days, category_id=category_id, config_file=wg_cfg_file
-        )
-        sub_link = conf_text if ok_wg else None
-        if not ok_wg:
-            logger.error(f"❌ [pay_ready_package_balance] WG peer creation failed for order #{order_id}: {wg_err}")
-    else:
-        sub_link = await panel_create_client(email, volume, days, user_name, user_id, inbound_id)
-    
-    if sub_link:
-        approved_updates = {
-            'status': 'approved',
-            'delivery_status': 'delivered',
-            'approved_date': now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
-            'purchase_recorded': True,
-        }
-        if not is_wg_cat:
-            approved_updates.update({
-                'config_link': sub_link,
-                'sub_link': sub_link,
-                'email': email,
-            })
-        update_order(order_id, **approved_updates)
-
-        record_purchase(user_id, price)
-        if discount_source == 'coupon':
-            consume_coupon(user_id)
-        await check_referral_bonus(user_id)
-        
-        await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
-        try:
-            from services.conversion_engine import finalize_conversion_on_order_approved
-            await finalize_conversion_on_order_approved(bot or get_bot(), user_id, order_id, paid_price=price)
-        except Exception as _conv_err:
-            logger.warning(f"Conversion hook warning (pay_ready_package_balance): {_conv_err}")
-        
-        cat_name = category.get('name') if lang == "fa" else category.get('name_en', category.get('name'))
-        
-        success_text = t('b_purchase_successful_b_b_b_a8c4cea204', lang, fa_parts=lambda: (f"{category.get('icon', '📦')}", f'{cat_name}', f'{volume}', f'{days}', f'{price:,}', f'{new_balance:,}'), en_parts=lambda: (f"{category.get('icon', '📦')}", f'{cat_name}', f'{volume}', f'{days}', f'{price:,}', f'{new_balance:,}'))
-        
-        await callback.message.answer(
-            success_text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(
-                    text=t('view_configs_0ba48783cd', lang),
-                    callback_data="my_configs"
-                )],
-                [InlineKeyboardButton(
-                    text=t('main_menu_0cdd07a7cc', lang),
-                    callback_data="back_to_main"
-                )]
-            ])
-        )
-        
-        current_bot = bot or get_bot()
-        if current_bot:
-            try:
-                await current_bot.send_message(
-                    user_id,
-                    f"{premium_emoji('star', '⭐')} {t('please_rate_our_service_e52df3f954', lang)}",
-                    reply_markup=get_feedback_keyboard(order_id, lang)
-                )
-            except Exception as e:
-                logger.error(f"Error sending feedback request: {e}")
-        
-        logger.info(f"✅ Ready-made package purchased for user {user_id} - order #{order_id} - {volume}GB/{days} days - {price:,}tomans")
-        
-        if log_system:
-            log_cat_name = category.get('name_en') or cat_name
-            await log_system.log_purchase(user_id, order_id, volume, days, price, f"Ready package - {log_cat_name}")
-        
-    else:
-        update_user(user_id, 'balance', balance)
-        update_order(order_id, status='cancelled', delivery_status='panel_failed_refunded')
-        
-        error_msg = t('error_creating_config_your_b_3996a20cfc', lang)
-        await callback.message.answer(
-            error_msg,
-            reply_markup=get_back_only_keyboard(lang)
-        )
-        logger.error(f"❌ Error creating client for user {user_id}")
-    
-    await safe_answer(callback)
+        inbound_ids = []
+    elif not inbound_ids:
+        inbound_ids = list(configs_pool.get('default_inbound_ids', []) or [])
+    is_extend = bool(old_state.get('is_extend') and old_state.get('extend_order_id'))
+    if is_extend:
+        parent_order = orders.get(str(old_state.get('extend_order_id')))
+        parent_panel = str((parent_order or {}).get('panel_type') or 'mixgate')
+        if parent_order and parent_panel != panel_type:
+            await safe_answer(
+                callback,
+                "❌ امکان تمدید بین پنل MixGate و پنل وایرگارد وجود ندارد. لطفاً بسته‌ای از همان پنل سرویس انتخاب کنید."
+                if lang == "fa"
+                else "❌ Cannot renew across different panels. Please select a package from the same panel.",
+                alert=True,
+            )
+            return
+    user_states[user_id] = {
+        'payment_type': 'ready_package',
+        'category_id': category_id,
+        'package_id': package_id,
+        'volume': volume,
+        'days': days,
+        'price': price,
+        'original_price': orig_price,
+        'discount_percent': discount_percent,
+        'discount_source': discount_source,
+        'inbound_ids': inbound_ids,
+        'panel_type': panel_type,
+        'wg_config_file': wg_cfg_file,
+        'category_name': category.get('name'),
+        'category_name_en': category.get('name_en') or '',
+        'is_ready_package': True,
+        'category_icon': category.get('icon', '📦'),
+        'current_page': 'package_payment',
+        'ip_limit': int(package.get('ip_limit') or 0),
+        'is_extend': is_extend,
+        'extend_order_id': old_state.get('extend_order_id') if is_extend else None,
+        'current_volume': old_state.get('current_volume', 0),
+        'current_days': old_state.get('current_days', 0),
+        'payment_ready': True,
+        'timestamp': now_tehran_iso(),
+    }
+    if disc_info.get('coupon_valid') and disc_info.get('coupon_code'):
+        user_states[user_id]['coupon_code'] = disc_info.get('coupon_code')
+        user_states[user_id]['coupon_applied'] = True
+        user_states[user_id]['coupon_discount'] = disc_info.get('coupon_effective_discount', discount_percent)
+    from routers.payments import _process_pay_balance
+    await _process_pay_balance(callback, user_id)

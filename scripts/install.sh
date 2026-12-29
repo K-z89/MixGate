@@ -368,63 +368,62 @@ install_apply_update_helper() {
   printf '%s\n' '#!/usr/bin/env bash' > "${APPLY_UPDATE_HELPER}"
   cat >> "${APPLY_UPDATE_HELPER}" <<'EOF'
 set -euo pipefail
-
+umask 077
 if [[ $# -ne 1 ]]; then
-  echo "usage: mixgate-apply-update <staged-binary-path>" >&2
+  echo "usage: mixgate-apply-update <release-tag>" >&2
   exit 1
 fi
-
-STAGED_BIN="$1"
-STAGING_DIR="/var/lib/mixgate/tmp"
+TAG="$1"
+if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
+  echo "invalid release tag" >&2
+  exit 1
+fi
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "must run as root" >&2
+  exit 1
+fi
+case "$(uname -m)" in
+  x86_64|amd64) ARCH="amd64" ;;
+  aarch64|arm64) ARCH="arm64" ;;
+  armv7l|armv7) ARCH="armv7" ;;
+  *)
+    echo "unsupported architecture: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+ASSET="mixgate-master-linux-${ARCH}"
+BASE_URL="https://github.com/Mrzinex/MixGate/releases/download/${TAG}"
 TARGET_BIN="/usr/local/bin/mixgate-master"
-
-if [[ -z "${STAGED_BIN}" || "${STAGED_BIN}" == *".."* ]]; then
-  echo "invalid staged binary path" >&2
+TMP_DIR="$(mktemp -d /root/.mixgate-apply-update.XXXXXX)"
+chmod 0700 "${TMP_DIR}"
+trap 'rm -rf -- "${TMP_DIR}"' EXIT
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 -o "${TMP_DIR}/checksums.txt" "${BASE_URL}/checksums.txt"
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 -o "${TMP_DIR}/${ASSET}" "${BASE_URL}/${ASSET}"
+if [[ ! -s "${TMP_DIR}/${ASSET}" || ! -s "${TMP_DIR}/checksums.txt" ]]; then
+  echo "downloaded release files are empty" >&2
   exit 1
 fi
-
-if [[ -L "${STAGED_BIN}" || ! -f "${STAGED_BIN}" || ! -s "${STAGED_BIN}" ]]; then
-  echo "staged binary must be a non-empty regular file" >&2
+ASSET_LINE="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?${ASSET}$" "${TMP_DIR}/checksums.txt" | head -n 1 || true)"
+if [[ -z "${ASSET_LINE}" ]]; then
+  echo "checksum missing for ${ASSET}" >&2
   exit 1
 fi
-
-STAGING_REAL="$(readlink -f -- "${STAGING_DIR}")"
-RESOLVED_BIN="$(readlink -f -- "${STAGED_BIN}")"
-if [[ -z "${STAGING_REAL}" || -z "${RESOLVED_BIN}" ]]; then
-  echo "failed to resolve staging paths" >&2
-  exit 1
-fi
-
-if [[ "$(dirname -- "${RESOLVED_BIN}")" != "${STAGING_REAL}" ]]; then
-  echo "staged binary must reside directly inside ${STAGING_DIR}" >&2
-  exit 1
-fi
-
-BASE_NAME="$(basename -- "${RESOLVED_BIN}")"
-if [[ ! "${BASE_NAME}" =~ ^\.mixgate-master-update-[A-Za-z0-9._-]+\.tmp$ ]]; then
-  echo "unexpected staged binary filename: ${BASE_NAME}" >&2
-  exit 1
-fi
-
-ELF_MAGIC="$(od -An -tx1 -N4 -- "${RESOLVED_BIN}" | tr -d ' \n\r\t')"
+(cd "${TMP_DIR}" && printf '%s\n' "${ASSET_LINE}" | sha256sum -c - >/dev/null)
+ELF_MAGIC="$(od -An -tx1 -N4 -- "${TMP_DIR}/${ASSET}" | tr -d ' \n\r\t')"
 if [[ "${ELF_MAGIC}" != "7f454c46" ]]; then
-  echo "staged binary is not a valid ELF executable" >&2
+  echo "downloaded binary is not a valid ELF executable" >&2
   exit 1
 fi
-
 if [[ -f "${TARGET_BIN}" ]]; then
   cp -f -- "${TARGET_BIN}" "${TARGET_BIN}.bak"
   chown root:root "${TARGET_BIN}.bak"
   chmod 0755 "${TARGET_BIN}.bak"
 fi
-
 TMP_DEST="/usr/local/bin/.mixgate-master.apply.$$"
-trap 'rm -f -- "${TMP_DEST}"' EXIT
-install -o root -g root -m 0755 -- "${RESOLVED_BIN}" "${TMP_DEST}"
+trap 'rm -rf -- "${TMP_DIR}"; rm -f -- "${TMP_DEST}"' EXIT
+install -o root -g root -m 0755 -- "${TMP_DIR}/${ASSET}" "${TMP_DEST}"
 mv -f -- "${TMP_DEST}" "${TARGET_BIN}"
-trap - EXIT
-rm -f -- "${RESOLVED_BIN}"
-
+trap 'rm -rf -- "${TMP_DIR}"' EXIT
 if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet mixgate.service 2>/dev/null; then
   systemctl --no-block restart mixgate.service
 fi
@@ -444,7 +443,7 @@ configure_mixgate_sudoers() {
   tmp_sudoers="$(mktemp)"
   cat > "${tmp_sudoers}" <<EOF
 Defaults:mixgate !requiretty
-mixgate ALL=(root) NOPASSWD: ${nginx_bin} -t, ${systemctl_bin} reload nginx, ${systemctl_bin} start mixgate-bot, ${systemctl_bin} stop mixgate-bot, ${systemctl_bin} restart mixgate-bot, ${systemctl_bin} enable mixgate-bot, ${systemctl_bin} disable mixgate-bot, ${systemctl_bin} daemon-reload, ${APPLY_UPDATE_HELPER} *
+mixgate ALL=(root) NOPASSWD: ${nginx_bin} -t, ${systemctl_bin} reload nginx, ${systemctl_bin} start mixgate-bot, ${systemctl_bin} stop mixgate-bot, ${systemctl_bin} restart mixgate-bot, ${systemctl_bin} enable mixgate-bot, ${systemctl_bin} disable mixgate-bot, ${systemctl_bin} daemon-reload, ${APPLY_UPDATE_HELPER} v[0-9]*
 EOF
   chown root:root "${tmp_sudoers}"
   chmod 0440 "${tmp_sudoers}"

@@ -827,16 +827,9 @@ func (s *Server) resolveMasterEnrollURL(r *http.Request) string {
 }
 
 func filterNodesForReseller(admin *models.Admin, nodes []models.Node) []models.Node {
-	if len(admin.Permissions.AllowedNodes) == 0 {
-		return nodes
-	}
-	allowed := make(map[int64]bool, len(admin.Permissions.AllowedNodes))
-	for _, id := range admin.Permissions.AllowedNodes {
-		allowed[id] = true
-	}
 	out := make([]models.Node, 0, len(nodes))
 	for _, n := range nodes {
-		if allowed[n.ID] {
+		if canAccessNode(admin, n.ID) {
 			out = append(out, n)
 		}
 	}

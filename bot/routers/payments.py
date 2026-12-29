@@ -14,6 +14,7 @@ routers/payments.py
 
 import html
 import logging
+import uuid
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 
@@ -58,7 +59,15 @@ from user_manager import (
     debug_coupon_state,
     COUPONS,
     add_balance,
+    debit_balance,
+    refund_balance,
+    fresh_balance,
     resolve_category_package_discount,
+)
+from wallet_store import (
+    extract_tracking_code,
+    get_wallet_store,
+    receipt_keys_for_order,
 )
 from balance_system import approve_balance, format_shortage_admin_block, get_shortage_order_summary
 
@@ -324,6 +333,48 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         # ✅ برای نمایش توی متن، بر اساس زبان انتخاب کن
         category_display = category_name if lang == 'fa' else category_name_en
         order_type = "ready_package"
+        _verified_cat = None
+        _verified_pkg = None
+        for _cat in READY_PACKAGES.get('categories', []):
+            if _cat.get('id') == category_id and _cat.get('is_active', True):
+                _verified_cat = _cat
+                for _pkg in _cat.get('packages', []):
+                    if _pkg.get('id') == package_id and _pkg.get('is_active', True):
+                        _verified_pkg = _pkg
+                        break
+                break
+        if not _verified_cat or not _verified_pkg:
+            current_user_state['payment_ready'] = True
+            await callback.answer(t('package_not_found_1847864740', lang), show_alert=True)
+            return
+        vol = _verified_pkg.get('volume', 0)
+        days = _verified_pkg.get('days', 30)
+        original_price = int(_verified_pkg.get('price') or 0)
+        _disc_info = resolve_category_package_discount(user_id, _verified_cat, full_state)
+        discount_percent = int(_disc_info.get('discount_percent') or 0)
+        discount_source = _disc_info.get('discount_source', 'none')
+        final_price = (
+            max(0, original_price - (original_price * discount_percent // 100))
+            if discount_percent > 0
+            else original_price
+        )
+        ip_limit = int(_verified_pkg.get('ip_limit') or 0)
+        _cat_inbounds = _verified_cat.get('inbound_ids') or []
+        if not _cat_inbounds and _verified_cat.get('inbound_id'):
+            _cat_inbounds = [_verified_cat.get('inbound_id')]
+        if _cat_inbounds:
+            inbound_ids = list(_cat_inbounds)
+        _cat_panel = str(_verified_cat.get('panel_type') or get_category_panel_type(_verified_cat) or 'mixgate')
+        full_state['panel_type'] = _cat_panel
+        full_state['wg_config_file'] = (
+            _verified_cat.get('wg_config_file') or get_category_wg_config_file(_verified_cat)
+            if _cat_panel == 'mixgate_wg'
+            else None
+        )
+        full_state['price'] = final_price
+        full_state['original_price'] = original_price
+        full_state['discount_percent'] = discount_percent
+        full_state['discount_source'] = discount_source
         
         volume_display = (t('unlimited_b72dd6e126', lang)) if vol == 0 else f"{vol} GB"
         logger.info(f"📦 [pay_balance] Ready-made package: {category_name} - Volume: {volume_display} - final price: {final_price:,}tomans")
@@ -486,9 +537,23 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
     
     # ✅ کسر موجودی (فقط اگر قیمت > 0)
     new_balance = balance
+    debit_ref = f"wallet-debit:{uuid.uuid4().hex}"
     if final_price > 0:
-        new_balance = balance - final_price
-        update_user(user_id, 'balance', new_balance)
+        _debited = debit_balance(
+            user_id,
+            final_price,
+            reason='wallet_purchase',
+            ref_key=debit_ref,
+            locked_balance=locked_balance,
+        )
+        if _debited is None:
+            current_user_state['payment_ready'] = True
+            await callback.answer(
+                t('insufficient_balance_balance_4c0cf35f27', lang, fa_parts=lambda: (f'{fresh_balance(user_id):,}', f'{final_price:,}'), en_parts=lambda: (f'{fresh_balance(user_id):,}', f'{final_price:,}')),
+                show_alert=True,
+            )
+            return
+        new_balance = int(_debited)
         if log_system:
             await log_system.log_balance_change(
                 user_id=user_id,
@@ -517,6 +582,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         original_price=original_price,
         discount_percent=discount_percent,
         discount_source=discount_source,
+        wallet_debit_ref=debit_ref if final_price > 0 else None,
     )
     
     pass
@@ -559,7 +625,9 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         if not parent_order:
             logger.error(f"❌ [pay_balance] Original order #{extend_order_id} not found")
             if final_price > 0:
-                update_user(user_id, 'balance', balance)
+                balance = refund_balance(user_id, final_price, debit_ref, reason='wallet_purchase_refund')
+                get_wallet_store().claim_order(order_id, 'awaiting_payment', ('awaiting_payment', 'pending'), 'cancelled', processed_by='wallet_purchase', terminal=True)
+                update_order(order_id, status='cancelled', delivery_status='parent_not_found_refunded')
                 if log_system:
                     await log_system.log_balance_change(
                         user_id=user_id,
@@ -649,7 +717,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
                 'price': final_price,
                 'discount_percent': discount_percent,
                 'balance_before': balance,
-                'balance_after': new_balance,
+                'balance_after': fresh_balance(user_id),
                 'order_id': order_id,
                 'payment_type': payment_type,
                 'payment_label': payment_label,
@@ -698,7 +766,9 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         else:
             # ✅ برگشت موجودی در صورت خطا
             if final_price > 0:
-                update_user(user_id, 'balance', balance)
+                balance = refund_balance(user_id, final_price, debit_ref, reason='wallet_purchase_refund')
+                get_wallet_store().claim_order(order_id, 'awaiting_payment', ('awaiting_payment', 'pending'), 'cancelled', processed_by='wallet_purchase', terminal=True)
+                update_order(order_id, status='cancelled', delivery_status='extend_failed_refunded')
                 if log_system:
                     await log_system.log_balance_change(
                         user_id=user_id,
@@ -813,7 +883,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             logger.warning(f"Conversion hook warning (pay_balance purchase): {_conv_err}")
         
         if final_price > 0:
-            referral_result = await check_referral_bonus(user_id)
+            referral_result = await check_referral_bonus(user_id, order_id=order_id)
             if referral_result:
                 logger.info(f"✅ [pay_balance] Referral reward for user {user_id} applied")
         
@@ -832,7 +902,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             'price': final_price,
             'discount_percent': discount_percent,
             'balance_before': balance,
-            'balance_after': new_balance,
+            'balance_after': fresh_balance(user_id),
             'order_id': order_id,
             'payment_type': payment_type,
             'payment_label': payment_label,
@@ -880,7 +950,9 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
     else:
         # ✅ خطا در ساخت کانفیگ - برگشت موجودی
         if final_price > 0:
-            update_user(user_id, 'balance', balance)
+            balance = refund_balance(user_id, final_price, debit_ref, reason='wallet_purchase_refund')
+            get_wallet_store().claim_order(order_id, 'awaiting_payment', ('awaiting_payment', 'pending'), 'cancelled', processed_by='wallet_purchase', terminal=True)
+            update_order(order_id, status='cancelled', delivery_status='panel_failed_refunded')
             if log_system:
                 await log_system.log_balance_change(
                     user_id=user_id,
@@ -950,13 +1022,37 @@ async def admin_get_config(message: Message):
     price = state.get('price')
     config_link = message.text.strip()
     lang = get_user(user_id).get('lang', 'fa')
-    
+    _existing_order = orders.get(str(order_id)) or {}
+    if str(_existing_order.get('status') or '') in ('rejected', 'cancelled', 'deleted', 'expired'):
+        await message.reply(
+            "⚠️ این سفارش قبلاً پردازش شده است." if lang == "fa" else "⚠️ This order has already been processed."
+        )
+        user_states.pop(message.from_user.id, None)
+        return
+    if str(_existing_order.get('status') or '') != 'approved':
+        _claim = get_wallet_store().claim_order(
+            int(order_id),
+            str(_existing_order.get('status') or ''),
+            ('pending', 'pending_balance_charge', 'awaiting_payment'),
+            'approved',
+            processed_by=message.from_user.id,
+            receipt_keys=receipt_keys_for_order(_existing_order),
+            user_id=user_id,
+            amount=int(price or 0),
+            terminal=True,
+        )
+        if not _claim:
+            await message.reply(
+                "⚠️ این سفارش قبلاً پردازش شده است." if lang == "fa" else "⚠️ This order has already been processed."
+            )
+            user_states.pop(message.from_user.id, None)
+            return
     update_order(order_id, status='approved', config_link=config_link,
                  approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
     _cancel_sms_res_safe(order_id)
     record_purchase(user_id, price)
     update_order(order_id, purchase_recorded=True)
-    await check_referral_bonus(user_id)
+    await check_referral_bonus(user_id, order_id=order_id)
     try:
         from services.conversion_engine import finalize_conversion_on_order_approved
         await finalize_conversion_on_order_approved(message.bot or bot, user_id, order_id, paid_price=price)
@@ -1220,10 +1316,17 @@ async def handle_receipt(message: Message):
 
     try:
         photo_id = message.photo[-1].file_id
+        photo_unique_id = str(getattr(message.photo[-1], 'file_unique_id', '') or '')
     except Exception:
         await message.reply(t('error_9eed101558', lang))
         return
-
+    tracking_code = extract_tracking_code(getattr(message, 'caption', '') or '')
+    _receipt_probe = {
+        'receipt_photo_id': photo_id,
+        'receipt_file_unique_id': photo_unique_id,
+        'receipt_tracking_code': tracking_code,
+    }
+    _receipt_keys = receipt_keys_for_order(_receipt_probe)
     pending_orders = active_open_orders
     pending_orders.sort(key=lambda x: x.get('created_at', x.get('date', '')), reverse=True)
     pending = None
@@ -1235,6 +1338,25 @@ async def handle_receipt(message: Message):
     if pending is None:
         pending = pending_orders[0]
     order_id = pending['order_id']
+    _duplicate_receipt = get_wallet_store().receipt_consumed(_receipt_keys)
+    if not _duplicate_receipt:
+        for _other in list(orders.values()):
+            if not isinstance(_other, dict):
+                continue
+            if str(_other.get('status') or '') not in ('awaiting_payment', 'pending', 'pending_balance_charge', 'approved'):
+                continue
+            _other_keys = set(receipt_keys_for_order(_other))
+            if str(_other.get('order_id')) != str(order_id) and _other_keys.intersection(_receipt_keys):
+                _duplicate_receipt = True
+                break
+    if _duplicate_receipt:
+        await message.reply(
+            "⚠️ این فیش قبلاً استفاده شده است و قابل استفاده مجدد نیست."
+            if lang == "fa"
+            else "⚠️ This receipt has already been used and cannot be reused."
+        )
+        return
+
     
     order_type = pending.get('type', 'purchase')
     parent_order_id = pending.get('parent_order_id')
@@ -1245,7 +1367,7 @@ async def handle_receipt(message: Message):
     else:
         new_status = 'pending'
     
-    update_order(order_id, receipt_photo_id=photo_id, status=new_status, payment_method=pending.get('payment_method') or 'card')
+    update_order(order_id, receipt_photo_id=photo_id, receipt_file_unique_id=photo_unique_id, receipt_tracking_code=tracking_code or None, status=new_status, payment_method=pending.get('payment_method') or 'card')
     
     logger.info(f"📸 receipt for order #{order_id} received - new status: {new_status}")
     if is_extend:
@@ -1785,8 +1907,30 @@ async def custom_payment_receipt_confirm(callback: CallbackQuery):
                             break
                     break
     target_user = get_user(user_id)
-    old_balance = target_user.get('balance', 0)
-    new_balance = old_balance + amount
+    old_balance = int(target_user.get('balance') or 0)
+    new_balance, _credited = get_wallet_store().claim_and_credit(
+        int(oid),
+        str(order.get('status') or ''),
+        ('pending', 'pending_balance_charge', 'awaiting_payment'),
+        'approved',
+        int(user_id),
+        int(amount),
+        processed_by=callback.from_user.id,
+        receipt_keys=receipt_keys_for_order(order),
+        reason='custom_payment_receipt',
+        seed_balance=old_balance,
+        ref_key=f'custom-payment-receipt:{oid}',
+    )
+    if not _credited:
+        await callback.answer(
+            "⚠️ این سفارش یا فیش قبلاً پردازش شده است."
+            if lang == "fa"
+            else "⚠️ This order or receipt has already been processed.",
+            show_alert=True,
+        )
+        return
+    new_balance = int(new_balance)
+    target_user['balance'] = new_balance
     update_order(oid, 
                 status='approved', 
                 payment_method='custom_payment_receipt',
@@ -1794,7 +1938,6 @@ async def custom_payment_receipt_confirm(callback: CallbackQuery):
                 approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
     _cancel_sms_res_safe(oid)
     await update_user_receipt_review_status(order, 'approved')
-    add_balance(user_id, amount)
     if log_system:
         await log_system.log_balance_change(
             user_id=user_id,

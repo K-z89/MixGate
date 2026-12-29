@@ -384,31 +384,7 @@ func cleanStringList(vals []string) []string {
 }
 
 func resellerCanAccessInbound(admin *models.Admin, nodeID, inboundID int64) bool {
-	if len(admin.Permissions.AllowedNodes) > 0 {
-		found := false
-		for _, id := range admin.Permissions.AllowedNodes {
-			if id == nodeID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	if len(admin.Permissions.AllowedInbounds) > 0 {
-		found := false
-		for _, id := range admin.Permissions.AllowedInbounds {
-			if id == inboundID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
+	return canAccessInboundID(admin, inboundID, nodeID)
 }
 
 func filterHostsForReseller(admin *models.Admin, list []models.InboundHost) []models.InboundHost {

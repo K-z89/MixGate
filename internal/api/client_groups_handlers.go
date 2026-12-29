@@ -62,16 +62,56 @@ type clientGroupRequest struct {
 	DefaultInboundIDs flexibleInt64List `json:"default_inbound_ids"`
 }
 
+func (s *Server) validateGroupDefaultInbounds(ctx context.Context, admin *models.Admin, ids []int64) error {
+	for _, id := range ids {
+		inb, err := s.store.GetInboundByID(ctx, id)
+		if err != nil {
+			return fmt.Errorf("default inbound %d not found", id)
+		}
+		if !canAccessInbound(admin, inb) {
+			return fmt.Errorf("default inbound %d is outside your allowed scope", id)
+		}
+	}
+	return nil
+}
+
+func (s *Server) loadAccessibleClientGroup(ctx context.Context, admin *models.Admin, id int64) (*models.ClientGroup, int, error) {
+	group, err := s.store.GetClientGroupByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			return nil, http.StatusNotFound, errors.New("group not found")
+		}
+		return nil, http.StatusInternalServerError, errors.New("failed to load group")
+	}
+	if !canAccessClientGroup(admin, group) {
+		return nil, http.StatusNotFound, errors.New("group not found")
+	}
+	return group, 0, nil
+}
+
 func (s *Server) handleListClientGroups(w http.ResponseWriter, r *http.Request) {
-	groups, err := s.store.ListClientGroups(r.Context())
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok || !isKnownRole(admin) {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	groups, err := s.store.ListClientGroupsForAdmin(r.Context(), admin.ID, admin.Role == models.RoleSuperAdmin)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list client groups")
 		return
+	}
+	if groups == nil {
+		groups = []models.ClientGroup{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
 }
 
 func (s *Server) handleCreateClientGroup(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok || !isKnownRole(admin) {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	var req clientGroupRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid client group payload")
@@ -82,11 +122,21 @@ func (s *Server) handleCreateClientGroup(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "group name is required (max 64 chars)")
 		return
 	}
+	if err := s.validateGroupDefaultInbounds(r.Context(), admin, []int64(req.DefaultInboundIDs)); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	color := strings.TrimSpace(req.Color)
 	if color == "" {
 		color = "#10b981"
 	}
+	var ownerID *int64
+	if admin.Role != models.RoleSuperAdmin {
+		v := admin.ID
+		ownerID = &v
+	}
 	id, err := s.store.CreateClientGroup(r.Context(), &models.ClientGroup{
+		AdminID:           ownerID,
 		Name:              req.Name,
 		Color:             color,
 		Description:       strings.TrimSpace(req.Description),
@@ -105,18 +155,19 @@ func (s *Server) handleCreateClientGroup(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleUpdateClientGroup(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok || !isKnownRole(admin) {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid group id")
 		return
 	}
-	existing, err := s.store.GetClientGroupByID(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, database.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "group not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "failed to load group")
+	existing, status, loadErr := s.loadAccessibleClientGroup(r.Context(), admin, id)
+	if loadErr != nil {
+		writeError(w, status, loadErr.Error())
 		return
 	}
 	var req clientGroupRequest
@@ -134,6 +185,10 @@ func (s *Server) handleUpdateClientGroup(w http.ResponseWriter, r *http.Request)
 	if req.DefaultInboundIDs != nil {
 		existing.DefaultInboundIDs = []int64(req.DefaultInboundIDs)
 	}
+	if err := s.validateGroupDefaultInbounds(r.Context(), admin, existing.DefaultInboundIDs); err != nil {
+		writeError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	if err := s.store.UpdateClientGroup(r.Context(), existing); err != nil {
 		writeError(w, http.StatusConflict, "failed to update group: "+err.Error())
 		return
@@ -147,14 +202,27 @@ func (s *Server) handleUpdateClientGroup(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleDeleteClientGroup(w http.ResponseWriter, r *http.Request) {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok || !isKnownRole(admin) {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid group id")
 		return
 	}
+	if _, status, loadErr := s.loadAccessibleClientGroup(r.Context(), admin, id); loadErr != nil {
+		writeError(w, status, loadErr.Error())
+		return
+	}
 	if err := s.store.DeleteClientGroup(r.Context(), id); err != nil {
 		if errors.Is(err, database.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "group not found")
+			return
+		}
+		if errors.Is(err, database.ErrGroupHasClients) {
+			writeError(w, http.StatusConflict, "client group still has active clients; move or delete them first")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to delete group")
@@ -294,8 +362,8 @@ func (s *Server) handleBulkCreateClients(w http.ResponseWriter, r *http.Request)
 
 	var groupID *int64
 	if req.GroupID != nil && *req.GroupID > 0 {
-		if _, err := s.store.GetClientGroupByID(ctx, *req.GroupID); err != nil {
-			writeError(w, http.StatusBadRequest, "client group not found")
+		if _, status, loadErr := s.loadAccessibleClientGroup(ctx, admin, *req.GroupID); loadErr != nil {
+			writeError(w, status, "client group not found")
 			return
 		}
 		v := *req.GroupID
@@ -361,6 +429,13 @@ func (s *Server) handleBulkCreateClients(w http.ResponseWriter, r *http.Request)
 		} else if !onHold && req.ExpiryDays > 0 {
 			exp := time.Now().UTC().Add(time.Duration(req.ExpiryDays) * 24 * time.Hour)
 			expiryTime = &exp
+		}
+	}
+
+	if admin.Role != models.RoleSuperAdmin {
+		if err := checkResellerClientExpiry(admin, expiryTime, onHold, onHoldSec, nil); err != nil {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
 		}
 	}
 
@@ -573,6 +648,10 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 			targets = append(targets, *cl)
 		}
 	} else if req.GroupID > 0 {
+		if _, status, loadErr := s.loadAccessibleClientGroup(ctx, admin, req.GroupID); loadErr != nil {
+			writeError(w, status, "client group not found")
+			return
+		}
 		filter := database.ClientFilter{GroupID: req.GroupID}
 		if admin.Role != models.RoleSuperAdmin {
 			filter.AdminID = admin.ID
@@ -708,7 +787,7 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 						nextSec = 0
 					}
 					cl.OnHoldDurationSec = nextSec
-					if err := s.store.UpdateClient(ctx, cl); err == nil {
+					if err := s.store.UpdateClientWithQuotaCheck(ctx, cl, admin.Role != models.RoleSuperAdmin); err == nil {
 						affected++
 						s.collectClientNodes(ctx, cl.ID, nodesToSync)
 					}
@@ -719,7 +798,7 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 			}
 			next := cl.ExpiryTime.Add(delta)
 			cl.ExpiryTime = &next
-			if err := s.store.UpdateClient(ctx, cl); err == nil {
+			if err := s.store.UpdateClientWithQuotaCheck(ctx, cl, admin.Role != models.RoleSuperAdmin); err == nil {
 				affected++
 				s.collectClientNodes(ctx, cl.ID, nodesToSync)
 			}
@@ -748,7 +827,7 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 				nextLimit = 0
 			}
 			cl.TrafficLimitBytes = nextLimit
-			if err := s.store.UpdateClient(ctx, cl); err == nil {
+			if err := s.store.UpdateClientWithQuotaCheck(ctx, cl, admin.Role != models.RoleSuperAdmin); err == nil {
 				affected++
 				s.collectClientNodes(ctx, cl.ID, nodesToSync)
 			}
@@ -757,8 +836,8 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 	case "set_group":
 		var gid *int64
 		if req.TargetGroupID != nil && *req.TargetGroupID > 0 {
-			if _, err := s.store.GetClientGroupByID(ctx, *req.TargetGroupID); err != nil {
-				writeError(w, http.StatusBadRequest, "target group not found")
+			if _, status, loadErr := s.loadAccessibleClientGroup(ctx, admin, *req.TargetGroupID); loadErr != nil {
+				writeError(w, status, "target group not found")
 				return
 			}
 			v := *req.TargetGroupID
@@ -791,7 +870,7 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 	case "reset_traffic":
 		for i := range targets {
 			cl := &targets[i]
-			if err := s.store.ResetClientTraffic(ctx, cl.ID); err == nil {
+			if err := s.store.ResetClientTrafficWithQuotaCheck(ctx, cl.ID, admin.Role != models.RoleSuperAdmin); err == nil {
 				affected++
 				s.collectClientNodes(ctx, cl.ID, nodesToSync)
 			}

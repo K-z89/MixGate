@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from db_storage import DATA_DIR, DB_FILES, fast_snapshot, load_json, save_json
+from wallet_store import get_wallet_store
 
 logger = logging.getLogger(__name__)
 
@@ -478,6 +479,11 @@ def try_full_restore_from_backup() -> bool:
             except Exception as ex_u:
                 logger.warning(f"⚠️ Error restoring daily usage from backup: {ex_u}")
 
+        try:
+            get_wallet_store().replace_balances(users)
+            get_wallet_store().sync_legacy(users, orders, referrals)
+        except Exception as wallet_err:
+            logger.error(f"Wallet store restore sync failed: {wallet_err}", exc_info=True)
         save_all()
         logger.info("✅ complete backup restore succeeded")
         return True
@@ -784,6 +790,11 @@ def load_all_data() -> bool:
             try_full_restore_from_backup()
 
         _init_default_settings_if_needed()
+        try:
+            _wallet_stats = get_wallet_store().sync_legacy(users, orders, referrals)
+            logger.info(f"Wallet store migration: {_wallet_stats}")
+        except Exception as wallet_err:
+            logger.error(f"Wallet store migration failed: {wallet_err}", exc_info=True)
 
         # Execute registered migration hooks
         for hook in _migration_hooks:

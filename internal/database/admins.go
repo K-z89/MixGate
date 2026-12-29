@@ -254,8 +254,13 @@ func scanAdmin(scanner rowScanner) (*models.Admin, error) {
 			a.ExpiresAt = &t
 		}
 	}
+	if a.Role != models.RoleSuperAdmin && a.Role != models.RoleReseller {
+		return nil, fmt.Errorf("unknown admin role %q", a.Role)
+	}
 	if a.PermissionsJSON != "" {
-		_ = json.Unmarshal([]byte(a.PermissionsJSON), &a.Permissions)
+		if err := json.Unmarshal([]byte(a.PermissionsJSON), &a.Permissions); err != nil {
+			return nil, fmt.Errorf("parse admin permissions: %w", err)
+		}
 	}
 	if a.Permissions.AllowedNodes == nil {
 		a.Permissions.AllowedNodes = []int64{}

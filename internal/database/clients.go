@@ -17,6 +17,7 @@ var (
 	ErrTrafficQuotaExhausted  = fmt.Errorf("%w: reseller traffic quota exhausted", ErrQuotaExceeded)
 	ErrResellerExpired        = fmt.Errorf("%w: reseller account has expired", ErrQuotaExceeded)
 	ErrAdminDisabled          = fmt.Errorf("%w: reseller account is disabled", ErrQuotaExceeded)
+	ErrResellerExpiryCeiling  = fmt.Errorf("%w: client expiry exceeds the reseller expiry limit", ErrQuotaExceeded)
 )
 
 func (s *Store) CreateClient(ctx context.Context, client *models.Client) (int64, error) {
@@ -60,7 +61,7 @@ func (s *Store) CreateClientWithQuotaCheck(ctx context.Context, adminID int64, e
 			return 0, fmt.Errorf("begin client create tx: %w", err)
 		}
 		if enforceQuota {
-			if qErr := checkAdminQuotaInTx(ctx, tx, EnginePostgres, adminID); qErr != nil {
+			if qErr := checkAdminQuotaInTx(ctx, tx, EnginePostgres, adminID, client); qErr != nil {
 				_ = tx.Rollback()
 				return 0, qErr
 			}
@@ -92,7 +93,7 @@ func (s *Store) CreateClientWithQuotaCheck(ctx context.Context, adminID int64, e
 			}()
 
 			if enforceQuota {
-				if qErr := checkAdminQuotaInTx(ctx, conn, EngineSQLite, adminID); qErr != nil {
+				if qErr := checkAdminQuotaInTx(ctx, conn, EngineSQLite, adminID, client); qErr != nil {
 					return qErr
 				}
 			}
@@ -161,7 +162,7 @@ func (s *Store) CreateClientsBulkWithQuotaCheck(ctx context.Context, adminID int
 			return nil, fmt.Errorf("begin bulk client create tx: %w", err)
 		}
 		if enforceQuota {
-			if qErr := checkAdminBulkQuotaInTx(ctx, tx, EnginePostgres, adminID, int64(len(clients)), batchTraffic); qErr != nil {
+			if qErr := checkAdminBulkQuotaInTx(ctx, tx, EnginePostgres, adminID, clients, batchTraffic); qErr != nil {
 				_ = tx.Rollback()
 				return nil, qErr
 			}
@@ -207,7 +208,7 @@ func (s *Store) CreateClientsBulkWithQuotaCheck(ctx context.Context, adminID int
 			}()
 
 			if enforceQuota {
-				if qErr := checkAdminBulkQuotaInTx(ctx, conn, EngineSQLite, adminID, int64(len(clients)), batchTraffic); qErr != nil {
+				if qErr := checkAdminBulkQuotaInTx(ctx, conn, EngineSQLite, adminID, clients, batchTraffic); qErr != nil {
 					return qErr
 				}
 			}
@@ -257,39 +258,134 @@ func (s *Store) CreateClientsBulkWithQuotaCheck(ctx context.Context, adminID int
 	return ids, nil
 }
 
-func checkAdminBulkQuotaInTx(ctx context.Context, q queryRowExecer, engine string, adminID int64, batchCount int64, batchTraffic int64) error {
+type adminQuotaState struct {
+	role         string
+	enabled      int
+	expiresRaw   sql.NullString
+	trafficLimit int64
+	trafficUsed  int64
+	maxClients   int64
+}
+
+func loadAdminQuotaInTx(ctx context.Context, q queryRowExecer, engine string, adminID int64) (*adminQuotaState, error) {
 	adminQuery := "SELECT role, enabled, expires_at, traffic_limit_bytes, traffic_used_bytes, max_clients FROM admins WHERE id = ?"
 	if engine == EnginePostgres {
 		adminQuery = TranslateQuery(EnginePostgres, adminQuery+" FOR UPDATE")
 	}
-	var role string
-	var enabled int
-	var expiresRaw sql.NullString
-	var trafficLimit, trafficUsed, maxClients int64
-	if err := q.QueryRowContext(ctx, adminQuery, adminID).Scan(&role, &enabled, &expiresRaw, &trafficLimit, &trafficUsed, &maxClients); err != nil {
+	var st adminQuotaState
+	if err := q.QueryRowContext(ctx, adminQuery, adminID).Scan(&st.role, &st.enabled, &st.expiresRaw, &st.trafficLimit, &st.trafficUsed, &st.maxClients); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
+			return nil, ErrNotFound
 		}
-		return fmt.Errorf("load admin quota: %w", err)
+		return nil, fmt.Errorf("load admin quota: %w", err)
 	}
-	if role == models.RoleSuperAdmin {
+	return &st, nil
+}
+
+func (st *adminQuotaState) checkActive() error {
+	if st.role == models.RoleSuperAdmin {
 		return nil
 	}
-	if enabled != 1 {
+	if st.role != models.RoleReseller {
 		return ErrAdminDisabled
 	}
-	if expiresRaw.Valid && expiresRaw.String != "" {
-		exp := parseSQLiteTime(expiresRaw.String)
-		if !exp.IsZero() && time.Now().UTC().After(exp) {
-			return ErrResellerExpired
+	if st.enabled != 1 {
+		return ErrAdminDisabled
+	}
+	if exp, ok := st.expiry(); ok && time.Now().UTC().After(exp) {
+		return ErrResellerExpired
+	}
+	return nil
+}
+
+func (st *adminQuotaState) expiry() (time.Time, bool) {
+	if st.expiresRaw.Valid && st.expiresRaw.String != "" {
+		exp := parseSQLiteTime(st.expiresRaw.String)
+		if !exp.IsZero() {
+			return exp, true
+		}
+		return time.Time{}, true
+	}
+	return time.Time{}, false
+}
+
+func (st *adminQuotaState) checkClientExpiry(client *models.Client) error {
+	if st.role == models.RoleSuperAdmin || client == nil {
+		return nil
+	}
+	ceiling, hasCeiling := st.expiry()
+	if !hasCeiling {
+		return nil
+	}
+	if ceiling.IsZero() {
+		return ErrResellerExpiryCeiling
+	}
+	if client.OnHold && client.FirstConnectedAt == nil {
+		if client.OnHoldDurationSec <= 0 {
+			return ErrResellerExpiryCeiling
+		}
+		if time.Now().UTC().Add(time.Duration(client.OnHoldDurationSec) * time.Second).After(ceiling) {
+			return ErrResellerExpiryCeiling
+		}
+		return nil
+	}
+	if client.ExpiryTime == nil || client.ExpiryTime.After(ceiling) {
+		return ErrResellerExpiryCeiling
+	}
+	return nil
+}
+
+func checkAggregateAllocationInTx(ctx context.Context, q queryRowExecer, engine string, adminID int64, st *adminQuotaState, excludeClientID int64, newAllocation int64) error {
+	if st.role == models.RoleSuperAdmin || st.trafficLimit <= 0 {
+		return nil
+	}
+	if st.trafficUsed >= st.trafficLimit {
+		return ErrTrafficQuotaExhausted
+	}
+	if newAllocation <= 0 {
+		return ErrTrafficQuotaExhausted
+	}
+	allocQuery := "SELECT COALESCE(SUM(traffic_limit_bytes), 0), COALESCE(SUM(CASE WHEN traffic_limit_bytes <= 0 THEN 1 ELSE 0 END), 0) FROM clients WHERE admin_id = ? AND deleted_at IS NULL AND id != ?"
+	if engine == EnginePostgres {
+		allocQuery = TranslateQuery(EnginePostgres, allocQuery)
+	}
+	var allocated, unlimitedCount int64
+	if err := q.QueryRowContext(ctx, allocQuery, adminID, excludeClientID).Scan(&allocated, &unlimitedCount); err != nil {
+		return fmt.Errorf("load aggregate client allocation: %w", err)
+	}
+	if unlimitedCount > 0 || allocated > st.trafficLimit || newAllocation > st.trafficLimit-allocated {
+		return ErrTrafficQuotaExhausted
+	}
+	return nil
+}
+
+func checkAdminBulkQuotaInTx(ctx context.Context, q queryRowExecer, engine string, adminID int64, clients []*models.Client, batchTraffic int64) error {
+	st, err := loadAdminQuotaInTx(ctx, q, engine, adminID)
+	if err != nil {
+		return err
+	}
+	if st.role == models.RoleSuperAdmin {
+		return nil
+	}
+	if err := st.checkActive(); err != nil {
+		return err
+	}
+	for _, cl := range clients {
+		if err := st.checkClientExpiry(cl); err != nil {
+			return err
 		}
 	}
-	if trafficLimit > 0 {
-		if trafficUsed >= trafficLimit || (batchTraffic > 0 && trafficUsed+batchTraffic > trafficLimit) {
-			return ErrTrafficQuotaExhausted
+	if st.trafficLimit > 0 {
+		for _, cl := range clients {
+			if cl.TrafficLimitBytes <= 0 {
+				return ErrTrafficQuotaExhausted
+			}
+		}
+		if err := checkAggregateAllocationInTx(ctx, q, engine, adminID, st, 0, batchTraffic); err != nil {
+			return err
 		}
 	}
-	if maxClients > 0 {
+	if st.maxClients > 0 {
 		countQuery := "SELECT COUNT(1) FROM clients WHERE admin_id = ? AND deleted_at IS NULL"
 		if engine == EnginePostgres {
 			countQuery = TranslateQuery(EnginePostgres, countQuery)
@@ -298,7 +394,7 @@ func checkAdminBulkQuotaInTx(ctx context.Context, q queryRowExecer, engine strin
 		if err := q.QueryRowContext(ctx, countQuery, adminID).Scan(&count); err != nil {
 			return fmt.Errorf("count admin active clients: %w", err)
 		}
-		if count+batchCount > maxClients {
+		if count+int64(len(clients)) > st.maxClients {
 			return ErrMaxClientsQuotaReached
 		}
 	}
@@ -309,37 +405,28 @@ type queryRowExecer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func checkAdminQuotaInTx(ctx context.Context, q queryRowExecer, engine string, adminID int64) error {
-	adminQuery := "SELECT role, enabled, expires_at, traffic_limit_bytes, traffic_used_bytes, max_clients FROM admins WHERE id = ?"
-	if engine == EnginePostgres {
-		adminQuery = TranslateQuery(EnginePostgres, adminQuery+" FOR UPDATE")
+func checkAdminQuotaInTx(ctx context.Context, q queryRowExecer, engine string, adminID int64, client *models.Client) error {
+	st, err := loadAdminQuotaInTx(ctx, q, engine, adminID)
+	if err != nil {
+		return err
 	}
-	var role string
-	var enabled int
-	var expiresRaw sql.NullString
-	var trafficLimit, trafficUsed, maxClients int64
-	if err := q.QueryRowContext(ctx, adminQuery, adminID).Scan(&role, &enabled, &expiresRaw, &trafficLimit, &trafficUsed, &maxClients); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		return fmt.Errorf("load admin quota: %w", err)
-	}
-	if role == models.RoleSuperAdmin {
+	if st.role == models.RoleSuperAdmin {
 		return nil
 	}
-	if enabled != 1 {
-		return ErrAdminDisabled
+	if err := st.checkActive(); err != nil {
+		return err
 	}
-	if expiresRaw.Valid && expiresRaw.String != "" {
-		exp := parseSQLiteTime(expiresRaw.String)
-		if !exp.IsZero() && time.Now().UTC().After(exp) {
-			return ErrResellerExpired
-		}
+	if err := st.checkClientExpiry(client); err != nil {
+		return err
 	}
-	if trafficLimit > 0 && trafficUsed >= trafficLimit {
-		return ErrTrafficQuotaExhausted
+	var allocation int64
+	if client != nil {
+		allocation = client.TrafficLimitBytes
 	}
-	if maxClients > 0 {
+	if err := checkAggregateAllocationInTx(ctx, q, engine, adminID, st, 0, allocation); err != nil {
+		return err
+	}
+	if st.maxClients > 0 {
 		countQuery := "SELECT COUNT(1) FROM clients WHERE admin_id = ? AND deleted_at IS NULL"
 		if engine == EnginePostgres {
 			countQuery = TranslateQuery(EnginePostgres, countQuery)
@@ -348,11 +435,24 @@ func checkAdminQuotaInTx(ctx context.Context, q queryRowExecer, engine string, a
 		if err := q.QueryRowContext(ctx, countQuery, adminID).Scan(&count); err != nil {
 			return fmt.Errorf("count admin active clients: %w", err)
 		}
-		if count >= maxClients {
+		if count >= st.maxClients {
 			return ErrMaxClientsQuotaReached
 		}
 	}
 	return nil
+}
+
+func (s *Store) enforceResellerTrafficCap(ctx context.Context, adminID int64) bool {
+	var role string
+	var trafficLimit, trafficUsed int64
+	if err := s.queryRow(ctx, "SELECT role, traffic_limit_bytes, traffic_used_bytes FROM admins WHERE id = ?", adminID).Scan(&role, &trafficLimit, &trafficUsed); err != nil {
+		return false
+	}
+	if role != models.RoleReseller || trafficLimit <= 0 || trafficUsed < trafficLimit {
+		return false
+	}
+	_, _ = s.exec(ctx, "UPDATE clients SET enabled = 0 WHERE admin_id = ? AND deleted_at IS NULL AND enabled = 1", adminID)
+	return true
 }
 
 func (s *Store) GetClientByID(ctx context.Context, id int64) (*models.Client, error) {
@@ -491,6 +591,15 @@ func (s *Store) ListActiveClientsByInbound(ctx context.Context, inboundID int64)
 }
 
 func (s *Store) UpdateClient(ctx context.Context, client *models.Client) error {
+	return s.UpdateClientWithQuotaCheck(ctx, client, false)
+}
+
+type txExecer interface {
+	queryRowExecer
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func (s *Store) UpdateClientWithQuotaCheck(ctx context.Context, client *models.Client, enforceQuota bool) error {
 	encCfg, err := s.enc.Encrypt(client.ConfigJSON)
 	if err != nil {
 		return fmt.Errorf("encrypt client config: %w", err)
@@ -503,31 +612,126 @@ func (s *Store) UpdateClient(ctx context.Context, client *models.Client) error {
 	if client.GroupID != nil && *client.GroupID > 0 {
 		groupVal = *client.GroupID
 	}
-	res, err := s.exec(ctx, `
+	const updateQuery = `
 		UPDATE clients
 		SET inbound_id = ?, group_id = ?, note = ?, email_or_name = ?, config_enc = ?, traffic_limit_bytes = ?,
 			expiry_time = ?, on_hold = ?, on_hold_duration_sec = ?,
 			max_devices = ?, enabled = ?
 		WHERE id = ? AND deleted_at IS NULL
-	`,
+	`
+	updateArgs := []any{
 		client.InboundID, groupVal, strings.TrimSpace(client.Note), client.EmailOrName, encCfg, client.TrafficLimitBytes,
 		expiryVal, boolToInt(client.OnHold), client.OnHoldDurationSec,
 		client.MaxDevices, boolToInt(client.Enabled), client.ID,
-	)
-	if err != nil {
-		return fmt.Errorf("update client: %w", err)
 	}
-	affected, err := res.RowsAffected()
+	if !enforceQuota {
+		res, err := s.exec(ctx, updateQuery, updateArgs...)
+		if err != nil {
+			return fmt.Errorf("update client: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrNotFound
+		}
+		return nil
+	}
+	unlock := s.LockAdminQuota(client.AdminID)
+	defer unlock()
+	apply := func(q txExecer, engine string) error {
+		st, err := loadAdminQuotaInTx(ctx, q, engine, client.AdminID)
+		if err != nil {
+			return err
+		}
+		if st.role != models.RoleSuperAdmin {
+			if err := st.checkActive(); err != nil {
+				return err
+			}
+			if err := st.checkClientExpiry(client); err != nil {
+				return err
+			}
+			if err := checkAggregateAllocationInTx(ctx, q, engine, client.AdminID, st, client.ID, client.TrafficLimitBytes); err != nil {
+				return err
+			}
+		}
+		query := updateQuery
+		if engine == EnginePostgres {
+			query = TranslateQuery(EnginePostgres, query)
+		}
+		res, err := q.ExecContext(ctx, query, updateArgs...)
+		if err != nil {
+			return fmt.Errorf("update client: %w", err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrNotFound
+		}
+		return nil
+	}
+	if s.Engine() == EnginePostgres {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin client update tx: %w", err)
+		}
+		if err := apply(tx, EnginePostgres); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		return tx.Commit()
+	}
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
+		return fmt.Errorf("acquire sqlite conn: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("begin immediate tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+	if err := apply(conn, EngineSQLite); err != nil {
 		return err
 	}
-	if affected == 0 {
-		return ErrNotFound
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("commit immediate tx: %w", err)
 	}
+	committed = true
 	return nil
 }
 
 func (s *Store) ResetClientTraffic(ctx context.Context, id int64) error {
+	return s.ResetClientTrafficWithQuotaCheck(ctx, id, false)
+}
+
+func (s *Store) ResetClientTrafficWithQuotaCheck(ctx context.Context, id int64, enforceQuota bool) error {
+	if enforceQuota {
+		client, err := s.GetClientByID(ctx, id)
+		if err != nil {
+			return err
+		}
+		unlock := s.LockAdminQuota(client.AdminID)
+		defer unlock()
+		var role string
+		var trafficLimit, trafficUsed int64
+		if err := s.queryRow(ctx, "SELECT role, traffic_limit_bytes, traffic_used_bytes FROM admins WHERE id = ?", client.AdminID).Scan(&role, &trafficLimit, &trafficUsed); err != nil {
+			return fmt.Errorf("load admin quota: %w", err)
+		}
+		if role != models.RoleSuperAdmin && role != models.RoleReseller {
+			return ErrAdminDisabled
+		}
+		if role == models.RoleReseller && trafficLimit > 0 && trafficUsed >= trafficLimit {
+			return ErrTrafficQuotaExhausted
+		}
+	}
 	res, err := s.exec(ctx, `
 		UPDATE clients
 		SET traffic_used_bytes = 0, upload_bytes = 0, download_bytes = 0, last_rx_bytes = 0, last_tx_bytes = 0
@@ -690,6 +894,10 @@ func (s *Store) ApplyClientTelemetryDetailed(
 
 	if deltaBytes > 0 {
 		_, _ = s.exec(ctx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID)
+		if s.enforceResellerTrafficCap(ctx, c.AdminID) && enabled {
+			autoDisabled = true
+			disableReason = "quota_reached"
+		}
 	}
 	return deltaBytes, autoDisabled, disableReason, clientName, nil
 }

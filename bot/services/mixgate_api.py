@@ -72,7 +72,7 @@ def _build_ssl_param(
 ) -> Union[ssl.SSLContext, aiohttp.Fingerprint, bool]:
     parsed = urlparse(base_url)
     if (parsed.scheme or "").lower() == "http":
-        return False
+        return True
 
     fp = str(cert_fingerprint or "").strip()
     if fp:

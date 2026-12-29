@@ -217,6 +217,10 @@ func RequireAuth(store *database.Store, authMgr *auth.Manager, next http.Handler
 			return
 		}
 
+		if admin.Role != models.RoleSuperAdmin && admin.Role != models.RoleReseller {
+			writeJSONError(w, http.StatusForbidden, "account role is not recognized")
+			return
+		}
 		if !admin.Enabled {
 			writeJSONError(w, http.StatusForbidden, "account is disabled")
 			return
@@ -289,7 +293,7 @@ func RequirePermission(check func(models.AdminPermissions) bool, next http.Handl
 			writeJSONError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
-		if admin.Role == models.RoleSuperAdmin || check(admin.Permissions) {
+		if admin.Role == models.RoleSuperAdmin || (admin.Role == models.RoleReseller && check != nil && check(admin.Permissions)) {
 			next.ServeHTTP(w, r)
 			return
 		}

@@ -48,6 +48,7 @@ const (
 
 var (
 	semverRe     = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$`)
+	helperTagRe  = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$`)
 	sha256HexRe  = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 	allowedBins  = map[string]bool{"mixgate-master": true, "node_mix": true, "mixel": true}
 	menuByBinary = map[string]string{
@@ -565,6 +566,41 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 		exePath = resolved
 	}
 
+	isNonRoot := opts.IsNonRoot
+	if isNonRoot == nil {
+		isNonRoot = defaultIsNonRoot
+	}
+	if isNonRoot() && shouldUsePrivilegedHelper(opts, exePath) {
+		tag := strings.TrimSpace(opts.TargetVersion)
+		if !helperTagRe.MatchString(tag) {
+			err := fmt.Errorf("invalid target release version %q for privileged apply helper", opts.TargetVersion)
+			report(StatusFailed, err.Error())
+			return err
+		}
+		helperPath := strings.TrimSpace(opts.ApplyHelperPath)
+		if helperPath == "" {
+			helperPath = DefaultApplyHelperPath
+		}
+		execCmd := opts.ExecCommand
+		if execCmd == nil {
+			execCmd = defaultExecCommand
+		}
+		report(StatusDownloading, fmt.Sprintf("applying %s via privileged helper", tag))
+		out, helperErr := execCmd(ctx, "sudo", "-n", helperPath, tag)
+		if helperErr != nil {
+			msg := strings.TrimSpace(string(out))
+			if msg != "" {
+				err = fmt.Errorf("privileged apply helper %s failed: %w (%s)", helperPath, helperErr, msg)
+			} else {
+				err = fmt.Errorf("privileged apply helper %s failed: %w", helperPath, helperErr)
+			}
+			report(StatusFailed, err.Error())
+			return err
+		}
+		report(StatusRestarting, fmt.Sprintf("updated to %s; restarting agent", tag))
+		return nil
+	}
+
 	client := opts.HTTPClient
 	if client == nil {
 		client = NewSafeStreamingHTTPClient()
@@ -644,35 +680,6 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 	if err := os.Chmod(tmpPath, 0o755); err != nil {
 		report(StatusFailed, "chmod binary: "+err.Error())
 		return fmt.Errorf("chmod temp binary: %w", err)
-	}
-
-	isNonRoot := opts.IsNonRoot
-	if isNonRoot == nil {
-		isNonRoot = defaultIsNonRoot
-	}
-	if isNonRoot() && shouldUsePrivilegedHelper(opts, exePath) {
-		helperPath := strings.TrimSpace(opts.ApplyHelperPath)
-		if helperPath == "" {
-			helperPath = DefaultApplyHelperPath
-		}
-		execCmd := opts.ExecCommand
-		if execCmd == nil {
-			execCmd = defaultExecCommand
-		}
-		out, helperErr := execCmd(ctx, "sudo", "-n", helperPath, tmpPath)
-		if helperErr != nil {
-			msg := strings.TrimSpace(string(out))
-			if msg != "" {
-				err = fmt.Errorf("privileged apply helper %s failed: %w (%s)", helperPath, helperErr, msg)
-			} else {
-				err = fmt.Errorf("privileged apply helper %s failed: %w", helperPath, helperErr)
-			}
-			report(StatusFailed, err.Error())
-			return err
-		}
-		cleanupTmp = false
-		report(StatusRestarting, fmt.Sprintf("updated to %s; restarting agent", opts.TargetVersion))
-		return nil
 	}
 
 	backupPath := exePath + ".bak"

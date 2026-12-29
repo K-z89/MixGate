@@ -181,6 +181,7 @@ from database import (
     register_pre_save_hook,
     register_migration_hook,
 )
+from wallet_store import get_wallet_store, receipt_keys_for_order
 from user_manager import (
     user_states,
     COUPONS_FILE,
@@ -202,6 +203,9 @@ from user_manager import (
     update_user,
     record_purchase,
     add_balance,
+    debit_balance,
+    refund_balance,
+    fresh_balance,
     reduce_balance,
     reset_balance,
     calculate_price,
@@ -1526,7 +1530,7 @@ def _apply_two_sided_referral_to_new_user(new_user_id: int) -> None:
         if pct > 0:
             grant_personal_flash_offer(new_user_id, pct, hrs, reason="referral_invitee")
         if bonus_toman > 0 and not users[uid].get("referral_welcome_bonus_given"):
-            add_balance(new_user_id, bonus_toman)
+            add_balance(new_user_id, bonus_toman, reason='referral_welcome', ref_key=f'referral-welcome:{new_user_id}')
             users[uid]["referral_welcome_bonus_given"] = True
             schedule_file_save("users", delay=1.0)
     except Exception as e:
@@ -2843,47 +2847,34 @@ async def blacklist_confirm_clear_all(callback: CallbackQuery):
 
 
 def get_next_order_id(exclude_ids: Optional[set] = None) -> int:
-    """
-    یافتن هوشمند کمترین شناسه یکتا و خالی برای ثبت سفارش (الگوریتم پر کردن فاصله‌ها / Gap Filling)
-    اگر شماره‌های کوچک‌تری به دلیل حذف یا پاکسازی سفارشات قبلی آزاد شده باشند،
-    آن‌ها را در اولویت قرار داده و یونیک بودن را در کل دیتابیس تضمین می‌کند.
-    """
-    used_ids = set()
+    """Allocate a monotonic order ID that is never reused after deletion."""
+    current_max = 0
     if exclude_ids:
-        used_ids.update(exclude_ids)
-
-    # ۱. جمع‌آوری تمام شناسه‌های عددی موجود در دیتابیس سفارشات (کلیدها و مقادیر)
-    for k, v in orders.items():
+        for value in exclude_ids:
+            try:
+                current_max = max(current_max, int(value))
+            except (TypeError, ValueError):
+                pass
+    for key, value in list(orders.items()):
         try:
-            used_ids.add(int(k))
-        except (ValueError, TypeError):
+            current_max = max(current_max, int(key))
+        except (TypeError, ValueError):
             pass
-        if isinstance(v, dict):
-            oid = v.get('order_id')
-            if oid is not None:
-                try:
-                    used_ids.add(int(oid))
-                except (ValueError, TypeError):
-                    pass
-
-    # ۲. بررسی مضاعف در استخر کانفیگ‌ها (در صورتی که کانفیگی دارای order_id باشد)
+        if isinstance(value, dict) and value.get('order_id') is not None:
+            try:
+                current_max = max(current_max, int(value.get('order_id')))
+            except (TypeError, ValueError):
+                pass
     if isinstance(configs_pool, dict):
-        for cfg in configs_pool.get('configs', []):
-            if isinstance(cfg, dict):
-                cfg_oid = cfg.get('order_id')
-                if cfg_oid is not None:
-                    try:
-                        used_ids.add(int(cfg_oid))
-                    except (ValueError, TypeError):
-                        pass
-
-    # ۳. شروع از شماره ۱ و انتخاب اولین عدد صحیح مثبت آزاد
-    candidate_id = 1
-    while candidate_id in used_ids or str(candidate_id) in orders:
-        candidate_id += 1
-
-    logger.debug(f"🔢 new order ID assigned: #{candidate_id} (smallest empty & unique ID)")
-    return candidate_id
+        for cfg in configs_pool.get('configs', []) or []:
+            if isinstance(cfg, dict) and cfg.get('order_id') is not None:
+                try:
+                    current_max = max(current_max, int(cfg.get('order_id')))
+                except (TypeError, ValueError):
+                    pass
+    allocated = get_wallet_store().allocate_order_id(current_max)
+    logger.debug(f"🔢 new order ID allocated: #{allocated} (monotonic, never reused)")
+    return allocated
 
 def create_order(user_id: int, volume: int, days: int, price: int, order_type: str = "purchase", ip_limit: int = 0) -> int:
     """ایجاد سفارش جدید با پشتیبانی از حجم 0 (نامحدود) و اولویت‌بندی هوشمند کمترین شناسه آزاد"""
@@ -3539,39 +3530,58 @@ async def process_referral(new_id: int, ref_id: int):
         
         logger.info(f"new referral: {ref_id}invited {new_id}")
 
-async def check_referral_bonus(user_id: int):
-    """بررسی و اعمال پاداش رفرال - فقط برای کاربرانی که با لینک دعوت ثبت نام کرده‌اند"""
+async def check_referral_bonus(user_id: int, order_id: int = None):
+    """Credit the referrer exactly once for the referred user's first purchase."""
     user = get_user(user_id)
     ref_id = user.get('referred_by')
     if not ref_id:
         logger.info(f"User {user_id}registered without invite link, no reward granted")
         return False
-    if user.get('has_purchased'):
-        logger.info(f"User {user_id}already purchased, reward already granted")
+    try:
+        ref_id = int(ref_id)
+    except (TypeError, ValueError):
+        return False
+    if ref_id == int(user_id):
         return False
     key = f"{ref_id}_{user_id}"
     if key not in referrals:
-        logger.warning(f"⚠️ referral {key}not found in database")
+        referrals[key] = {
+            'referrer': ref_id,
+            'referred': user_id,
+            'date': now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
+            'reward_given': False,
+        }
+    settings = configs_pool.get('price_settings', {})
+    try:
+        bonus = int(settings.get('referral_bonus', 5000) or 0)
+    except (TypeError, ValueError):
+        bonus = 0
+    if bonus <= 0:
         return False
-    if referrals[key].get('reward_given'):
+    referrer = get_user(ref_id)
+    seed_balance = int(referrer.get('balance') or 0)
+    new_balance, applied = get_wallet_store().credit_referral(
+        ref_id, user_id, bonus, order_id=order_id, seed_balance=seed_balance
+    )
+    if new_balance is not None:
+        referrer['balance'] = int(new_balance)
+        schedule_file_save('users', delay=0.5)
+    if not applied:
+        referrals[key]['reward_given'] = True
         logger.info(f"referral reward {key}already granted")
         return False
-    settings = configs_pool.get('price_settings', {})
-    bonus = settings.get('referral_bonus', 5000)
-    old_balance = get_user(ref_id).get('balance', 0)
-    add_balance(ref_id, bonus)
     referrals[key]['reward_given'] = True
+    referrals[key]['reward_amount'] = bonus
+    if order_id is not None:
+        referrals[key]['reward_order_id'] = int(order_id)
     user['has_purchased'] = True
     await save_all_async()
-    
-    new_balance = old_balance + bonus
-    
     logger.info(f"✅ referral reward {bonus} tomans to user {ref_id} given (from {user_id})")
     if log_system:
         await log_system.log_balance_change(
             user_id=ref_id,
             amount=bonus,
-            new_balance=new_balance,
+            new_balance=int(new_balance),
             action="add",
             admin_id=None,
             details=f"Referral reward for referring user {user_id}"
@@ -3586,11 +3596,10 @@ async def check_referral_bonus(user_id: int):
             ref_id,
             f"{premium_emoji('gift', '🎉')} کاربر دعوت شده شما ({user_id}) اولین خرید خود را انجام داد!\n"
             f"{premium_emoji('wallet', '💰')} {bonus:,} تومان به حساب شما اضافه شد\n"
-            f"💰 موجودی جدید: {new_balance:,} تومان"
+            f"💰 موجودی جدید: {int(new_balance):,} تومان"
         )
     except Exception as e:
         logger.error(f"Failed to send reward notification to referrer {ref_id}: {e}")
-    
     return True
 
 # [Phase 2.1] save_feedback moved to routers.support
@@ -5501,7 +5510,7 @@ async def catch_admin_messages(message: Message):
     
     logger.info(f"🔴 auto-approval of order #{order_id} - client creation in panel...")
     update_order(order_id, status='approved', approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
-    await check_referral_bonus(user_id)
+    await check_referral_bonus(user_id, order_id=order_id)
     if is_mixgate_configured():
         await message.reply(t('i18n_client_creation_started', lang, fa_parts=lambda: (order_id,), en_parts=lambda: (order_id,)))
         
@@ -5526,8 +5535,10 @@ async def catch_admin_messages(message: Message):
             )
         else:
             await message.reply(t('i18n_client_creation_failed_order', lang, fa_parts=lambda: (order_id,), en_parts=lambda: (order_id,)))
-            user = get_user(user_id)
-            update_user(user_id, 'balance', user['balance'] + price)
+            _failed_order = orders.get(str(order_id)) or {}
+            if str(_failed_order.get('payment_method') or '').startswith('balance'):
+                add_balance(user_id, price, reason='provisioning_refund', ref_key=f'provisioning-refund:{order_id}')
+            update_order(order_id, status='pending', delivery_status='failed_pending_retry')
             
             try:
                 await bot.send_message(user_id,
@@ -8892,7 +8903,7 @@ async def admin_ping_test(callback: CallbackQuery):
         if is_mixgate_configured():
             try:
                 start = time.time()
-                async with session.get(MIXGATE_URL, timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                async with session.get(MIXGATE_URL, timeout=aiohttp.ClientTimeout(total=5), ssl=True) as resp:
                     elapsed = (time.time() - start) * 1000
                     logger.info(f"🔍 Panel HTTP: {resp.status} in {elapsed:.0f}ms")
                     results['🟢 پنل'] = f'{elapsed:.0f}ms'
@@ -8907,7 +8918,7 @@ async def admin_ping_test(callback: CallbackQuery):
         for name, url in http_targets:
             try:
                 start = time.time()
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=5), allow_redirects=True) as resp:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=5), allow_redirects=True, ssl=True) as resp:
                     elapsed = (time.time() - start) * 1000
                     logger.info(f"🔍 HTTP {name}: {resp.status} in {elapsed:.0f}ms")
                     results[f'🟢 {name}'] = f'{elapsed:.0f}ms'

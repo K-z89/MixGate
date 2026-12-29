@@ -41,8 +41,11 @@ from user_manager import (
     consume_coupon,
     COUPONS,
     add_balance,
+    refund_balance,
+    fresh_balance,
     release_coupon_on_cancel,
 )
+from wallet_store import get_wallet_store, receipt_keys_for_order
 from routers.payments import approve_receipt, get_user_display_name
 from routers.orders import extend_service, create_client_in_panel
 from routers.configs_view import send_config_with_qr_option
@@ -159,6 +162,46 @@ def _is_order_already_delivered(order: Optional[dict]) -> bool:
     if is_extend:
         return order.get("new_days") is not None
     return bool(order.get("config_link") or order.get("sub_link") or order.get("wg_config_text"))
+
+def _claim_order_transition(order, order_id, to_status, processed_by, terminal=False):
+    return get_wallet_store().claim_order(
+        int(order_id),
+        str((order or {}).get('status') or ''),
+        ('pending', 'pending_balance_charge', 'awaiting_payment', 'approved')
+        if to_status in ('approved', 'cancelled')
+        else ('pending', 'pending_balance_charge', 'awaiting_payment'),
+        to_status,
+        processed_by=processed_by,
+        receipt_keys=receipt_keys_for_order(order) if to_status == 'approved' else (),
+        user_id=(order or {}).get('user_id'),
+        amount=int((order or {}).get('price') or (order or {}).get('amount') or 0),
+        terminal=terminal,
+        allow_same_status=(to_status == 'approved'),
+    )
+
+
+def _already_processed_text(lang):
+    return (
+        "⚠️ این سفارش قبلاً پردازش شده است."
+        if lang == "fa"
+        else "⚠️ This order has already been processed."
+    )
+
+
+def _refund_failed_provisioning(order, order_id, user_id, price):
+    payment_method = str((order or {}).get('payment_method') or '')
+    debit_ref = (order or {}).get('wallet_debit_ref')
+    if int(price or 0) > 0 and debit_ref:
+        return refund_balance(user_id, int(price), str(debit_ref), reason='provisioning_refund')
+    if int(price or 0) > 0 and payment_method.startswith('balance'):
+        return add_balance(
+            user_id,
+            int(price),
+            reason='provisioning_refund',
+            ref_key=f'provisioning-refund:{order_id}',
+        )
+    return fresh_balance(user_id)
+
 
 def get_feedback_keyboard(*args, **kwargs):
     import main
@@ -385,7 +428,7 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
 
     pass
     _pkg_parent = orders.get(str(order.get('parent_order_id'))) if order.get('parent_order_id') else None
-    is_wg_order = False or False
+    is_wg_order = str(order.get('panel_type') or '') == 'mixgate_wg'
     if is_wg_order:
         selected_inbounds = []
     else:
@@ -457,6 +500,10 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
         logger.warning(f"Error in backfill: {e}")
     
     # ✅✅✅ اینباندهای فیلترشده رو توی سفارش ذخیره کن
+    claim_token = _claim_order_transition(order, oid, 'approved', callback.from_user.id)
+    if not claim_token:
+        await callback.answer(_already_processed_text(lang), show_alert=True)
+        return
     update_order(
         oid,
         status='approved',
@@ -466,7 +513,7 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
     _cancel_sms_reservation_safe(oid)
     await update_user_receipt_review_status(order, 'approved')
     
-    await check_referral_bonus(uid)
+    await check_referral_bonus(uid, order_id=oid)
     if order.get('discount_source') == 'coupon':
         coupon_consumed = consume_coupon(uid)
     else:
@@ -637,15 +684,17 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
             logger.info(f"   💳 Payment method: {payment_label}")
             logger.info(f"   📡 Inbounds: {final_inbounds}")
             
+            get_wallet_store().finalize_claim(claim_token)
             await callback.answer(t('extended_b750492d02', lang))
             return
         else:
-            user = get_user(uid)
-            update_user(uid, 'balance', user['balance'] + price)
+            fresh_bal = _refund_failed_provisioning(order, oid, uid, price)
+            get_wallet_store().release_claim(claim_token)
+            update_order(oid, status='pending', delivery_status='failed_pending_retry')
             
             await safe_edit_message(
                 callback,
-                t('error_extending_service_bala_b1314a9a0e', lang, fa_parts=lambda: (f"{user['balance'] + price:,}", f'{payment_emoji}', f'{payment_label}'), en_parts=lambda: (f"{user['balance'] + price:,}", f'{payment_emoji}', f'{payment_label}')),
+                t('error_extending_service_bala_b1314a9a0e', lang, fa_parts=lambda: (f"{fresh_bal:,}", f'{payment_emoji}', f'{payment_label}'), en_parts=lambda: (f"{fresh_bal:,}", f'{payment_emoji}', f'{payment_label}')),
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(
                         text=t('retry_5550d5f4fa', lang),
@@ -751,12 +800,13 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
             logger.info(f"   💳 Payment method: {payment_label}")
             
         else:
-            user = get_user(uid)
-            update_user(uid, 'balance', user['balance'] + price)
+            fresh_bal = _refund_failed_provisioning(order, oid, uid, price)
+            get_wallet_store().release_claim(claim_token)
+            update_order(oid, status='pending', delivery_status='failed_pending_retry')
             
             await safe_edit_message(
                 callback,
-                t('error_creating_client_for_pa_8f60245c0a', lang, fa_parts=lambda: (f'{oid}', f"{user['balance'] + price:,}", f'{payment_emoji}', f'{payment_label}'), en_parts=lambda: (f'{oid}', f"{user['balance'] + price:,}", f'{payment_emoji}', f'{payment_label}')),
+                t('error_creating_client_for_pa_8f60245c0a', lang, fa_parts=lambda: (f'{oid}', f"{fresh_bal:,}", f'{payment_emoji}', f'{payment_label}'), en_parts=lambda: (f'{oid}', f"{fresh_bal:,}", f'{payment_emoji}', f'{payment_label}')),
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(
                         text=t('retry_5550d5f4fa', lang),
@@ -798,9 +848,11 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
         )
         
         await callback.message.answer("📝 لطفاً لینک کانفیگ را برای این سفارش ارسال کنید:")
+        get_wallet_store().finalize_claim(claim_token)
         await callback.answer("⏳ منتظر کانفیگ...")
         return
     
+    get_wallet_store().finalize_claim(claim_token)
     await callback.answer("✅ بسته آماده تایید شد")
 @router.callback_query(F.data.startswith("select_inbound_"))
 @admin_only
@@ -909,7 +961,7 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
 
     pass
     _inb_parent = orders.get(str(order.get('parent_order_id'))) if order.get('parent_order_id') else None
-    is_wg_order = False or False
+    is_wg_order = str(order.get('panel_type') or '') == 'mixgate_wg'
     if is_wg_order:
         inbound_id = []
     else:
@@ -946,6 +998,10 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
     # ============================================================
     # به‌روزرسانی سفارش و کوپن و رفرال
     # ============================================================
+    claim_token = _claim_order_transition(order, oid, 'approved', callback.from_user.id)
+    if not claim_token:
+        await callback.answer(_already_processed_text(lang), show_alert=True)
+        return
     update_order(
         oid,
         status='approved',
@@ -963,7 +1019,7 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
         logger.info(f"🏷️ Coupon NOT consumed for order #{oid} (discount_source={order.get('discount_source')})")
     
     if not is_extend:
-        referral_result = await check_referral_bonus(uid)
+        referral_result = await check_referral_bonus(uid, order_id=oid)
         if referral_result:
             logger.info(f"✅ Referral reward for user {uid} applied")
             if log_system:
@@ -1042,11 +1098,13 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
             )
             
             logger.info(f"✅ Renewal for order #{oid} completed successfully - original order: #{parent_order_id}")
+            get_wallet_store().finalize_claim(claim_token)
             await callback.answer(t('extended_b750492d02', lang))
             return
         else:
-            user = get_user(uid)
-            update_user(uid, 'balance', user['balance'] + price)
+            fresh_bal = _refund_failed_provisioning(order, oid, uid, price)
+            get_wallet_store().release_claim(claim_token)
+            update_order(oid, status='pending', delivery_status='failed_pending_retry')
             
             try:
                 await bot.send_message(
@@ -1160,8 +1218,9 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
             
             logger.info(f"✅ Order #{oid} approved successfully - client created")
         else:
-            user = get_user(uid)
-            update_user(uid, 'balance', user['balance'] + price)
+            fresh_bal = _refund_failed_provisioning(order, oid, uid, price)
+            get_wallet_store().release_claim(claim_token)
+            update_order(oid, status='pending', delivery_status='failed_pending_retry')
             
             logger.error(f"❌ Error creating client for order #{oid}")
             if log_system:
@@ -1213,9 +1272,11 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
         )
         
         await callback.message.answer("📝 لطفاً لینک کانفیگ را برای این سفارش ارسال کنید:")
+        get_wallet_store().finalize_claim(claim_token)
         await callback.answer("⏳ منتظر کانفیگ...")
         return
     
+    get_wallet_store().finalize_claim(claim_token)
     await callback.answer("✅ سفارش تایید شد")
 
 
@@ -1293,7 +1354,9 @@ async def reject_receipt(callback: CallbackQuery):
             pass
         return
     
-    # ✅ حالا می‌توانیم رد کنیم
+    if not _claim_order_transition(order, order_id, 'rejected', callback.from_user.id, terminal=True):
+        await callback.answer(_already_processed_text(lang), show_alert=True)
+        return
     update_order(order_id, status='rejected')
     _cancel_sms_reservation_safe(order_id)
     await update_user_receipt_review_status(order, 'rejected')
@@ -1406,16 +1469,20 @@ async def _approve_direct_impl(callback: CallbackQuery, order_id: int):
     user_info = get_user(user_id)
     user_name = user_info.get('name', f'کاربر_{user_id}')
     
+    claim_token = _claim_order_transition(order, order_id, 'approved', callback.from_user.id)
+    if not claim_token:
+        await callback.answer(_already_processed_text(admin_lang), show_alert=True)
+        return
     await callback.answer(t('i18n_processing_please_wait', admin_lang))
     update_order(order_id, status='approved', approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
     _cancel_sms_reservation_safe(order_id)
     await update_user_receipt_review_status(order, 'approved')
     if log_system:
         await log_system.log_order_approved(order_id, user_id)
-    await check_referral_bonus(user_id)
+    await check_referral_bonus(user_id, order_id=order_id)
     pass
     pass
-    is_wg_direct = False
+    is_wg_direct = str(order.get('panel_type') or '') == 'mixgate_wg'
     if (is_wg_direct and False) or (not is_wg_direct and is_mixgate_configured()):
         timestamp = int(datetime.now().timestamp())
         email = f"user{user_id}_{timestamp}"
@@ -1468,8 +1535,14 @@ async def _approve_direct_impl(callback: CallbackQuery, order_id: int):
             except Exception:
                 pass
         else:
+            _refund_failed_provisioning(order, order_id, user_id, price)
+            get_wallet_store().release_claim(claim_token)
+            update_order(order_id, status='pending', delivery_status='failed_pending_retry')
             await callback.answer(t('i18n_client_create_error', admin_lang), show_alert=True)
+            return
+        get_wallet_store().finalize_claim(claim_token)
     else:
+        get_wallet_store().finalize_claim(claim_token)
         await callback.answer(t('i18n_order_approved_send_config_manually', admin_lang), show_alert=True)
         
         
@@ -1486,7 +1559,9 @@ async def reject_direct(callback: CallbackQuery):
     if not order:
         await callback.answer(t('i18n_order_not_found', get_user(callback.from_user.id).get('lang', 'fa')), show_alert=True)
         return
-    
+    if not _claim_order_transition(order, order_id, 'rejected', callback.from_user.id, terminal=True):
+        await callback.answer(_already_processed_text(lang), show_alert=True)
+        return
     update_order(order_id, status='rejected')
     _cancel_sms_reservation_safe(order_id)
     user_lang = get_user(order['user_id']).get('lang', 'fa')
@@ -2450,13 +2525,35 @@ async def confirm_cancel_order_admin(callback: CallbackQuery):
         logger.info(f"💰 Order #{order_id} had been approved - returning {refund_amount:,} tomans")
     else:
         logger.info(f"ℹ️ Order #{order_id} cancelled without wallet refund (status={old_status}, type={order_type})")
+    old_balance = int(get_user(user_id).get('balance') or 0)
+    new_balance = old_balance
+    if should_refund and refund_amount > 0:
+        new_balance, _cancelled = get_wallet_store().claim_and_credit(
+            order_id,
+            old_status,
+            ('approved',),
+            'cancelled',
+            user_id,
+            refund_amount,
+            processed_by=callback.from_user.id,
+            reason='admin_cancel_refund',
+            seed_balance=old_balance,
+            ref_key=f'admin-cancel-refund:{order_id}',
+        )
+        if not _cancelled:
+            await callback.answer(_already_processed_text(lang), show_alert=True)
+            return
+        new_balance = int(new_balance)
+        get_user(user_id)['balance'] = new_balance
+    else:
+        if not _claim_order_transition(order, order_id, 'cancelled', callback.from_user.id, terminal=True):
+            await callback.answer(_already_processed_text(lang), show_alert=True)
+            return
+        new_balance = fresh_balance(user_id)
     update_order(order_id, status='cancelled')
     _cancel_sms_reservation_safe(order_id)
-    
     logger.info(f"🗑 order #{order_id} cleared by admin {callback.from_user.id} cancelled (previous status: {old_status})")
     if should_refund and refund_amount > 0:
-        old_balance = get_user(user_id).get('balance', 0)
-        new_balance = add_balance(user_id, refund_amount)
         logger.info(f"💰 User {user_id} balance refunded: {old_balance} -> {new_balance} ({refund_amount:,} toman)")
         if log_system:
             await log_system.log_balance_change(
@@ -2519,7 +2616,7 @@ async def confirm_cancel_order_admin(callback: CallbackQuery):
     elif old_status in ('pending', 'pending_balance_charge'):
         refund_status = "ℹ️ فیش تایید نشده بود - بدون تغییر موجودی"
     elif should_refund:
-        refund_status = f"✅ موجودی کاربر برگشت داده شد ({refund_amount:,} تومان)"
+        refund_status = f"✅ موجودی کاربر برگشت داده شد ({refund_amount:,} تومان)؛ موجودی جدید: {fresh_balance(user_id):,} تومان"
     else:
         refund_status = "ℹ️ بدون تغییر موجودی"
     
@@ -2557,11 +2654,30 @@ async def fulfill_vpn_order(
     سرویس مرکزی تایید پرداخت و تحویل کانفیگ VPN (مستقل از CallbackQuery)
     Returns: ('fulfilled' | 'failed_pending_retry' | 'manual_fulfillment_required', error_message)
     """
+    order = orders.get(str(order_id))
+    if not order:
+        return "failed_pending_retry", f"Order #{order_id} not found"
+    if order.get("status") in ("rejected", "cancelled", "expired", "deleted"):
+        return "order_not_payable", f"Order #{order_id} has blocked status: {order.get('status')}"
+    if _is_order_already_delivered(order):
+        return "fulfilled", "Already delivered"
+    claim_token = _claim_order_transition(order, order_id, 'approved', approved_by)
+    if not claim_token:
+        return "failed_pending_retry", "Order already processed or duplicate receipt"
     try:
         async with order_guard.lock_order(order_id):
-            return await _fulfill_vpn_order_impl(order_id, approved_by=approved_by, payment_method=payment_method)
+            result = await _fulfill_vpn_order_impl(order_id, approved_by=approved_by, payment_method=payment_method)
     except PaymentInProgressError:
+        get_wallet_store().release_claim(claim_token)
         return "failed_pending_retry", "Order approval already in progress"
+    except Exception:
+        get_wallet_store().release_claim(claim_token)
+        raise
+    if result[0] == "fulfilled":
+        get_wallet_store().finalize_claim(claim_token)
+    else:
+        get_wallet_store().release_claim(claim_token)
+    return result
 
 
 async def _fulfill_vpn_order_impl(
@@ -2618,7 +2734,7 @@ async def _fulfill_vpn_order_impl(
             update_order(order_id, delivery_status="failed_pending_retry")
             return "failed_pending_retry", f"Parent order #{parent_order_id} not found"
 
-        is_wg_ext = False or False
+        is_wg_ext = str(order.get('panel_type') or '') == 'mixgate_wg'
         if is_wg_ext and not False:
             update_order(order_id, delivery_status="manual_required")
             return "manual_fulfillment_required", "WireGuard panel is disabled; manual fulfillment required"
@@ -2677,7 +2793,7 @@ async def _fulfill_vpn_order_impl(
         update_order(order_id, **ext_updates)
 
         _finalize_coupon_and_referral()
-        await check_referral_bonus(user_id)
+        await check_referral_bonus(user_id, order_id=order_id)
         try:
             from services.conversion_engine import finalize_conversion_on_order_approved
             await finalize_conversion_on_order_approved(bot, user_id, order_id, paid_price=price)
@@ -2728,7 +2844,7 @@ async def _fulfill_vpn_order_impl(
             payment_verified=True,
         )
         _finalize_coupon_and_referral()
-        await check_referral_bonus(user_id)
+        await check_referral_bonus(user_id, order_id=order_id)
         try:
             from services.conversion_engine import finalize_conversion_on_order_approved
             await finalize_conversion_on_order_approved(bot, user_id, order_id, paid_price=price)
@@ -2784,7 +2900,7 @@ async def _fulfill_vpn_order_impl(
             update_fields["inbound_id"] = resolved_inbounds
         update_order(order_id, **update_fields)
         _finalize_coupon_and_referral()
-        await check_referral_bonus(user_id)
+        await check_referral_bonus(user_id, order_id=order_id)
         try:
             from services.conversion_engine import finalize_conversion_on_order_approved
             await finalize_conversion_on_order_approved(bot, user_id, order_id, paid_price=price)
@@ -2874,6 +2990,9 @@ async def reject_order(callback: CallbackQuery):
     lang = get_user(callback.from_user.id).get('lang', 'fa')
     order_id = int(callback.data.split("_")[2])
     order = orders.get(str(order_id))
+    if order and not _claim_order_transition(order, order_id, 'rejected', callback.from_user.id, terminal=True):
+        await callback.answer(_already_processed_text(lang), show_alert=True)
+        return
     if order:
         update_order(order_id, status='rejected')
         _cancel_sms_reservation_safe(order_id)

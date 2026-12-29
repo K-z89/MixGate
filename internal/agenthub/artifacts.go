@@ -498,12 +498,6 @@ func readCachedFileSHA(filePath string) (string, bool) {
 	if err != nil || st.IsDir() || st.Size() == 0 {
 		return "", false
 	}
-	sidecarBytes, err := os.ReadFile(filePath + ".sha256")
-	if err == nil {
-		if clean, vErr := selfupdate.ValidateSHA256(string(sidecarBytes)); vErr == nil {
-			return clean, true
-		}
-	}
 	f, err := os.Open(filePath)
 	if err != nil {
 		return "", false
@@ -640,12 +634,12 @@ func (c *ArtifactCache) ListCached() ([]CachedArtifactInfo, int64, error) {
 			continue
 		}
 		fullPath := filepath.Join(dir, name)
-		shaBytes, _ := os.ReadFile(fullPath + ".sha256")
+		shaHex, _ := readCachedFileSHA(fullPath)
 		out = append(out, CachedArtifactInfo{
 			Key:       name,
 			Filename:  name,
 			SizeBytes: info.Size(),
-			SHA256:    strings.TrimSpace(string(shaBytes)),
+			SHA256:    shaHex,
 			UpdatedAt: info.ModTime().UTC(),
 		})
 		totalBytes += info.Size()

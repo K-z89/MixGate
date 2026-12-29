@@ -46,6 +46,16 @@ from aiogram.types import (
 from aiogram.enums import ParseMode
 from utils.guards import admin_only
 from strings import t
+from sms_security import (
+    BoundedRateLimiter,
+    extract_client_ip,
+    hmac_allow_unsigned,
+    is_trusted_proxy,
+    manual_window_hours,
+    resolve_hmac_secret,
+    sms_within_manual_window,
+    verify_hmac_signature,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -904,6 +914,19 @@ class SMSPaymentDatabase:
             if tx.get("status") != "ambiguous":
                 conn.rollback()
                 return {"status": "error", "reason": f"وضعیت پیامک دیگر مبهم نیست ({tx.get('status')})"}
+            _tx_ts_raw = tx.get("bank_tx_utc") or tx.get("device_received_at_utc") or tx.get("server_received_at_utc")
+            _tx_dt = None
+            if _tx_ts_raw:
+                try:
+                    _tx_dt = datetime.fromisoformat(str(_tx_ts_raw).replace("Z", "+00:00"))
+                except ValueError:
+                    _tx_dt = None
+            if not sms_within_manual_window(_tx_dt):
+                conn.rollback()
+                return {
+                    "status": "error",
+                    "reason": f"پیامک خارج از بازه مجاز تایید دستی است (حداکثر {manual_window_hours()} ساعت اخیر)",
+                }
 
             cursor.execute("""
                 UPDATE amount_reservations
@@ -1082,8 +1105,11 @@ class SMSWebhookServer:
         self.app = web.Application(client_max_size=64 * 1024)
         self.runner: Optional[web.AppRunner] = None
         self.site: Optional[web.TCPSite] = None
-        self._rate_limits: Dict[str, List[float]] = {}
-        self._last_rl_prune: float = 0.0
+        try:
+            _global_rate = int(os.environ.get("MIXGATE_SMS_WEBHOOK_GLOBAL_RATE_PER_MINUTE", "600"))
+        except ValueError:
+            _global_rate = 600
+        self._rate_limiter = BoundedRateLimiter(global_max_per_minute=max(1, _global_rate))
         self._setup_routes()
 
     def _setup_routes(self):
@@ -1091,69 +1117,15 @@ class SMSWebhookServer:
         self.app.router.add_get("/api/sms-webhook/health", self.handle_health)
 
     def _check_rate_limit(self, client_ip: str, max_per_minute: int = 40) -> bool:
-        now = time.time()
-        if (now - self._last_rl_prune >= 60.0) or (len(self._rate_limits) > 200):
-            stale_ips = []
-            for ip, ts_list in self._rate_limits.items():
-                fresh = [t for t in ts_list if now - t < 60]
-                if fresh:
-                    self._rate_limits[ip] = fresh
-                else:
-                    stale_ips.append(ip)
-            for ip in stale_ips:
-                self._rate_limits.pop(ip, None)
-            if len(self._rate_limits) > 2000:
-                overflow = len(self._rate_limits) - 2000
-                for old_ip in list(self._rate_limits.keys())[:overflow]:
-                    self._rate_limits.pop(old_ip, None)
-            self._last_rl_prune = now
-
-        timestamps = [t for t in self._rate_limits.get(client_ip, []) if now - t < 60]
-        if len(timestamps) >= max_per_minute:
-            self._rate_limits[client_ip] = timestamps
-            return False
-        timestamps.append(now)
-        self._rate_limits[client_ip] = timestamps
-        return True
+        return self._rate_limiter.allow(client_ip, max_per_minute=max_per_minute)
 
     @staticmethod
     def _is_trusted_proxy(remote: str) -> bool:
-        try:
-            addr = ipaddress.ip_address(remote.strip("[]"))
-        except ValueError:
-            return False
-        if addr.is_loopback:
-            return True
-        raw = os.environ.get("TRUSTED_PROXIES", "").strip() or os.environ.get(
-            "MIXGATE_TRUSTED_PROXIES", ""
-        ).strip()
-        if not raw:
-            return False
-        try:
-            networks = [
-                ipaddress.ip_network(entry.strip(), strict=False)
-                for entry in raw.split(",")
-                if entry.strip()
-            ]
-        except ValueError:
-            return False
-        if any(network.prefixlen == 0 for network in networks):
-            return False
-        return any(addr in network for network in networks)
+        return is_trusted_proxy(remote)
 
     @staticmethod
     def _extract_client_ip(request: web.Request) -> str:
-        remote = (request.remote or "").strip()
-        if SMSWebhookServer._is_trusted_proxy(remote):
-            forwarded_for = request.headers.get("X-Forwarded-For", "")
-            last_forwarded = forwarded_for.split(",")[-1].strip() if forwarded_for else ""
-            return (
-                request.headers.get("X-Real-IP", "").strip()
-                or request.headers.get("CF-Connecting-IP", "").strip()
-                or last_forwarded
-                or remote
-            )
-        return remote or "unknown"
+        return extract_client_ip(request.remote or "", dict(request.headers))
 
     @staticmethod
     def _parse_device_received_at(raw_rx: str) -> Optional[datetime]:
@@ -1261,18 +1233,29 @@ class SMSWebhookServer:
             self._record_security_hit(client_ip, "/api/sms-webhook", 401)
             return web.json_response({"error": "Unauthorized"}, status=401)
 
-        if self.manager.is_hmac_enabled():
-            sig_header = (request.headers.get("X-Signature") or "").strip().lower()
-            sig_hex = sig_header.removeprefix("sha256=").strip()
-            expected_sig = hmac.new(
-                self.manager.get_hmac_secret().encode("utf-8"),
-                raw_body_bytes,
-                hashlib.sha256,
-            ).hexdigest().lower()
-            if not sig_hex or not hmac.compare_digest(sig_hex, expected_sig):
-                logger.warning(f"Webhook HMAC signature verification failed from {client_ip}.")
-                self._record_security_hit(client_ip, "/api/sms-webhook", 401)
-                return web.json_response({"error": "Invalid HMAC signature"}, status=401)
+        _hmac_ok, _hmac_reason = verify_hmac_signature(
+            self.manager.get_hmac_secret(),
+            raw_body_bytes,
+            request.headers.get("X-Signature") or "",
+            request.headers.get("X-Timestamp") or "",
+        )
+        if not _hmac_ok:
+            if _hmac_reason == "hmac_secret_not_configured":
+                logger.error(
+                    "SMS webhook rejected: HMAC secret is not configured. "
+                    "Set MIXGATE_SMS_HMAC_SECRET or generate an HMAC secret in the admin panel; "
+                    "set MIXGATE_SMS_HMAC_ALLOW_UNSIGNED=1 only for explicit legacy/dev override."
+                )
+                self._record_security_hit(client_ip, "/api/sms-webhook", 503)
+                return web.json_response(
+                    {"error": "HMAC secret not configured; webhook is fail-closed"},
+                    status=503,
+                )
+            logger.warning(
+                f"Webhook HMAC verification failed from {client_ip}: {_hmac_reason}."
+            )
+            self._record_security_hit(client_ip, "/api/sms-webhook", 401)
+            return web.json_response({"error": "Invalid HMAC signature"}, status=401)
 
         self._record_security_hit(client_ip, "/api/sms-webhook", 200)
 
@@ -1409,10 +1392,10 @@ class SMSPaymentManager:
         return self._get_settings().get("secret_token", "")
 
     def get_hmac_secret(self) -> str:
-        return str(self._get_settings().get("hmac_secret", "") or "").strip()
+        return resolve_hmac_secret(str(self._get_settings().get("hmac_secret", "") or ""))
 
     def is_hmac_enabled(self) -> bool:
-        return bool(self.get_hmac_secret())
+        return not hmac_allow_unsigned()
 
     def get_window_minutes(self) -> int:
         return int(self._get_settings().get("window_minutes", 30))
@@ -2056,8 +2039,8 @@ def register_sms_payment_handlers(dp, main_module):
         token = sms_payment_manager.get_secret_token()
         hmac_secret = sms_payment_manager.get_hmac_secret()
         token_disp = token if reveal_token else _mask_secret(token)
-        hmac_disp = (hmac_secret if reveal_hmac else _mask_secret(hmac_secret)) if hmac_secret else "غیرفعال (تنظیم نشده)"
-        hmac_status = "🟢 فعال (الزامی در X-Signature)" if hmac_secret else "🟡 غیرفعال"
+        hmac_disp = (hmac_secret if reveal_hmac else _mask_secret(hmac_secret)) if hmac_secret else "تنظیم نشده (وب‌هوک بسته است)"
+        hmac_status = "🟢 فعال و الزامی (X-Signature + X-Timestamp)" if hmac_secret else "🔴 الزامی ولی تنظیم نشده؛ وب‌هوک رد می‌شود"
 
         text = f"""🔑 <b>امنیت و توکن وب‌هوک پیامک</b>
 ━━━━━━━━━━━━━━━━━━━━━━
@@ -2120,7 +2103,7 @@ def register_sms_payment_handlers(dp, main_module):
 🔹 <b>حالت کاری:</b> {'🧪 تست (شبیه‌سازی و گزارش بدون تایید)' if sms_payment_manager.is_test_mode() else '⚡ تایید خودکار و تحویل آنی'}
 🔹 <b>پنجره مجاز واریز:</b> {sms_payment_manager.get_window_minutes()} دقیقه
 🔹 <b>فرستنده‌های مجاز:</b> {len(senders)} مورد
-🔹 <b>امضای HMAC-SHA256:</b> {'🟢 فعال' if hmac_secret else '🟡 غیرفعال'}
+🔹 <b>امضای HMAC-SHA256:</b> {'🟢 فعال و الزامی' if hmac_secret else '🔴 تنظیم نشده؛ وب‌هوک بسته است'}
 🔹 <b>توکن جاری:</b> <code>{html.escape(masked_token)}</code>{sender_warning}
 ━━━━━━━━━━━━━━━━━━━━━━"""
 
@@ -2339,7 +2322,7 @@ def register_sms_payment_handlers(dp, main_module):
 - <b>Request URL:</b> Copy your private webhook URL from this menu.
 - <b>Method:</b> POST
 - <b>Store failed messages for retry:</b> Enable (ON) so messages are retried if tunnel/server is temporarily offline.
-- <b>Sign with HMAC-SHA-256:</b> Enable (ON) and paste your HMAC Secret (sent in <code>X-Signature</code>).
+- <b>Sign with HMAC-SHA-256:</b> Required. Send <code>X-Timestamp</code> (Unix seconds) and <code>X-Signature</code> as HMAC-SHA256 of <code>timestamp.body</code>.
 - <b>Headers:</b>
 <code>X-Secret-Token: YOUR_PRIVATE_TOKEN</code>
 <code>Content-Type: application/json</code>
@@ -2357,7 +2340,7 @@ def register_sms_payment_handlers(dp, main_module):
 - <b>آدرس درخواست (Webhook URL):</b> آدرس خصوصی این منو را وارد کنید.
 - <b>روش:</b> POST
 - <b>Store failed messages for retry:</b> روشن کنید تا در قطعی موقت سرور، پیامک از دست نرود.
-- <b>Sign with HMAC-SHA-256:</b> روشن کنید و کلید HMAC را وارد کنید (در هدر <code>X-Signature</code> ارسال می‌شود).
+- <b>Sign with HMAC-SHA-256:</b> الزامی است. هدر <code>X-Timestamp</code> (ثانیه یونیکس) و <code>X-Signature</code> به‌صورت HMAC-SHA256 روی <code>timestamp.body</code> ارسال شود.
 - <b>Headers:</b>
 <code>X-Secret-Token: YOUR_PRIVATE_TOKEN</code>
 <code>Content-Type: application/json</code>

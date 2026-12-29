@@ -2,12 +2,14 @@ package tunnelengine
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,15 +41,17 @@ type rawUDPReverseRunner struct {
 	carrierConn *net.UDPConn
 	listenConn  *net.UDPConn
 
-	peerMu        sync.RWMutex
-	peerAddr      *net.UDPAddr
-	peerLastSeen  time.Time
+	peerMu       sync.RWMutex
+	peerAddr     *net.UDPAddr
+	peerLastSeen time.Time
 
 	sessMu     sync.RWMutex
 	idToClient map[uint32]*rawUDPClientEntry
 	addrToID   map[string]uint32
-	nextSessID atomic.Uint32
 
+	regMu        sync.Mutex
+	regNonce     [16]byte
+	regNonceSet  bool
 	probeMu      sync.Mutex
 	probeWaiters map[uint64]chan int64
 	linkWaiters  map[uint64]chan rawUDPLinkReply
@@ -69,7 +73,56 @@ type rawUDPForeignSess struct {
 	lastActive atomic.Int64
 }
 
+const udpAuthTagLen = 32
+
+func encodeUDPDataFrame(psk string, msgType byte, sessionID uint32, payload []byte) []byte {
+	frame := make([]byte, 8+len(payload)+udpAuthTagLen)
+	frame[0] = authMagic0
+	frame[1] = authMagic1
+	frame[2] = authVer
+	frame[3] = msgType
+	binary.BigEndian.PutUint32(frame[4:8], sessionID)
+	copy(frame[8:], payload)
+	copy(frame[8+len(payload):], computeHMAC(psk, []byte("udp-data"), frame[:8+len(payload)]))
+	return frame
+}
+
+func decodeUDPDataFrame(psk string, pkt []byte, expectType byte) (uint32, []byte, bool) {
+	if len(pkt) < 8+udpAuthTagLen || pkt[0] != authMagic0 || pkt[1] != authMagic1 || pkt[2] != authVer || pkt[3] != expectType {
+		return 0, nil, false
+	}
+	body := pkt[:len(pkt)-udpAuthTagLen]
+	if !verifyHMAC(psk, pkt[len(pkt)-udpAuthTagLen:], []byte("udp-data"), body) {
+		return 0, nil, false
+	}
+	return binary.BigEndian.Uint32(pkt[4:8]), pkt[8 : len(pkt)-udpAuthTagLen], true
+}
+
+func randomUDPSessionID(existing map[uint32]*rawUDPClientEntry) (uint32, error) {
+	var raw [4]byte
+	for attempt := 0; attempt < 64; attempt++ {
+		if _, err := rand.Read(raw[:]); err != nil {
+			return 0, err
+		}
+		id := binary.BigEndian.Uint32(raw[:])
+		if id != 0 {
+			if _, taken := existing[id]; !taken {
+				return id, nil
+			}
+		}
+	}
+	return 0, errors.New("failed to allocate udp session id")
+}
+
+func (r *rawUDPReverseRunner) isAuthenticatedPeer(from *net.UDPAddr) bool {
+	peer := r.getPeerAddr()
+	return peer != nil && from != nil && peer.Port == from.Port && peer.IP.Equal(from.IP)
+}
+
 func startRawUDPReverseTunnel(parent context.Context, cfg agenthub.SyncTunnelItem, stats *tunnelRuntimeStats) (tunnelRunner, error) {
+	if strings.TrimSpace(cfg.PSK) == "" {
+		return nil, errors.New("udp reverse tunnel requires a tunnel PSK; refusing unauthenticated forwarding")
+	}
 	if cfg.TransportPort <= 0 {
 		return nil, errors.New("udp reverse tunnel requires transport_port")
 	}
@@ -194,20 +247,25 @@ func (r *rawUDPReverseRunner) startIran() error {
 					r.stats.setError("authentication token mismatch")
 				}
 			case udpDataToIran:
-				if n < 8 {
+				if !r.isAuthenticatedPeer(from) {
 					continue
 				}
-				sid := binary.BigEndian.Uint32(buf[4:8])
+				sid, payload, ok := decodeUDPDataFrame(r.cfg.PSK, buf[:n], udpDataToIran)
+				if !ok {
+					continue
+				}
 				r.sessMu.RLock()
 				entry := r.idToClient[sid]
 				r.sessMu.RUnlock()
 				if entry != nil {
 					entry.lastActive.Store(time.Now().UnixNano())
-					payload := buf[8:n]
 					r.stats.txBytes.Add(int64(len(payload)))
 					_, _ = listen.WriteToUDP(payload, entry.addr)
 				}
 			case udpProbeResp:
+				if !r.isAuthenticatedPeer(from) {
+					continue
+				}
 				if probeID, sentNano, ok := decodeDirectProbe(r.cfg.PSK, buf[:n], udpProbeResp); ok {
 					r.probeMu.Lock()
 					ch := r.probeWaiters[probeID]
@@ -220,13 +278,19 @@ func (r *rawUDPReverseRunner) startIran() error {
 					}
 				}
 			case udpLinkResp:
-				if n >= 23 {
+				if !r.isAuthenticatedPeer(from) {
+					continue
+				}
+				if n >= 23+udpAuthTagLen && verifyHMAC(r.cfg.PSK, buf[n-udpAuthTagLen:n], []byte("udp-link-resp"), buf[:n-udpAuthTagLen]) {
 					probeID := binary.BigEndian.Uint64(buf[4:12])
 					sentNano := int64(binary.BigEndian.Uint64(buf[12:20]))
 					open := buf[20] == 1
 					eLen := int(binary.BigEndian.Uint16(buf[21:23]))
 					errMsg := ""
-					if eLen > 0 && 23+eLen <= n {
+					if 23+eLen+udpAuthTagLen != n {
+						continue
+					}
+					if eLen > 0 {
 						errMsg = string(buf[23 : 23+eLen])
 					}
 					r.probeMu.Lock()
@@ -247,7 +311,6 @@ func (r *rawUDPReverseRunner) startIran() error {
 	go func() {
 		defer r.wg.Done()
 		buf := make([]byte, maxDatagramSize)
-		frame := make([]byte, maxDatagramSize+8)
 		for {
 			n, clientAddr, rErr := listen.ReadFromUDP(buf)
 			if rErr != nil {
@@ -272,22 +335,26 @@ func (r *rawUDPReverseRunner) startIran() error {
 			entry := r.idToClient[sid]
 			r.sessMu.RUnlock()
 			if !ok || entry == nil {
-				sid = r.nextSessID.Add(1)
-				entry = &rawUDPClientEntry{addr: clientAddr}
 				r.sessMu.Lock()
-				r.addrToID[key] = sid
-				r.idToClient[sid] = entry
+				if existingSID, exists := r.addrToID[key]; exists && r.idToClient[existingSID] != nil {
+					sid = existingSID
+					entry = r.idToClient[existingSID]
+				} else {
+					newSID, idErr := randomUDPSessionID(r.idToClient)
+					if idErr != nil {
+						r.sessMu.Unlock()
+						continue
+					}
+					sid = newSID
+					entry = &rawUDPClientEntry{addr: clientAddr}
+					r.addrToID[key] = sid
+					r.idToClient[sid] = entry
+				}
 				r.sessMu.Unlock()
 			}
 			entry.lastActive.Store(time.Now().UnixNano())
-			frame[0] = authMagic0
-			frame[1] = authMagic1
-			frame[2] = authVer
-			frame[3] = udpDataToKharej
-			binary.BigEndian.PutUint32(frame[4:8], sid)
-			copy(frame[8:8+n], buf[:n])
 			r.stats.rxBytes.Add(int64(n))
-			_, _ = carrier.WriteToUDP(frame[:8+n], peer)
+			_, _ = carrier.WriteToUDP(encodeUDPDataFrame(r.cfg.PSK, udpDataToKharej, sid, buf[:n]), peer)
 		}
 	}()
 
@@ -324,6 +391,10 @@ func (r *rawUDPReverseRunner) startForeign() error {
 
 	sendReg := func() {
 		pkt := encodeDirectProbe(r.cfg.PSK, udpRegReq, uint64(time.Now().UnixNano()), time.Now().UnixNano())
+		r.regMu.Lock()
+		copy(r.regNonce[:], pkt[4:20])
+		r.regNonceSet = true
+		r.regMu.Unlock()
 		_, _ = conn.Write(pkt)
 	}
 
@@ -376,14 +447,19 @@ func (r *rawUDPReverseRunner) startForeign() error {
 			}
 			switch buf[3] {
 			case udpRegAck:
-				r.stats.setError("")
-				r.stats.activeConns.Store(1)
+				r.regMu.Lock()
+				nonce := r.regNonce
+				nonceSet := r.regNonceSet
+				r.regMu.Unlock()
+				if n == 36 && nonceSet && verifyHMAC(r.cfg.PSK, buf[4:36], []byte("udp-ack"), nonce[:]) {
+					r.stats.setError("")
+					r.stats.activeConns.Store(1)
+				}
 			case udpDataToKharej:
-				if n < 8 {
+				sid, payload, ok := decodeUDPDataFrame(r.cfg.PSK, buf[:n], udpDataToKharej)
+				if !ok {
 					continue
 				}
-				sid := binary.BigEndian.Uint32(buf[4:8])
-				payload := buf[8:n]
 				fMu.RLock()
 				sess, ok := foreignSessions[sid]
 				fMu.RUnlock()
@@ -438,7 +514,7 @@ func (r *rawUDPReverseRunner) startForeign() error {
 					if len(eb) > 512 {
 						eb = eb[:512]
 					}
-					resp := make([]byte, 23+len(eb))
+					resp := make([]byte, 23+len(eb)+udpAuthTagLen)
 					resp[0] = authMagic0
 					resp[1] = authMagic1
 					resp[2] = authVer
@@ -450,6 +526,7 @@ func (r *rawUDPReverseRunner) startForeign() error {
 					}
 					binary.BigEndian.PutUint16(resp[21:23], uint16(len(eb)))
 					copy(resp[23:], eb)
+					copy(resp[23+len(eb):], computeHMAC(r.cfg.PSK, []byte("udp-link-resp"), resp[:23+len(eb)]))
 					_, _ = conn.Write(resp)
 				}
 			}

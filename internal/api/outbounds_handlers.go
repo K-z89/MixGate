@@ -1008,13 +1008,13 @@ func registerCloudflareWARP(ctx context.Context, licenseKey string) (*WARPOutbou
 	_, _ = rand.Read(installID)
 
 	bodyPayload := map[string]any{
-		"key":        pubB64,
-		"install_id": base64.RawURLEncoding.EncodeToString(installID),
-		"fcm_token":  "",
-		"tos":        time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
-		"model":      "PC",
+		"key":           pubB64,
+		"install_id":    base64.RawURLEncoding.EncodeToString(installID),
+		"fcm_token":     "",
+		"tos":           time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+		"model":         "PC",
 		"serial_number": base64.RawURLEncoding.EncodeToString(installID[:8]),
-		"locale":     "en_US",
+		"locale":        "en_US",
 	}
 	rawBody, err := json.Marshal(bodyPayload)
 	if err != nil {
@@ -1112,15 +1112,7 @@ func registerCloudflareWARP(ctx context.Context, licenseKey string) (*WARPOutbou
 }
 
 func resellerCanAccessNode(admin *models.Admin, nodeID int64) bool {
-	if len(admin.Permissions.AllowedNodes) == 0 {
-		return true
-	}
-	for _, id := range admin.Permissions.AllowedNodes {
-		if id == nodeID {
-			return true
-		}
-	}
-	return false
+	return canAccessNode(admin, nodeID)
 }
 
 func filterOutboundsForReseller(admin *models.Admin, list []models.Outbound) []models.Outbound {
