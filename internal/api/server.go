@@ -368,6 +368,13 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/outbounds/parse-uri", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleParseOutboundURI))
 	mux.Handle("POST /api/outbounds/warp-register", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleRegisterWARP))
 	mux.Handle("POST /api/outbounds/{id}/test", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleTestOutbound))
+	mux.Handle("GET /api/vpn-providers", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleListVPNProviders))
+	mux.Handle("POST /api/vpn-providers/accounts", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleCreateVPNProviderAccount))
+	mux.Handle("DELETE /api/vpn-providers/accounts/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleDeleteVPNProviderAccount))
+	mux.Handle("POST /api/vpn-providers/{provider}/catalog", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleVPNProviderCatalog))
+	mux.Handle("POST /api/vpn-providers/{provider}/outbounds", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleCreateVPNProviderOutbounds))
+	mux.Handle("POST /api/outbounds/import/preview", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handlePreviewOutboundImport))
+	mux.Handle("POST /api/outbounds/import", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleImportOutbounds))
 
 	mux.Handle("GET /api/routing", withPerm(func(p models.AdminPermissions) bool { return p.CanManageRouting }, s.handleListRoutingRules))
 	mux.Handle("POST /api/routing", withPerm(func(p models.AdminPermissions) bool { return p.CanManageRouting }, s.handleCreateRoutingRule))

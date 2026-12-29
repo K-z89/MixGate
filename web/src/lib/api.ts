@@ -38,6 +38,8 @@ import type {
   NotifySettingsConfig,
   OpenAPISpec,
   Outbound,
+  OutboundImportPreviewResponse,
+  OutboundImportResponse,
   OutboundProtocol,
   PanelSettings,
   ParsedOutboundResponse,
@@ -62,6 +64,10 @@ import type {
   TunnelTestResponse,
   UnifiedRemoteClient,
   UnifiedRemoteInbound,
+  VPNProviderAccount,
+  VPNProviderCatalogResponse,
+  VPNProviderCreateResponse,
+  VPNProvidersResponse,
   WARPMode,
   WebhookItem,
   WhitelistMode,
@@ -118,7 +124,7 @@ export function stepUpHeaders(creds: StepUpCreds): Record<string, string> {
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method ?? 'GET').toUpperCase();
   const headers = new Headers(init.headers ?? {});
-  if (init.body && !headers.has('Content-Type')) {
+  if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
@@ -809,6 +815,106 @@ export const api = {
 
   testOutbound: (id: number) =>
     request<TestOutboundResponse>(`/api/outbounds/${id}/test`, { method: 'POST' }),
+
+  listVPNProviders: () => request<VPNProvidersResponse>('/api/vpn-providers'),
+
+  createVPNProviderAccount: (payload: { provider: string; name: string; secret: string }) =>
+    request<{ account: VPNProviderAccount }>('/api/vpn-providers/accounts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteVPNProviderAccount: (id: number) =>
+    request<{ status: string }>(`/api/vpn-providers/accounts/${id}`, { method: 'DELETE' }),
+
+  fetchVPNProviderCatalog: (
+    provider: string,
+    payload: {
+      account_id?: number;
+      secret?: string;
+      save_account?: boolean;
+      account_name?: string;
+    },
+  ) =>
+    request<VPNProviderCatalogResponse>(`/api/vpn-providers/${encodeURIComponent(provider)}/catalog`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createVPNProviderOutbounds: (
+    provider: string,
+    payload: {
+      node_id: number;
+      account_id?: number;
+      secret?: string;
+      save_account?: boolean;
+      account_name?: string;
+      server_ids: string[];
+    },
+  ) =>
+    request<VPNProviderCreateResponse>(
+      `/api/vpn-providers/${encodeURIComponent(provider)}/outbounds`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  previewOutboundImport: (payload: {
+    provider: string;
+    file?: File;
+    filename?: string;
+    content?: string;
+  }) => {
+    if (payload.file) {
+      const fd = new FormData();
+      fd.append('provider', payload.provider);
+      fd.append('file', payload.file);
+      return request<OutboundImportPreviewResponse>('/api/outbounds/import/preview', {
+        method: 'POST',
+        body: fd,
+      });
+    }
+    return request<OutboundImportPreviewResponse>('/api/outbounds/import/preview', {
+      method: 'POST',
+      body: JSON.stringify({
+        provider: payload.provider,
+        filename: payload.filename ?? 'pasted.conf',
+        content: payload.content ?? '',
+      }),
+    });
+  },
+
+  importOutbounds: (payload: {
+    provider: string;
+    node_id: number;
+    selected_indexes: number[];
+    file?: File;
+    filename?: string;
+    content?: string;
+  }) => {
+    if (payload.file) {
+      const fd = new FormData();
+      fd.append('provider', payload.provider);
+      fd.append('node_id', String(payload.node_id));
+      fd.append('selected_indexes', JSON.stringify(payload.selected_indexes));
+      fd.append('file', payload.file);
+      return request<OutboundImportResponse>('/api/outbounds/import', {
+        method: 'POST',
+        body: fd,
+      });
+    }
+    return request<OutboundImportResponse>('/api/outbounds/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        provider: payload.provider,
+        node_id: payload.node_id,
+        selected_indexes: payload.selected_indexes,
+        filename: payload.filename ?? 'pasted.conf',
+        content: payload.content ?? '',
+      }),
+    });
+  },
 
   listRoutingRules: (params?: { node_id?: number; inbound_id?: number }) => {
     const qs = new URLSearchParams();

@@ -1252,6 +1252,37 @@ option_speedtest() {
   esac
 }
 
+option_install_tor() {
+  if command -v tor >/dev/null 2>&1; then
+    log_ok "Tor is already installed: $(tor --version 2>/dev/null | head -n 1)"
+    return 0
+  fi
+  log_info "Installing Tor for the MixGate Tor outbound..."
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tor
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q tor
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q tor
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache tor
+  else
+    log_err "No supported package manager found. Install the tor package manually, then re-sync the node."
+    return 1
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now tor >/dev/null 2>&1 || true
+    systemctl disable --now tor@default >/dev/null 2>&1 || true
+  fi
+  if command -v tor >/dev/null 2>&1; then
+    log_ok "Tor installed. MixGate manages its own loopback-only tor process per Tor outbound; the system tor service stays disabled."
+  else
+    log_err "Tor installation did not provide a tor binary in PATH."
+    return 1
+  fi
+}
+
 show_menu() {
   local svc_state ver_str db_eng
   if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
@@ -1294,6 +1325,7 @@ show_menu() {
   printf " 20) Firewall (UFW) Quick Manager\n"
   printf " 21) Network Speedtest (Ookla / LibreSpeed)\n"
   printf " 22) Change Control Port (mTLS)\n"
+  printf " 23) Install Tor (for Tor Outbound)\n"
   printf "  0) Exit\n"
   printf "${BOLD}${CYAN}==========================================${RESET}\n"
 }
@@ -1306,7 +1338,7 @@ main() {
   fi
   while true; do
     show_menu
-    read -r -p "Select an option [0-22]: " choice || exit 0
+    read -r -p "Select an option [0-23]: " choice || exit 0
     case "${choice}" in
       1) option_show_info ;;
       2) option_install_update ;;
@@ -1330,6 +1362,7 @@ main() {
       20) option_ufw_manager ;;
       21) option_speedtest ;;
       22) option_change_control_port ;;
+      23) option_install_tor ;;
       0) exit 0 ;;
       *) log_warn "Invalid choice." ;;
     esac

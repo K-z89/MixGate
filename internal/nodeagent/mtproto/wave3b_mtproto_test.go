@@ -373,7 +373,7 @@ func TestMTProtoDemuxPerSecretAccountingAndReplayFronting(t *testing.T) {
 		stats = append(stats, mgr.CollectStats()...)
 		found := false
 		for _, stat := range stats {
-			if stat.ClientID == 22 && stat.RxBytes > 0 {
+			if stat.ClientID == 22 && stat.RxBytes > 0 && stat.TxBytes > 0 && stat.Identifier == secretB {
 				found = true
 			}
 		}

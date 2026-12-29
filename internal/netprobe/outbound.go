@@ -10,30 +10,34 @@ import (
 )
 
 type OutboundProbeResult struct {
-	Reachable bool   `json:"reachable"`
-	Confirmed bool   `json:"confirmed,omitempty"`
-	PingMs    int    `json:"ping_ms"`
-	Error     string `json:"error,omitempty"`
+	Status      string `json:"status,omitempty"`
+	LatencyMs   int    `json:"latency_ms,omitempty"`
+	ExitIP      string `json:"exit_ip,omitempty"`
+	CountryCode string `json:"country_code,omitempty"`
+	Reachable   bool   `json:"reachable"`
+	Confirmed   bool   `json:"confirmed,omitempty"`
+	PingMs      int    `json:"ping_ms"`
+	Error       string `json:"error,omitempty"`
 }
 
 func ProbeOutboundEndpoint(ctx context.Context, protocol, endpoint string, timeout time.Duration) OutboundProbeResult {
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
-		return OutboundProbeResult{Reachable: false, Error: "empty outbound endpoint"}
+		return OutboundProbeResult{Status: "error", Reachable: false, Error: "empty outbound endpoint"}
 	}
 	host, portStr, err := net.SplitHostPort(endpoint)
 	if err != nil || host == "" {
-		return OutboundProbeResult{Reachable: false, Error: "invalid host:port endpoint"}
+		return OutboundProbeResult{Status: "error", Reachable: false, Error: "invalid host:port endpoint"}
 	}
 	if err := validateStrictHostPort(host, portStr, false); err != nil {
-		return OutboundProbeResult{Reachable: false, Error: err.Error()}
+		return OutboundProbeResult{Status: "error", Reachable: false, Error: err.Error()}
 	}
 	timeout = clampProbeTimeout(timeout, 4*time.Second, 10*time.Second)
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	release, err := acquireProbeSlot(probeCtx)
 	if err != nil {
-		return OutboundProbeResult{Reachable: false, Error: err.Error()}
+		return OutboundProbeResult{Status: "error", Reachable: false, Error: err.Error()}
 	}
 	defer release()
 
@@ -45,7 +49,7 @@ func ProbeOutboundEndpoint(ctx context.Context, protocol, endpoint string, timeo
 	case "wireguard", "warp":
 		conn, err := dialer.DialContext(probeCtx, "udp", endpoint)
 		if err != nil {
-			return OutboundProbeResult{Reachable: false, Error: err.Error()}
+			return OutboundProbeResult{Status: "error", Reachable: false, Error: err.Error()}
 		}
 		defer conn.Close()
 		wait := timeout / 2
@@ -57,25 +61,25 @@ func ProbeOutboundEndpoint(ctx context.Context, protocol, endpoint string, timeo
 		}
 		reachable, confirmed, probeErr := probeUDPConn(conn, wait)
 		if !reachable {
-			return OutboundProbeResult{Reachable: false, Error: probeErr.Error()}
+			return OutboundProbeResult{Status: "error", Reachable: false, Error: probeErr.Error()}
 		}
 		elapsed := int(time.Since(start).Milliseconds())
 		if elapsed < 1 {
 			elapsed = 1
 		}
-		return OutboundProbeResult{Reachable: true, Confirmed: confirmed, PingMs: elapsed}
+		return OutboundProbeResult{Status: "ok", LatencyMs: elapsed, Reachable: true, Confirmed: confirmed, PingMs: elapsed}
 
 	default:
 		conn, err := dialProbeTCP(probeCtx, dialer, "tcp", endpoint)
 		if err != nil {
-			return OutboundProbeResult{Reachable: false, Error: err.Error()}
+			return OutboundProbeResult{Status: "error", Reachable: false, Error: err.Error()}
 		}
 		_ = conn.Close()
 		elapsed := int(time.Since(start).Milliseconds())
 		if elapsed < 1 {
 			elapsed = 1
 		}
-		return OutboundProbeResult{Reachable: true, Confirmed: true, PingMs: elapsed}
+		return OutboundProbeResult{Status: "ok", LatencyMs: elapsed, Reachable: true, Confirmed: true, PingMs: elapsed}
 	}
 }
 

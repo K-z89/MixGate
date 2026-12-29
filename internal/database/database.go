@@ -495,7 +495,7 @@ CREATE TABLE IF NOT EXISTS outbounds (
     id BIGSERIAL PRIMARY KEY,
     node_id BIGINT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     tag TEXT NOT NULL,
-    protocol TEXT NOT NULL CHECK (protocol IN ('wireguard', 'warp', 'vless', 'vmess')),
+    protocol TEXT NOT NULL CHECK (protocol IN ('wireguard', 'warp', 'vless', 'vmess', 'freedom', 'blackhole', 'socks', 'http', 'trojan', 'shadowsocks', 'tor')),
     settings_enc TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     last_ping_ms INTEGER NULL,
@@ -504,6 +504,18 @@ CREATE TABLE IF NOT EXISTS outbounds (
     updated_at TEXT NOT NULL DEFAULT (TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')),
     UNIQUE(node_id, tag)
 );
+
+CREATE TABLE IF NOT EXISTS vpn_provider_accounts (
+    id BIGSERIAL PRIMARY KEY,
+    provider TEXT NOT NULL,
+    name TEXT NOT NULL,
+    secret_enc TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')),
+    updated_at TEXT NOT NULL DEFAULT (TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')),
+    UNIQUE(provider, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_vpn_provider_accounts_provider ON vpn_provider_accounts(provider);
 
 CREATE TABLE IF NOT EXISTS routing_rules (
     id BIGSERIAL PRIMARY KEY,

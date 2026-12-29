@@ -110,12 +110,43 @@ func SplitSQLStatements(raw string) []string {
 	return stmts
 }
 
+var (
+	reOutboundsV110Create = regexp.MustCompile(`(?i)^CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?outbounds_v110\b`)
+	reOutboundsV110Insert = regexp.MustCompile(`(?i)^INSERT\s+INTO\s+outbounds_v110\b`)
+	reOutboundsDrop       = regexp.MustCompile(`(?i)^DROP\s+TABLE\s+(IF\s+EXISTS\s+)?outbounds\s*$`)
+	reOutboundsV110Rename = regexp.MustCompile(`(?i)^ALTER\s+TABLE\s+outbounds_v110\s+RENAME\s+TO\s+outbounds\s*$`)
+)
+
+const postgresOutboundProtocolCheckStmt = `DO $mixgate$
+DECLARE
+    c record;
+BEGIN
+    FOR c IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'outbounds'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%protocol%IN%'
+    LOOP
+        EXECUTE 'ALTER TABLE outbounds DROP CONSTRAINT ' || quote_ident(c.conname);
+    END LOOP;
+    ALTER TABLE outbounds ADD CONSTRAINT outbounds_protocol_check CHECK (protocol IN ('wireguard', 'warp', 'vless', 'vmess', 'freedom', 'blackhole', 'socks', 'http', 'trojan', 'shadowsocks', 'tor'));
+END
+$mixgate$`
+
 func TranslateDDLToPostgres(raw string) []string {
 	rawStmts := SplitSQLStatements(raw)
 	out := make([]string, 0, len(rawStmts))
+	protocolCheckEmitted := false
 	for _, stmt := range rawStmts {
 		s := strings.TrimSpace(stmt)
 		if s == "" || rePragmaStmt.MatchString(s) {
+			continue
+		}
+		if reOutboundsV110Create.MatchString(s) || reOutboundsV110Insert.MatchString(s) || reOutboundsDrop.MatchString(s) || reOutboundsV110Rename.MatchString(s) {
+			if !protocolCheckEmitted {
+				out = append(out, postgresOutboundProtocolCheckStmt)
+				protocolCheckEmitted = true
+			}
 			continue
 		}
 		s = reAutoInc.ReplaceAllString(s, "BIGSERIAL PRIMARY KEY")
