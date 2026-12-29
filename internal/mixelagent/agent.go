@@ -104,7 +104,7 @@ func Enroll(ctx context.Context, masterURL, token, dataDir, advertiseHost, caCer
 	}
 
 	keyPath := filepath.Join(dataDir, "agent.key")
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+	if err := atomicWriteFile(keyPath, keyPEM, 0o600); err != nil {
 		return nil, fmt.Errorf("write local private key: %w", err)
 	}
 
@@ -153,10 +153,10 @@ func Enroll(ctx context.Context, masterURL, token, dataDir, advertiseHost, caCer
 		return nil, fmt.Errorf("decode enrollment response: %w", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(dataDir, "agent.crt"), []byte(enrollResp.ClientCertPEM), 0o644); err != nil {
+	if err := atomicWriteFile(filepath.Join(dataDir, "agent.crt"), []byte(enrollResp.ClientCertPEM), 0o644); err != nil {
 		return nil, fmt.Errorf("write client cert: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(dataDir, "ca.crt"), []byte(enrollResp.CACertPEM), 0o644); err != nil {
+	if err := atomicWriteFile(filepath.Join(dataDir, "ca.crt"), []byte(enrollResp.CACertPEM), 0o644); err != nil {
 		return nil, fmt.Errorf("write CA cert: %w", err)
 	}
 
@@ -169,11 +169,13 @@ func Enroll(ctx context.Context, masterURL, token, dataDir, advertiseHost, caCer
 		ServerName:  "mixgate-master",
 	}
 	cfgBytes, _ := json.MarshalIndent(cfg, "", "  ")
-	if err := os.WriteFile(filepath.Join(dataDir, "agent.json"), cfgBytes, 0o600); err != nil {
+	if err := atomicWriteFile(filepath.Join(dataDir, "agent.json"), cfgBytes, 0o600); err != nil {
 		return nil, fmt.Errorf("write agent config: %w", err)
 	}
 	if strings.TrimSpace(enrollResp.MasterVersion) != "" {
-		_ = os.WriteFile(filepath.Join(dataDir, "master_version"), []byte(strings.TrimSpace(enrollResp.MasterVersion)+"\n"), 0o644)
+		if err := atomicWriteFile(filepath.Join(dataDir, "master_version"), []byte(strings.TrimSpace(enrollResp.MasterVersion)+"\n"), 0o644); err != nil {
+			log.Printf("master_version persist warning: %v", err)
+		}
 	}
 	return cfg, nil
 }
@@ -195,6 +197,16 @@ type Agent struct {
 	updateStatus   *agenthub.UpdateStatusPayload
 	releaseBaseURL string
 	exitFn         func(int)
+	restartDelay   time.Duration
+
+	enqueueTunnelReconcileFn func([]agenthub.SyncTunnelItem, func(error))
+	persistTunnelStateFn     func(agenthub.SyncTunnelsPayload) error
+	activeTunnelCountFn      func() int
+	stopTunnelsFn            func()
+	loadTunnelsFn            func() error
+	probeNowFn               func(context.Context)
+	stopFn                   func()
+	heartbeatFn              func() agenthub.Envelope
 }
 
 func NewAgent(dataDir string) (*Agent, error) {
@@ -244,6 +256,7 @@ func NewAgent(dataDir string) (*Agent, error) {
 		statusPath:     filepath.Join(dataDir, "mixel.sock"),
 		releaseBaseURL: selfupdate.DefaultReleaseBaseURL,
 		exitFn:         os.Exit,
+		restartDelay:   200 * time.Millisecond,
 	}, nil
 }
 
@@ -279,13 +292,237 @@ func (a *Agent) Run(ctx context.Context) error {
 }
 
 func (a *Agent) Stop() {
+	if a.stopFn != nil {
+		a.stopFn()
+		return
+	}
 	if a.statusSrv != nil {
 		_ = a.statusSrv.Close()
 	}
 	if a.statusPath != "" {
 		_ = os.Remove(a.statusPath)
 	}
-	a.tunnelMgr.StopAll()
+	if a.tunnelMgr != nil {
+		a.tunnelMgr.StopAll()
+	}
+}
+
+func atomicWriteFile(path string, raw []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer dirFile.Close()
+	return dirFile.Sync()
+}
+
+func (a *Agent) persistTunnelState(payload agenthub.SyncTunnelsPayload) error {
+	if a.persistTunnelStateFn != nil {
+		return a.persistTunnelStateFn(payload)
+	}
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(filepath.Join(a.dataDir, "tunnels_state.json"), raw, 0o600)
+}
+
+func (a *Agent) enqueueTunnelReconcile(items []agenthub.SyncTunnelItem, onDone func(error)) {
+	if a.enqueueTunnelReconcileFn != nil {
+		a.enqueueTunnelReconcileFn(items, onDone)
+		return
+	}
+	a.tunnelMgr.EnqueueReconcile(items, onDone)
+}
+
+func (a *Agent) activeTunnelCount() int {
+	if a.activeTunnelCountFn != nil {
+		return a.activeTunnelCountFn()
+	}
+	if a.tunnelMgr == nil {
+		return 0
+	}
+	return a.tunnelMgr.ActiveCount()
+}
+
+func (a *Agent) probeNow(ctx context.Context) {
+	if a.probeNowFn != nil {
+		a.probeNowFn(ctx)
+		return
+	}
+	a.tunnelMgr.ProbeNow(ctx)
+}
+
+func (a *Agent) heartbeatEnvelope() agenthub.Envelope {
+	if a.heartbeatFn != nil {
+		return a.heartbeatFn()
+	}
+	return a.buildHeartbeatEnvelope()
+}
+
+func sendSyncAck(sendEnvelope func(agenthub.Envelope) error, seq int64, ack agenthub.SyncAckPayload) {
+	ackRaw, err := json.Marshal(ack)
+	if err != nil {
+		return
+	}
+	_ = sendEnvelope(agenthub.Envelope{
+		Type:    agenthub.TypeSyncAck,
+		Seq:     seq,
+		Payload: ackRaw,
+	})
+}
+
+func (a *Agent) handleSyncTunnels(ctx context.Context, env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) {
+	var tunState agenthub.SyncTunnelsPayload
+	if err := json.Unmarshal(env.Payload, &tunState); err != nil {
+		msg := "invalid sync tunnels payload: " + err.Error()
+		a.recordError(msg)
+		sendSyncAck(sendEnvelope, env.Seq, agenthub.SyncAckPayload{
+			Version: env.Seq,
+			Success: false,
+			Message: msg,
+		})
+		return
+	}
+	if mv := strings.TrimSpace(tunState.MasterVersion); mv != "" {
+		if err := atomicWriteFile(filepath.Join(a.dataDir, "master_version"), []byte(mv+"\n"), 0o644); err != nil {
+			log.Printf("mixel master_version persist warning: %v", err)
+			a.recordError("persist master_version: " + err.Error())
+		}
+	}
+	if err := a.persistTunnelState(tunState); err != nil {
+		msg := "persist tunnel state: " + err.Error()
+		a.recordError(msg)
+		sendSyncAck(sendEnvelope, tunState.Version, agenthub.SyncAckPayload{
+			Version: tunState.Version,
+			Success: false,
+			Message: msg,
+		})
+		return
+	}
+	a.enqueueTunnelReconcile(tunState.Tunnels, func(applyErr error) {
+		ack := agenthub.SyncAckPayload{
+			Version: tunState.Version,
+			Success: applyErr == nil,
+		}
+		if applyErr != nil {
+			a.recordError("tunnel: " + applyErr.Error())
+			ack.Message = fmt.Sprintf("tunnel reconcile failed: %s active_tunnels=%d", applyErr.Error(), a.activeTunnelCount())
+		} else {
+			ack.Message = fmt.Sprintf("tunnel reconcile complete active_tunnels=%d", a.activeTunnelCount())
+		}
+		sendSyncAck(sendEnvelope, tunState.Version, ack)
+		a.probeNow(ctx)
+		_ = sendEnvelope(a.heartbeatEnvelope())
+	})
+}
+
+func (a *Agent) handleRestartEngine(ctx context.Context, env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) {
+	ackSent := false
+	defer func() {
+		if rec := recover(); rec != nil {
+			msg := fmt.Sprintf("restart engine panic recovered: %v", rec)
+			a.recordError(msg)
+			if !ackSent {
+				sendSyncAck(sendEnvelope, env.Seq, agenthub.SyncAckPayload{
+					Version: env.Seq,
+					Success: false,
+					Message: msg,
+				})
+			}
+		}
+	}()
+	engine, err := agenthub.ParseRestartEnginePayload(env.Payload)
+	if err != nil {
+		a.recordError(err.Error())
+		sendSyncAck(sendEnvelope, env.Seq, agenthub.SyncAckPayload{
+			Version: env.Seq,
+			Success: false,
+			Message: err.Error(),
+		})
+		return
+	}
+	if engine == "xray" {
+		msg := "engine xray is not supported on mixel agent"
+		a.recordError(msg)
+		sendSyncAck(sendEnvelope, env.Seq, agenthub.SyncAckPayload{
+			Version: env.Seq,
+			Success: false,
+			Message: msg,
+		})
+		return
+	}
+	if engine == "agent" {
+		sendSyncAck(sendEnvelope, env.Seq, agenthub.SyncAckPayload{
+			Version: env.Seq,
+			Success: true,
+			Message: "mixel agent restarting",
+		})
+		ackSent = true
+		if a.restartDelay > 0 {
+			time.Sleep(a.restartDelay)
+		}
+		a.Stop()
+		if a.exitFn != nil {
+			a.exitFn(0)
+		}
+		return
+	}
+	if a.stopTunnelsFn != nil {
+		a.stopTunnelsFn()
+	} else {
+		a.tunnelMgr.StopAll()
+	}
+	var loadErr error
+	if a.loadTunnelsFn != nil {
+		loadErr = a.loadTunnelsFn()
+	} else {
+		loadErr = a.tunnelMgr.LoadPersistedState()
+	}
+	ack := agenthub.SyncAckPayload{
+		Version: env.Seq,
+		Success: loadErr == nil,
+	}
+	if loadErr != nil {
+		a.recordError("restart tunnel reload: " + loadErr.Error())
+		ack.Message = fmt.Sprintf("tunnel engine restart failed: %s active_tunnels=%d", loadErr.Error(), a.activeTunnelCount())
+	} else {
+		ack.Message = fmt.Sprintf("tunnel engine restarted active_tunnels=%d", a.activeTunnelCount())
+	}
+	sendSyncAck(sendEnvelope, env.Seq, ack)
+	ackSent = true
+	if loadErr == nil {
+		a.probeNow(ctx)
+	}
+	_ = sendEnvelope(a.heartbeatEnvelope())
 }
 
 func (a *Agent) startStatusSocket() error {
@@ -333,7 +570,10 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 	defer ws.Close()
 	if resp != nil {
 		if mv := strings.TrimSpace(resp.Header.Get("X-MixGate-Master-Version")); mv != "" {
-			_ = os.WriteFile(filepath.Join(a.dataDir, "master_version"), []byte(mv+"\n"), 0o644)
+			if err := atomicWriteFile(filepath.Join(a.dataDir, "master_version"), []byte(mv+"\n"), 0o644); err != nil {
+				log.Printf("master_version persist warning: %v", err)
+				a.recordError("persist master_version: " + err.Error())
+			}
 		}
 	}
 
@@ -385,28 +625,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 		}
 		switch env.Type {
 		case agenthub.TypeSyncTunnels:
-			var tunState agenthub.SyncTunnelsPayload
-			if err := json.Unmarshal(env.Payload, &tunState); err != nil {
-				continue
-			}
-			_ = a.tunnelMgr.PersistState(tunState)
-			ackRaw, _ := json.Marshal(agenthub.SyncAckPayload{
-				Version: tunState.Version,
-				Success: true,
-				Message: "tunnel reconcile queued",
-			})
-			_ = sendEnvelope(agenthub.Envelope{
-				Type:    agenthub.TypeSyncAck,
-				Seq:     tunState.Version,
-				Payload: ackRaw,
-			})
-			a.tunnelMgr.EnqueueReconcile(tunState.Tunnels, func(applyErr error) {
-				if applyErr != nil {
-					a.recordError("tunnel: " + applyErr.Error())
-				}
-				a.tunnelMgr.ProbeNow(ctx)
-				_ = sendEnvelope(a.buildHeartbeatEnvelope())
-			})
+			a.handleSyncTunnels(ctx, env, sendEnvelope)
 
 		case agenthub.TypeInstallEngine:
 			var instReq agenthub.InstallEngineRequestPayload
@@ -488,50 +707,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 			go a.handleSelfUpdate(ctx, upReq, sendEnvelope)
 
 		case agenthub.TypeRestartEngine:
-			var restReq agenthub.RestartEnginePayload
-			_ = json.Unmarshal(env.Payload, &restReq)
-			engineTarget := strings.ToLower(strings.TrimSpace(restReq.Engine))
-			go func(seq int64, target string) {
-				defer func() {
-					if rec := recover(); rec != nil {
-						a.recordError(fmt.Sprintf("restart engine panic recovered: %v", rec))
-					}
-				}()
-				if target == "agent" {
-					ackRaw, _ := json.Marshal(agenthub.SyncAckPayload{
-						Version: seq,
-						Success: true,
-						Message: "mixel agent restarting",
-					})
-					_ = sendEnvelope(agenthub.Envelope{
-						Type:    agenthub.TypeSyncAck,
-						Seq:     seq,
-						Payload: ackRaw,
-					})
-					time.Sleep(200 * time.Millisecond)
-					a.Stop()
-					if a.exitFn != nil {
-						a.exitFn(0)
-					}
-					return
-				}
-				a.tunnelMgr.StopAll()
-				if err := a.tunnelMgr.LoadPersistedState(); err != nil {
-					a.recordError("restart tunnel reload: " + err.Error())
-				}
-				a.tunnelMgr.ProbeNow(ctx)
-				ackRaw, _ := json.Marshal(agenthub.SyncAckPayload{
-					Version: seq,
-					Success: true,
-					Message: "tunnel engine restarted",
-				})
-				_ = sendEnvelope(agenthub.Envelope{
-					Type:    agenthub.TypeSyncAck,
-					Seq:     seq,
-					Payload: ackRaw,
-				})
-				_ = sendEnvelope(a.buildHeartbeatEnvelope())
-			}(env.Seq, engineTarget)
+			go a.handleRestartEngine(ctx, env, sendEnvelope)
 		}
 	}
 }

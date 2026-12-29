@@ -229,6 +229,14 @@ func run() error {
 	_ = panelHTTP.Shutdown(shutdownCtx)
 	_ = subSrv.Shutdown(shutdownCtx)
 	_ = hub.Shutdown(shutdownCtx)
+	webhookCtx, webhookCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	_ = hooks.Shutdown(webhookCtx)
+	webhookCancel()
+	if notifySvc := apiServer.NotifyService(); notifySvc != nil {
+		notifyCtx, notifyCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = notifySvc.Shutdown(notifyCtx)
+		notifyCancel()
+	}
 	return nil
 }
 

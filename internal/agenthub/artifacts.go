@@ -44,12 +44,17 @@ type CachedArtifactInfo struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+type artifactKeyLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type ArtifactCache struct {
 	mu               sync.Mutex
 	cacheDir         string
 	httpClient       *http.Client
 	upstreamBases    map[string]string
-	inFlight         map[string]*sync.Mutex
+	inFlight         map[string]*artifactKeyLock
 	streamTimeout    time.Duration
 	stallTimeout     time.Duration
 	retryBaseDelay   time.Duration
@@ -65,7 +70,7 @@ func NewArtifactCache(cacheDir string) *ArtifactCache {
 		cacheDir:         dir,
 		httpClient:       selfupdate.NewStreamingHTTPClient(nil),
 		upstreamBases:    make(map[string]string),
-		inFlight:         make(map[string]*sync.Mutex),
+		inFlight:         make(map[string]*artifactKeyLock),
 		streamTimeout:    10 * time.Minute,
 		stallTimeout:     selfupdate.DefaultStallTimeout,
 		retryBaseDelay:   selfupdate.DefaultRetryBaseDelay,
@@ -128,15 +133,34 @@ func (c *ArtifactCache) SetTimeouts(streamTimeout, stallTimeout, retryBaseDelay 
 	}
 }
 
-func (c *ArtifactCache) keyMutex(key string) *sync.Mutex {
+func (c *ArtifactCache) acquireKeyLock(key string) func() {
+	c.mu.Lock()
+	entry, ok := c.inFlight[key]
+	if !ok {
+		entry = &artifactKeyLock{}
+		c.inFlight[key] = entry
+	}
+	entry.refs++
+	c.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		c.mu.Lock()
+		entry.refs--
+		if entry.refs <= 0 {
+			if current, exists := c.inFlight[key]; exists && current == entry {
+				delete(c.inFlight, key)
+			}
+		}
+		c.mu.Unlock()
+	}
+}
+
+func (c *ArtifactCache) inFlightLockCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	m, ok := c.inFlight[key]
-	if !ok {
-		m = &sync.Mutex{}
-		c.inFlight[key] = m
-	}
-	return m
+	return len(c.inFlight)
 }
 
 func normalizeArtifactKind(rawKind, binaryQuery string) (string, error) {
@@ -540,9 +564,8 @@ func (c *ArtifactCache) EnsureCached(ctx context.Context, kind, ver, arch, hubRe
 		}
 	}
 
-	km := c.keyMutex(spec.cacheFileName)
-	km.Lock()
-	defer km.Unlock()
+	unlockKey := c.acquireKeyLock(spec.cacheFileName)
+	defer unlockKey()
 
 	if sum, ok := readCachedFileSHA(targetPath); ok {
 		if spec.version != "latest" {

@@ -137,6 +137,10 @@ func (s *Server) TelegramBot() *telegrambot.Service {
 	return s.tgBot
 }
 
+func (s *Server) NotifyService() *notify.Service {
+	return s.notifySvc
+}
+
 func (s *Server) TLSManager() *tlsmgr.Manager {
 	return s.tlsMgr
 }

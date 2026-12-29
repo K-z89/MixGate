@@ -83,9 +83,10 @@ func TestProbeRealityLocalTLS13AndH2(t *testing.T) {
 	}()
 
 	res := ProbeRealityTarget(context.Background(), ln.Addr().String(), ProbeOptions{
-		Timeout:    2 * time.Second,
-		RootCAs:    pool,
-		ServerName: "reality.test.local",
+		Timeout:              2 * time.Second,
+		RootCAs:              pool,
+		ServerName:           "reality.test.local",
+		allowLoopbackForTest: true,
 	})
 	if !res.Reachable {
 		t.Fatalf("expected reachable=true, got error: %s", res.Error)
@@ -133,10 +134,11 @@ func TestProbeRealityProxyProtocolV1(t *testing.T) {
 	}()
 
 	res := ProbeRealityTarget(context.Background(), ln.Addr().String(), ProbeOptions{
-		Xver:       1,
-		Timeout:    2 * time.Second,
-		RootCAs:    pool,
-		ServerName: "reality.test.local",
+		Xver:                 1,
+		Timeout:              2 * time.Second,
+		RootCAs:              pool,
+		ServerName:           "reality.test.local",
+		allowLoopbackForTest: true,
 	})
 	if !res.Reachable || !res.TLS13 || !res.H2 {
 		t.Fatalf("expected reachable TLS1.3+H2 with PROXY v1, got %+v", res)
@@ -178,10 +180,11 @@ func TestProbeRealityProxyProtocolV2(t *testing.T) {
 	}()
 
 	res := ProbeRealityTarget(context.Background(), ln.Addr().String(), ProbeOptions{
-		Xver:       2,
-		Timeout:    2 * time.Second,
-		RootCAs:    pool,
-		ServerName: "reality.test.local",
+		Xver:                 2,
+		Timeout:              2 * time.Second,
+		RootCAs:              pool,
+		ServerName:           "reality.test.local",
+		allowLoopbackForTest: true,
 	})
 	if err := <-hdrErrCh; err != nil {
 		t.Fatalf("invalid PROXY v2 header: %v", err)

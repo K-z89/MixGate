@@ -413,6 +413,7 @@ func (s *Server) handleTestOutbound(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"reachable": result.Reachable,
+		"confirmed": result.Confirmed,
 		"ping_ms":   result.PingMs,
 		"error":     result.Error,
 		"source":    source,
