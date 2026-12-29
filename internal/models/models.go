@@ -90,6 +90,10 @@ type NodeEngineStatus struct {
 	WGError        string                      `json:"wg_error,omitempty"`
 	MTProtoRunning bool                        `json:"mtproto_running"`
 	MTProtoError   string                      `json:"mtproto_error,omitempty"`
+	TorRunning     bool                        `json:"tor_running"`
+	TorVersion     string                      `json:"tor_version,omitempty"`
+	TorSocksPort   int                         `json:"tor_socks_port,omitempty"`
+	TorError       string                      `json:"tor_error,omitempty"`
 	ActiveInbounds int                         `json:"active_inbounds"`
 	UptimeSec      int64                       `json:"uptime_sec"`
 	OSUptimeSec    int64                       `json:"os_uptime_sec"`
@@ -563,6 +567,16 @@ type Outbound struct {
 	BoundInboundsCount int64      `json:"bound_inbounds_count"`
 	CreatedAt          time.Time  `json:"created_at"`
 	UpdatedAt          time.Time  `json:"updated_at"`
+}
+
+type VPNProviderAccount struct {
+	ID        int64     `json:"id"`
+	Provider  string    `json:"provider"`
+	Name      string    `json:"name"`
+	SecretEnc string    `json:"-"`
+	SecretSet bool      `json:"secret_set"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type RoutingRule struct {

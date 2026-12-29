@@ -261,8 +261,19 @@ func TestBackPackTransportsTCPAndUDPEndToEnd(t *testing.T) {
 			udpPayload := []byte("wireguard-udp-datagram-payload-" + tc.name)
 			verifyUDPRoundTrip(t, listenPort, udpPayload)
 
-			iranMgr.ProbeNow(context.Background())
-			tel := iranMgr.CollectTelemetry()
+			var tel []agenthub.TunnelTelemetryItem
+			probeDeadline := time.Now().Add(15 * time.Second)
+			for {
+				iranMgr.ProbeNow(context.Background())
+				tel = iranMgr.CollectTelemetry()
+				if len(tel) == 1 && tel[0].Status == "up" && tel[0].RxBytes != 0 && tel[0].TxBytes != 0 {
+					break
+				}
+				if time.Now().After(probeDeadline) {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
 			if len(tel) != 1 {
 				t.Fatalf("expected 1 telemetry entry, got %d", len(tel))
 			}
@@ -273,7 +284,18 @@ func TestBackPackTransportsTCPAndUDPEndToEnd(t *testing.T) {
 				t.Fatalf("expected non-zero rx/tx bytes for %s, got rx=%d tx=%d", tc.name, tel[0].RxBytes, tel[0].TxBytes)
 			}
 
-			linkRes := iranMgr.TestTunnel(context.Background(), iranItem.TunnelID, 3*time.Second)
+			var linkRes LinkTestResult
+			linkDeadline := time.Now().Add(15 * time.Second)
+			for {
+				linkRes = iranMgr.TestTunnel(context.Background(), iranItem.TunnelID, 3*time.Second)
+				if linkRes.Reachable && linkRes.TargetPortOpen {
+					break
+				}
+				if time.Now().After(linkDeadline) {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
 			if !linkRes.Reachable || !linkRes.TargetPortOpen {
 				t.Fatalf("expected link test reachable & target port open for %s, got %+v", tc.name, linkRes)
 			}

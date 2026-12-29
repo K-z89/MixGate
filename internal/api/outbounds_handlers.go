@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/crypto/curve25519"
 
+	"mixgate/internal/agenthub"
 	"mixgate/internal/database"
 	"mixgate/internal/middleware"
 	"mixgate/internal/models"
@@ -31,7 +32,24 @@ const (
 	defaultWARPEndpoint  = "engage.cloudflareclient.com:2408"
 )
 
+type outboundMetadata struct {
+	Provider    string `json:"provider,omitempty"`
+	CountryCode string `json:"countryCode,omitempty"`
+	CountryName string `json:"countryName,omitempty"`
+	City        string `json:"city,omitempty"`
+	Source      string `json:"source,omitempty"`
+}
+
+func (m *outboundMetadata) normalize() {
+	m.Provider = strings.TrimSpace(m.Provider)
+	m.CountryCode = strings.ToUpper(strings.TrimSpace(m.CountryCode))
+	m.CountryName = strings.TrimSpace(m.CountryName)
+	m.City = strings.TrimSpace(m.City)
+	m.Source = strings.TrimSpace(m.Source)
+}
+
 type WireGuardOutboundSettings struct {
+	outboundMetadata
 	SecretKey      string   `json:"secretKey"`
 	PublicKey      string   `json:"publicKey"`
 	PresharedKey   string   `json:"presharedKey,omitempty"`
@@ -43,6 +61,7 @@ type WireGuardOutboundSettings struct {
 }
 
 type WARPOutboundSettings struct {
+	outboundMetadata
 	SecretKey      string   `json:"secretKey"`
 	PublicKey      string   `json:"publicKey"`
 	Endpoint       string   `json:"endpoint"`
@@ -90,6 +109,84 @@ type VMessOutboundSettings struct {
 	AllowInsecure bool     `json:"allowInsecure,omitempty"`
 }
 
+type FreedomOutboundSettings struct {
+	DomainStrategy string `json:"domainStrategy,omitempty"`
+}
+
+type BlackholeOutboundSettings struct {
+	outboundMetadata
+}
+
+type ProxyOutboundSettings struct {
+	Address  string `json:"address"`
+	Port     int    `json:"port"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+	UDP      bool   `json:"udp,omitempty"`
+}
+
+type stringOrList []string
+
+func (v *stringOrList) UnmarshalJSON(raw []byte) error {
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		*v = list
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err != nil {
+		return err
+	}
+	*v = nil
+	for _, part := range strings.Split(single, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			*v = append(*v, trimmed)
+		}
+	}
+	return nil
+}
+
+type TrojanOutboundSettings struct {
+	Address       string       `json:"address"`
+	Port          int          `json:"port"`
+	Password      string       `json:"password"`
+	Transport     string       `json:"transport,omitempty"`
+	Security      string       `json:"security,omitempty"`
+	SNI           string       `json:"sni,omitempty"`
+	Path          string       `json:"path,omitempty"`
+	Host          string       `json:"host,omitempty"`
+	ServiceName   string       `json:"serviceName,omitempty"`
+	ALPN          stringOrList `json:"alpn,omitempty"`
+	Fingerprint   string       `json:"fingerprint,omitempty"`
+	AllowInsecure bool         `json:"allowInsecure,omitempty"`
+}
+
+type ShadowsocksOutboundSettings struct {
+	Address  string `json:"address"`
+	Port     int    `json:"port"`
+	Method   string `json:"method"`
+	Password string `json:"password"`
+	UDP      bool   `json:"udp,omitempty"`
+}
+
+type TorOutboundSettings struct {
+	SocksPort int    `json:"socksPort,omitempty"`
+	Provider  string `json:"provider,omitempty"`
+}
+
+func redactOutbound(ob models.Outbound) models.Outbound {
+	ob.SettingsJSON = RedactOutboundSettingsJSON(ob.SettingsJSON)
+	return ob
+}
+
+func redactOutbounds(list []models.Outbound) []models.Outbound {
+	out := make([]models.Outbound, 0, len(list))
+	for _, ob := range list {
+		out = append(out, redactOutbound(ob))
+	}
+	return out
+}
+
 type outboundPayload struct {
 	NodeID       flexInt64       `json:"node_id"`
 	Tag          string          `json:"tag"`
@@ -135,7 +232,7 @@ func (s *Server) handleListOutbounds(w http.ResponseWriter, r *http.Request) {
 	if admin.Role != models.RoleSuperAdmin {
 		list = filterOutboundsForReseller(admin, list)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"outbounds": list})
+	writeJSON(w, http.StatusOK, map[string]any{"outbounds": redactOutbounds(list)})
 }
 
 func (s *Server) handleCreateOutbound(w http.ResponseWriter, r *http.Request) {
@@ -205,7 +302,7 @@ func (s *Server) handleCreateOutbound(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.pushNodeSync(r.Context(), created.NodeID)
-	writeJSON(w, http.StatusCreated, map[string]any{"outbound": created})
+	writeJSON(w, http.StatusCreated, map[string]any{"outbound": redactOutbound(*created)})
 }
 
 func (s *Server) handleUpdateOutbound(w http.ResponseWriter, r *http.Request) {
@@ -254,6 +351,8 @@ func (s *Server) handleUpdateOutbound(w http.ResponseWriter, r *http.Request) {
 	settingsRaw := req.SettingsJSON
 	if len(bytes.TrimSpace(settingsRaw)) == 0 {
 		settingsRaw = json.RawMessage(existing.SettingsJSON)
+	} else if protocol == existing.Protocol {
+		settingsRaw = json.RawMessage(MergeRedactedOutboundSettings(existing.SettingsJSON, string(settingsRaw)))
 	}
 	normalizedJSON, err := validateAndNormalizeOutboundSettings(protocol, settingsRaw)
 	if err != nil {
@@ -284,7 +383,7 @@ func (s *Server) handleUpdateOutbound(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.pushNodeSync(r.Context(), updated.NodeID)
-	writeJSON(w, http.StatusOK, map[string]any{"outbound": updated})
+	writeJSON(w, http.StatusOK, map[string]any{"outbound": redactOutbound(*updated)})
 }
 
 func (s *Server) handleDeleteOutbound(w http.ResponseWriter, r *http.Request) {
@@ -383,24 +482,36 @@ func (s *Server) handleTestOutbound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	endpoint, err := extractOutboundEndpoint(ob.Protocol, ob.SettingsJSON)
+	endpoint, err := extractOutboundEndpoint(ob.ID, ob.Protocol, ob.SettingsJSON)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
+	source := "node"
 	var result netprobe.OutboundProbeResult
-	source := "master"
 	if s.hub != nil && s.hub.IsNodeConnected(ob.NodeID) {
-		res, rpcErr := s.hub.TestOutboundOnNode(r.Context(), ob.NodeID, ob.ID, ob.Protocol, endpoint, 4000)
+		res, rpcErr := s.hub.TestOutboundOnNode(r.Context(), ob.NodeID, ob.ID, ob.Protocol, endpoint, ob.Tag, json.RawMessage(ob.SettingsJSON), 15000)
 		if rpcErr == nil {
 			result = res
-			source = "node"
 		} else {
-			result = netprobe.ProbeOutboundEndpoint(r.Context(), ob.Protocol, endpoint, 4*time.Second)
+			result = netprobe.OutboundProbeResult{Status: "error", Error: rpcErr.Error()}
 		}
 	} else {
-		result = netprobe.ProbeOutboundEndpoint(r.Context(), ob.Protocol, endpoint, 4*time.Second)
+		result = netprobe.OutboundProbeResult{Status: "error", Error: "node offline: outbound test must run on the target node"}
+	}
+	if result.Status == "" {
+		if result.Reachable {
+			result.Status = "ok"
+		} else {
+			result.Status = "error"
+		}
+	}
+	if result.LatencyMs == 0 {
+		result.LatencyMs = result.PingMs
+	}
+	if result.PingMs == 0 {
+		result.PingMs = result.LatencyMs
 	}
 
 	var pingPtr *int
@@ -409,21 +520,33 @@ func (s *Server) handleTestOutbound(w http.ResponseWriter, r *http.Request) {
 		pingPtr = &p
 	}
 	_ = s.store.UpdateOutboundPing(r.Context(), ob.ID, pingPtr, time.Now().UTC())
-	refreshed, _ := s.store.GetOutboundByID(r.Context(), ob.ID)
+	refreshed, refreshErr := s.store.GetOutboundByID(r.Context(), ob.ID)
+	if refreshErr != nil || refreshed == nil {
+		refreshed = ob
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"reachable": result.Reachable,
-		"confirmed": result.Confirmed,
-		"ping_ms":   result.PingMs,
-		"error":     result.Error,
-		"source":    source,
-		"outbound":  refreshed,
+		"status":       result.Status,
+		"latency_ms":   result.LatencyMs,
+		"exit_ip":      result.ExitIP,
+		"country_code": result.CountryCode,
+		"reachable":    result.Reachable,
+		"confirmed":    result.Confirmed,
+		"ping_ms":      result.PingMs,
+		"error":        result.Error,
+		"source":       source,
+		"outbound":     redactOutbound(*refreshed),
 	})
 }
 
 func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) (string, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return "", errors.New("outbound settings are required")
+		switch protocol {
+		case "freedom", "blackhole", "tor":
+			raw = json.RawMessage("{}")
+		default:
+			return "", errors.New("outbound settings are required")
+		}
 	}
 
 	switch protocol {
@@ -432,6 +555,7 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return "", errors.New("invalid wireguard outbound settings")
 		}
+		cfg.normalize()
 		cfg.SecretKey = strings.TrimSpace(cfg.SecretKey)
 		cfg.PublicKey = strings.TrimSpace(cfg.PublicKey)
 		cfg.PresharedKey = strings.TrimSpace(cfg.PresharedKey)
@@ -473,6 +597,7 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return "", errors.New("invalid warp outbound settings")
 		}
+		cfg.normalize()
 		cfg.SecretKey = strings.TrimSpace(cfg.SecretKey)
 		cfg.PublicKey = strings.TrimSpace(cfg.PublicKey)
 		if cfg.PublicKey == "" {
@@ -614,9 +739,153 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		b, err := json.Marshal(cfg)
 		return string(b), err
 
+	case "freedom":
+		var cfg FreedomOutboundSettings
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return "", errors.New("invalid freedom outbound settings")
+		}
+		switch strings.ToLower(strings.TrimSpace(cfg.DomainStrategy)) {
+		case "":
+			cfg.DomainStrategy = ""
+		case "asis":
+			cfg.DomainStrategy = "AsIs"
+		case "ipifnonmatch":
+			cfg.DomainStrategy = "IPIfNonMatch"
+		case "ipondemand":
+			cfg.DomainStrategy = "IPOnDemand"
+		default:
+			return "", errors.New("freedom domainStrategy must be AsIs, IPIfNonMatch, or IPOnDemand")
+		}
+		b, err := json.Marshal(cfg)
+		return string(b), err
+
+	case "blackhole":
+		var cfg BlackholeOutboundSettings
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return "", errors.New("invalid blackhole outbound settings")
+		}
+		cfg.normalize()
+		b, err := json.Marshal(cfg)
+		return string(b), err
+
+	case "socks", "http":
+		var cfg ProxyOutboundSettings
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return "", fmt.Errorf("invalid %s outbound settings", protocol)
+		}
+		cfg.Address = strings.TrimSpace(cfg.Address)
+		cfg.Username = strings.TrimSpace(cfg.Username)
+		if err := validateOutboundAddress(protocol, cfg.Address); err != nil {
+			return "", err
+		}
+		if cfg.Port < 1 || cfg.Port > 65535 {
+			return "", fmt.Errorf("%s port must be between 1 and 65535", protocol)
+		}
+		if cfg.Password != "" && cfg.Username == "" {
+			return "", fmt.Errorf("%s username is required when password is set", protocol)
+		}
+		b, err := json.Marshal(cfg)
+		return string(b), err
+
+	case "trojan":
+		var cfg TrojanOutboundSettings
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return "", errors.New("invalid trojan outbound settings")
+		}
+		cfg.Address = strings.TrimSpace(cfg.Address)
+		if err := validateOutboundAddress(protocol, cfg.Address); err != nil {
+			return "", err
+		}
+		if cfg.Port < 1 || cfg.Port > 65535 {
+			return "", errors.New("trojan port must be between 1 and 65535")
+		}
+		if cfg.Password == "" {
+			return "", errors.New("trojan password is required")
+		}
+		cfg.Transport = strings.ToLower(strings.TrimSpace(cfg.Transport))
+		if cfg.Transport == "" || cfg.Transport == "tcp" {
+			cfg.Transport = "raw"
+		}
+		switch cfg.Transport {
+		case "raw", "xhttp", "ws", "grpc", "httpupgrade":
+		default:
+			return "", errors.New("trojan transport must be raw, xhttp, ws, grpc, or httpupgrade")
+		}
+		cfg.Security = strings.ToLower(strings.TrimSpace(cfg.Security))
+		if cfg.Security == "" {
+			cfg.Security = "tls"
+		}
+		switch cfg.Security {
+		case "none", "tls":
+		default:
+			return "", errors.New("trojan security must be none or tls")
+		}
+		cfg.SNI = strings.TrimSpace(cfg.SNI)
+		cfg.Path = strings.TrimSpace(cfg.Path)
+		cfg.Host = strings.TrimSpace(cfg.Host)
+		cfg.ServiceName = strings.TrimSpace(cfg.ServiceName)
+		cfg.ALPN = stringOrList(cleanStringList([]string(cfg.ALPN)))
+		cfg.Fingerprint = strings.TrimSpace(cfg.Fingerprint)
+		b, err := json.Marshal(cfg)
+		return string(b), err
+
+	case "shadowsocks":
+		var cfg ShadowsocksOutboundSettings
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return "", errors.New("invalid shadowsocks outbound settings")
+		}
+		cfg.Address = strings.TrimSpace(cfg.Address)
+		if err := validateOutboundAddress(protocol, cfg.Address); err != nil {
+			return "", err
+		}
+		if cfg.Port < 1 || cfg.Port > 65535 {
+			return "", errors.New("shadowsocks port must be between 1 and 65535")
+		}
+		cfg.Method = strings.ToLower(strings.TrimSpace(cfg.Method))
+		switch cfg.Method {
+		case "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305", "xchacha20-poly1305",
+			"2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+			"none", "plain":
+		default:
+			return "", errors.New("shadowsocks method is not supported")
+		}
+		if cfg.Password == "" {
+			return "", errors.New("shadowsocks password is required")
+		}
+		b, err := json.Marshal(cfg)
+		return string(b), err
+
+	case "tor":
+		var cfg TorOutboundSettings
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return "", errors.New("invalid tor outbound settings")
+		}
+		if cfg.SocksPort != 0 && (cfg.SocksPort < 1024 || cfg.SocksPort > 65535) {
+			return "", errors.New("tor socksPort must be 0 or between 1024 and 65535")
+		}
+		cfg.Provider = strings.ToLower(strings.TrimSpace(cfg.Provider))
+		if cfg.Provider == "" {
+			cfg.Provider = "tor"
+		}
+		if cfg.Provider != "tor" {
+			return "", errors.New("tor provider must be tor")
+		}
+		b, err := json.Marshal(cfg)
+		return string(b), err
+
 	default:
-		return "", errors.New("protocol must be wireguard, warp, vless, or vmess")
+		return "", errors.New("protocol must be wireguard, warp, vless, vmess, freedom, blackhole, socks, http, trojan, shadowsocks, or tor")
 	}
+}
+
+func validateOutboundAddress(protocol, address string) error {
+	if address == "" {
+		return fmt.Errorf("%s address is required", protocol)
+	}
+	if strings.Contains(address, "://") || strings.ContainsAny(address, " \t\r\n/") {
+		return fmt.Errorf("%s address must be a hostname or IP without scheme or path", protocol)
+	}
+	return nil
 }
 
 func validateHostPort(endpoint string) error {
@@ -657,7 +926,7 @@ func validateIPOrCIDR(val string) error {
 	return errors.New("invalid IP address or CIDR prefix")
 }
 
-func extractOutboundEndpoint(protocol, settingsJSON string) (string, error) {
+func extractOutboundEndpoint(outboundID int64, protocol, settingsJSON string) (string, error) {
 	switch protocol {
 	case "wireguard":
 		var cfg WireGuardOutboundSettings
@@ -686,6 +955,34 @@ func extractOutboundEndpoint(protocol, settingsJSON string) (string, error) {
 			return "", errors.New("invalid vmess settings")
 		}
 		return net.JoinHostPort(cfg.Address, strconv.Itoa(cfg.Port)), nil
+	case "freedom", "blackhole":
+		return "", nil
+	case "socks", "http":
+		var cfg ProxyOutboundSettings
+		if err := json.Unmarshal([]byte(settingsJSON), &cfg); err != nil {
+			return "", fmt.Errorf("invalid %s settings", protocol)
+		}
+		return net.JoinHostPort(cfg.Address, strconv.Itoa(cfg.Port)), nil
+	case "trojan":
+		var cfg TrojanOutboundSettings
+		if err := json.Unmarshal([]byte(settingsJSON), &cfg); err != nil {
+			return "", errors.New("invalid trojan settings")
+		}
+		return net.JoinHostPort(cfg.Address, strconv.Itoa(cfg.Port)), nil
+	case "shadowsocks":
+		var cfg ShadowsocksOutboundSettings
+		if err := json.Unmarshal([]byte(settingsJSON), &cfg); err != nil {
+			return "", errors.New("invalid shadowsocks settings")
+		}
+		return net.JoinHostPort(cfg.Address, strconv.Itoa(cfg.Port)), nil
+	case "tor":
+		var cfg TorOutboundSettings
+		if strings.TrimSpace(settingsJSON) != "" {
+			if err := json.Unmarshal([]byte(settingsJSON), &cfg); err != nil {
+				return "", errors.New("invalid tor settings")
+			}
+		}
+		return net.JoinHostPort("127.0.0.1", strconv.Itoa(agenthub.TorSocksPort(outboundID, cfg.SocksPort))), nil
 	default:
 		return "", errors.New("unsupported outbound protocol")
 	}

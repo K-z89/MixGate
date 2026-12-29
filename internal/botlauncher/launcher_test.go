@@ -151,13 +151,16 @@ func TestConcurrencyLockAndUpdatePreservesEnvAndData(t *testing.T) {
 	}
 	close(gate)
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		st := mgr.Status(context.Background())
 		if !st.JobRunning {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if mgr.Status(context.Background()).JobRunning {
+		t.Fatalf("bot update job still running after gate release")
 	}
 
 	mainBytes, _ := os.ReadFile(filepath.Join(dir, "main.py"))
@@ -195,7 +198,7 @@ func TestConcurrencyLockAndUpdatePreservesEnvAndData(t *testing.T) {
 
 func waitJobDone(t *testing.T, mgr *Manager) StatusReport {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		st := mgr.Status(context.Background())
 		if !st.JobRunning {

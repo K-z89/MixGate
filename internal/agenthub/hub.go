@@ -772,7 +772,7 @@ func (h *Hub) ProbeRealityOnNode(ctx context.Context, nodeID int64, targets []st
 	}
 }
 
-func (h *Hub) TestOutboundOnNode(ctx context.Context, nodeID, outboundID int64, protocol, endpoint string, timeoutMs int) (netprobe.OutboundProbeResult, error) {
+func (h *Hub) TestOutboundOnNode(ctx context.Context, nodeID, outboundID int64, protocol, endpoint, tag string, settings json.RawMessage, timeoutMs int) (netprobe.OutboundProbeResult, error) {
 	h.mu.RLock()
 	c, ok := h.conns[nodeID]
 	h.mu.RUnlock()
@@ -796,6 +796,8 @@ func (h *Hub) TestOutboundOnNode(ctx context.Context, nodeID, outboundID int64, 
 		OutboundID: outboundID,
 		Protocol:   protocol,
 		Endpoint:   endpoint,
+		Tag:        tag,
+		Settings:   settings,
 		TimeoutMs:  timeoutMs,
 	}
 	raw, err := json.Marshal(payload)
@@ -811,7 +813,7 @@ func (h *Hub) TestOutboundOnNode(ctx context.Context, nodeID, outboundID int64, 
 
 	waitTimeout := 8 * time.Second
 	if timeoutMs > 0 {
-		cand := time.Duration(timeoutMs)*time.Millisecond + 4*time.Second
+		cand := time.Duration(timeoutMs)*time.Millisecond + 10*time.Second
 		if cand > waitTimeout {
 			waitTimeout = cand
 		}
@@ -822,10 +824,14 @@ func (h *Hub) TestOutboundOnNode(ctx context.Context, nodeID, outboundID int64, 
 	select {
 	case resp := <-ch:
 		return netprobe.OutboundProbeResult{
-			Reachable: resp.Reachable,
-			Confirmed: resp.Confirmed,
-			PingMs:    resp.PingMs,
-			Error:     resp.Error,
+			Status:      resp.Status,
+			LatencyMs:   resp.LatencyMs,
+			ExitIP:      resp.ExitIP,
+			CountryCode: resp.CountryCode,
+			Reachable:   resp.Reachable,
+			Confirmed:   resp.Confirmed,
+			PingMs:      resp.PingMs,
+			Error:       resp.Error,
 		}, nil
 	case <-ctx.Done():
 		return netprobe.OutboundProbeResult{}, ctx.Err()

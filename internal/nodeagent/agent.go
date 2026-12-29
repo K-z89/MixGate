@@ -25,7 +25,9 @@ import (
 	"mixgate/internal/netprobe"
 	"mixgate/internal/nodeagent/classicvpn"
 	"mixgate/internal/nodeagent/mtproto"
+	"mixgate/internal/nodeagent/outboundtest"
 	"mixgate/internal/nodeagent/telemetry"
+	"mixgate/internal/nodeagent/tor"
 	"mixgate/internal/nodeagent/wg"
 	"mixgate/internal/nodeagent/xray"
 	"mixgate/internal/pki"
@@ -173,6 +175,8 @@ type Agent struct {
 
 	wgMgr          *wg.Manager
 	xrayMgr        *xray.Manager
+	torMgr         *tor.Manager
+	testSem        chan struct{}
 	mtMgr          *mtproto.Manager
 	classicMgr     *classicvpn.Manager
 	tunnelMgr      *tunnelengine.Manager
@@ -269,6 +273,8 @@ func NewAgent(dataDir string) (*Agent, error) {
 		tlsConfig:         tlsCfg,
 		wgMgr:             wg.NewManager(nil),
 		xrayMgr:           xrayMgr,
+		torMgr:            tor.NewManager(dataDir),
+		testSem:           make(chan struct{}, 2),
 		mtMgr:             mtproto.NewManager(),
 		classicMgr:        classicvpn.NewManager(dataDir, nil),
 		tunnelMgr:         tunMgr,
@@ -415,6 +421,9 @@ func (a *Agent) Stop() {
 	if a.wgMgr != nil {
 		a.wgMgr.StopAll()
 	}
+	if a.torMgr != nil {
+		a.torMgr.StopAll()
+	}
 	if a.xrayMgr != nil {
 		a.xrayMgr.StopAll()
 	}
@@ -525,6 +534,9 @@ func (a *Agent) reconcileEngines(state agenthub.SyncStatePayload) error {
 		return a.reconcileStateFn(state)
 	}
 	var errs []string
+	if err := a.torManager().Reconcile(state.Outbounds); err != nil {
+		errs = append(errs, "tor: "+err.Error())
+	}
 	if err := a.wgMgr.Reconcile(state.Inbounds); err != nil {
 		errs = append(errs, "kernel_wg: "+err.Error())
 	}
@@ -552,6 +564,84 @@ func (a *Agent) reconcileEngines(state agenthub.SyncStatePayload) error {
 		return errors.New(strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+func (a *Agent) torManager() *tor.Manager {
+	if a.torMgr != nil {
+		return a.torMgr
+	}
+	return tor.NewManager(a.dataDir)
+}
+
+func (a *Agent) handleTestOutbound(ctx context.Context, req agenthub.TestOutboundRequestPayload) agenthub.TestOutboundResponsePayload {
+	testSem := a.testSem
+	if testSem == nil {
+		testSem = make(chan struct{}, 2)
+	}
+	select {
+	case testSem <- struct{}{}:
+		defer func() { <-testSem }()
+	case <-ctx.Done():
+		return agenthub.TestOutboundResponsePayload{RequestID: req.RequestID, Status: "error", Error: "outbound test cancelled while waiting for a test slot"}
+	default:
+		return agenthub.TestOutboundResponsePayload{RequestID: req.RequestID, Status: "error", Error: "too many outbound tests already running on this node; retry shortly"}
+	}
+	timeout := 15 * time.Second
+	if req.TimeoutMs > 0 {
+		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
+	}
+	if timeout > 60*time.Second {
+		timeout = 60 * time.Second
+	}
+	var res netprobe.OutboundProbeResult
+	if len(req.Settings) > 0 {
+		ob := agenthub.SyncOutbound{
+			OutboundID: req.OutboundID,
+			Tag:        req.Tag,
+			Protocol:   req.Protocol,
+			Enabled:    true,
+			Settings:   req.Settings,
+		}
+		if strings.EqualFold(strings.TrimSpace(req.Protocol), "tor") {
+			torMgr := a.torManager()
+			defer torMgr.ReleaseEphemeral(ob.OutboundID)
+			if err := torMgr.EnsureOutbound(ob); err != nil {
+				res = netprobe.OutboundProbeResult{Status: "error", Error: err.Error()}
+			}
+		}
+		if res.Status == "" {
+			binaryPath := ""
+			if a.xrayMgr != nil {
+				binaryPath = a.xrayMgr.BinaryPath()
+			}
+			res = outboundtest.Tester{BinaryPath: binaryPath}.Probe(ctx, ob, timeout)
+		}
+	} else {
+		res = netprobe.ProbeOutboundEndpoint(ctx, req.Protocol, req.Endpoint, timeout)
+	}
+	status := res.Status
+	if status == "" {
+		if res.Reachable {
+			status = "ok"
+		} else {
+			status = "error"
+		}
+	}
+	latency := res.LatencyMs
+	if latency == 0 {
+		latency = res.PingMs
+	}
+	return agenthub.TestOutboundResponsePayload{
+		RequestID:   req.RequestID,
+		Status:      status,
+		LatencyMs:   latency,
+		ExitIP:      res.ExitIP,
+		CountryCode: res.CountryCode,
+		Reachable:   res.Reachable,
+		Confirmed:   res.Confirmed,
+		PingMs:      res.PingMs,
+		Error:       res.Error,
+	}
 }
 
 func (a *Agent) ApplySyncState(state agenthub.SyncStatePayload) (retErr error) {
@@ -1005,18 +1095,7 @@ func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
 				continue
 			}
 			go func(req agenthub.TestOutboundRequestPayload) {
-				timeout := 4 * time.Second
-				if req.TimeoutMs > 0 {
-					timeout = time.Duration(req.TimeoutMs) * time.Millisecond
-				}
-				res := netprobe.ProbeOutboundEndpoint(ctx, req.Protocol, req.Endpoint, timeout)
-				respRaw, _ := json.Marshal(agenthub.TestOutboundResponsePayload{
-					RequestID: req.RequestID,
-					Reachable: res.Reachable,
-					Confirmed: res.Confirmed,
-					PingMs:    res.PingMs,
-					Error:     res.Error,
-				})
+				respRaw, _ := json.Marshal(a.handleTestOutbound(ctx, req))
 				_ = sendEnvelope(agenthub.Envelope{
 					Type:    agenthub.TypeTestOutboundResult,
 					Payload: respRaw,
@@ -1206,6 +1285,10 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 	xrayVer := a.xrayMgr.BinaryVersion()
 	xrayMetricsSnap, xrayInbStats := a.xrayMgr.CollectEngineMetrics()
 	wgSt := a.wgMgr.Status()
+	var torSt tor.Status
+	if a.torMgr != nil {
+		torSt = a.torMgr.Status()
+	}
 	a.errMu.Lock()
 	activeInbounds := a.activeInbounds
 	a.errMu.Unlock()
@@ -1259,6 +1342,9 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 			WGError:        wgSt.LastError,
 			MTProtoRunning: a.mtMgr.IsRunning(),
 			MTProtoError:   a.mtMgr.LastError(),
+			TorRunning:     torSt.Running,
+			TorSocksPort:   torSt.SocksPort,
+			TorError:       torSt.Error,
 			ActiveInbounds: activeInbounds,
 			UptimeSec:      snap.UptimeSec,
 			OSUptimeSec:    snap.UptimeSec,
@@ -1282,6 +1368,8 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 		TunnelStats:    a.tunnelMgr.CollectTelemetry(),
 		FlappingEvents: flaps,
 		Errors:         a.drainErrors(),
+		TorRunning:     torSt.Running,
+		TorError:       torSt.Error,
 	}
 	raw, _ := json.Marshal(hb)
 	return agenthub.Envelope{

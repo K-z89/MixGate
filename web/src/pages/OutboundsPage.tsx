@@ -23,6 +23,8 @@ import { useConfirm } from '../components/ui/ConfirmModal';
 import { Select, type SelectOption } from '../components/ui/Select';
 import { MultiSelect } from '../components/ui/MultiSelect';
 import { SegmentedControl, Switch } from '../components/ui/Controls';
+import { CommercialVpnPanel, TorOutboundPanel } from '../components/outbounds/ProviderPanels';
+import { flagEmoji, providerDisplayName } from '../components/outbounds/providerMeta';
 
 interface OutboundsPageProps {
   currentAdmin: Admin;
@@ -34,6 +36,45 @@ const PROTOCOL_FILTERS: Array<{ value: string; label: string }> = [
   { value: 'warp', label: 'WARP' },
   { value: 'vless', label: 'VLESS' },
   { value: 'vmess', label: 'VMess' },
+  { value: 'trojan', label: 'Trojan' },
+  { value: 'shadowsocks', label: 'Shadowsocks' },
+  { value: 'socks', label: 'SOCKS5' },
+  { value: 'http', label: 'HTTP' },
+  { value: 'tor', label: 'Tor' },
+  { value: 'freedom', label: 'Freedom' },
+  { value: 'blackhole', label: 'Blackhole' },
+];
+
+const PROTOCOL_LABELS: Record<OutboundProtocol, string> = {
+  wireguard: 'WireGuard',
+  warp: 'WARP',
+  vless: 'VLESS',
+  vmess: 'VMess',
+  freedom: 'Freedom',
+  blackhole: 'Blackhole',
+  socks: 'SOCKS5',
+  http: 'HTTP',
+  trojan: 'Trojan',
+  shadowsocks: 'Shadowsocks',
+  tor: 'Tor',
+};
+
+const SS_METHODS: SelectOption[] = [
+  { value: 'aes-256-gcm', label: 'aes-256-gcm' },
+  { value: 'aes-128-gcm', label: 'aes-128-gcm' },
+  { value: 'chacha20-ietf-poly1305', label: 'chacha20-ietf-poly1305' },
+  { value: 'xchacha20-ietf-poly1305', label: 'xchacha20-ietf-poly1305' },
+  { value: '2022-blake3-aes-256-gcm', label: '2022-blake3-aes-256-gcm' },
+  { value: '2022-blake3-aes-128-gcm', label: '2022-blake3-aes-128-gcm' },
+  { value: '2022-blake3-chacha20-poly1305', label: '2022-blake3-chacha20-poly1305' },
+  { value: 'none', label: 'none' },
+];
+
+const DOMAIN_STRATEGIES: SelectOption[] = [
+  { value: 'AsIs', label: 'AsIs' },
+  { value: 'UseIP', label: 'UseIP' },
+  { value: 'UseIPv4', label: 'UseIPv4' },
+  { value: 'UseIPv6', label: 'UseIPv6' },
 ];
 
 const VLESS_TRANSPORTS: SelectOption[] = [
@@ -88,23 +129,38 @@ const FLOW_OPTIONS: SelectOption[] = [
   { value: 'xtls-rprx-vision-udp443', label: 'xtls-rprx-vision-udp443' },
 ];
 
-function parseOutboundEndpointDisplay(ob: Outbound): string {
+function parseOutboundSettings(ob: Outbound): Record<string, unknown> {
   try {
-    const parsed = JSON.parse(ob.settings_json || '{}') as Record<string, unknown>;
-    if (ob.protocol === 'wireguard' || ob.protocol === 'warp') {
-      return String(parsed.endpoint || 'engage.cloudflareclient.com:2408');
-    }
-    const addr = String(parsed.address || '');
-    const port = parsed.port ? String(parsed.port) : '';
-    return addr && port ? `${addr}:${port}` : addr || '--';
+    return JSON.parse(ob.settings_json || '{}') as Record<string, unknown>;
   } catch {
-    return '--';
+    return {};
   }
 }
 
-function protocolBadgeTone(proto: OutboundProtocol): 'emerald' | 'amber' | 'neutral' {
-  if (proto === 'warp') return 'amber';
-  if (proto === 'wireguard') return 'emerald';
+function parseOutboundEndpointDisplay(ob: Outbound): string {
+  const parsed = parseOutboundSettings(ob);
+  if (ob.protocol === 'warp') {
+    return String(parsed.endpoint || 'engage.cloudflareclient.com:2408');
+  }
+  if (ob.protocol === 'wireguard') {
+    return String(parsed.endpoint || '--');
+  }
+  if (ob.protocol === 'tor') {
+    const socksPort = Number(parsed.socksPort ?? 0);
+    return socksPort > 0 ? `127.0.0.1:${socksPort}` : 'Tor SOCKS';
+  }
+  const addr = String(parsed.address || '');
+  const port = parsed.port ? String(parsed.port) : '';
+  return addr && port ? `${addr}:${port}` : addr || '--';
+}
+
+function protocolBadgeTone(
+  proto: OutboundProtocol,
+): 'emerald' | 'amber' | 'rose' | 'sky' | 'neutral' {
+  if (proto === 'warp' || proto === 'tor') return 'amber';
+  if (proto === 'wireguard' || proto === 'freedom') return 'emerald';
+  if (proto === 'blackhole') return 'rose';
+  if (proto === 'trojan' || proto === 'shadowsocks') return 'sky';
   return 'neutral';
 }
 
@@ -143,6 +199,17 @@ interface OutboundFormState {
   shortId: string;
   spiderX: string;
   allowInsecure: boolean;
+  username: string;
+  password: string;
+  method: string;
+  domainStrategy: string;
+  udp: boolean;
+  socksPort: string;
+  metaProvider: string;
+  metaCountryCode: string;
+  metaCountryName: string;
+  metaCity: string;
+  metaSource: string;
 }
 
 function defaultFormState(defaultNodeId: string): OutboundFormState {
@@ -181,6 +248,17 @@ function defaultFormState(defaultNodeId: string): OutboundFormState {
     shortId: '',
     spiderX: '',
     allowInsecure: false,
+    username: '',
+    password: '',
+    method: 'aes-256-gcm',
+    domainStrategy: 'AsIs',
+    udp: false,
+    socksPort: '0',
+    metaProvider: '',
+    metaCountryCode: '',
+    metaCountryName: '',
+    metaCity: '',
+    metaSource: '',
   };
 }
 
@@ -190,6 +268,11 @@ function hydrateFormFromSettings(
   settings: Record<string, unknown>,
 ): OutboundFormState {
   const next: OutboundFormState = { ...base, protocol };
+  next.metaProvider = String(settings.provider ?? '');
+  next.metaCountryCode = String(settings.countryCode ?? '');
+  next.metaCountryName = String(settings.countryName ?? '');
+  next.metaCity = String(settings.city ?? '');
+  next.metaSource = String(settings.source ?? '');
   if (protocol === 'wireguard' || protocol === 'warp') {
     next.secretKey = String(settings.secretKey ?? '');
     next.publicKey = String(
@@ -244,6 +327,30 @@ function hydrateFormFromSettings(
     next.fingerprint = String(settings.fingerprint ?? '');
     next.alpn = Array.isArray(settings.alpn) ? settings.alpn.map((x) => String(x)) : [];
     next.allowInsecure = Boolean(settings.allowInsecure);
+  } else if (protocol === 'socks' || protocol === 'http') {
+    next.address = String(settings.address ?? '');
+    next.port = String(settings.port ?? (protocol === 'socks' ? 1080 : 8080));
+    next.username = String(settings.username ?? '');
+    next.password = String(settings.password ?? '');
+    next.udp = Boolean(settings.udp);
+  } else if (protocol === 'trojan') {
+    next.address = String(settings.address ?? '');
+    next.port = String(settings.port ?? 443);
+    next.password = String(settings.password ?? '');
+    next.sni = String(settings.sni ?? '');
+    next.fingerprint = String(settings.fingerprint ?? '');
+    next.alpn = Array.isArray(settings.alpn) ? settings.alpn.map((x) => String(x)) : [];
+    next.allowInsecure = Boolean(settings.allowInsecure);
+  } else if (protocol === 'shadowsocks') {
+    next.address = String(settings.address ?? '');
+    next.port = String(settings.port ?? 8388);
+    next.password = String(settings.password ?? '');
+    next.method = String(settings.method ?? 'aes-256-gcm');
+    next.udp = Boolean(settings.udp);
+  } else if (protocol === 'freedom') {
+    next.domainStrategy = String(settings.domainStrategy ?? 'AsIs');
+  } else if (protocol === 'tor') {
+    next.socksPort = String(settings.socksPort ?? 0);
   }
   return next;
 }
@@ -261,9 +368,17 @@ function buildSettingsPayload(form: OutboundFormState): Record<string, unknown> 
     return parts.map((p) => Number.parseInt(p, 10)).filter((n) => !Number.isNaN(n));
   };
 
+  const meta: Record<string, unknown> = {};
+  if (form.metaProvider) meta.provider = form.metaProvider;
+  if (form.metaCountryCode) meta.countryCode = form.metaCountryCode;
+  if (form.metaCountryName) meta.countryName = form.metaCountryName;
+  if (form.metaCity) meta.city = form.metaCity;
+  if (form.metaSource) meta.source = form.metaSource;
+
   if (form.protocol === 'wireguard') {
     const reserved = parseReserved(form.reserved);
     return {
+      ...meta,
       secretKey: form.secretKey.trim(),
       publicKey: form.publicKey.trim(),
       presharedKey: form.presharedKey.trim(),
@@ -311,6 +426,53 @@ function buildSettingsPayload(form: OutboundFormState): Record<string, unknown> 
     };
   }
 
+  if (form.protocol === 'freedom') {
+    return { domainStrategy: form.domainStrategy };
+  }
+
+  if (form.protocol === 'blackhole') {
+    return {};
+  }
+
+  if (form.protocol === 'socks' || form.protocol === 'http') {
+    return {
+      address: form.address.trim(),
+      port: Number.parseInt(form.port, 10) || (form.protocol === 'socks' ? 1080 : 8080),
+      username: form.username.trim(),
+      password: form.password,
+      ...(form.protocol === 'socks' ? { udp: form.udp } : {}),
+    };
+  }
+
+  if (form.protocol === 'trojan') {
+    return {
+      address: form.address.trim(),
+      port: Number.parseInt(form.port, 10) || 443,
+      password: form.password,
+      sni: form.sni.trim(),
+      fingerprint: form.fingerprint.trim(),
+      alpn: form.alpn,
+      allowInsecure: form.allowInsecure,
+    };
+  }
+
+  if (form.protocol === 'shadowsocks') {
+    return {
+      address: form.address.trim(),
+      port: Number.parseInt(form.port, 10) || 8388,
+      password: form.password,
+      method: form.method,
+      udp: form.udp,
+    };
+  }
+
+  if (form.protocol === 'tor') {
+    return {
+      socksPort: Number.parseInt(form.socksPort, 10) || 0,
+      provider: 'tor',
+    };
+  }
+
   return {
     address: form.address.trim(),
     port: Number.parseInt(form.port, 10) || 443,
@@ -337,13 +499,16 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
   const [nodeFilter, setNodeFilter] = useState<string>('all');
   const [protocolFilter, setProtocolFilter] = useState<string>('all');
   const [modalOpen, setModalOpen] = useState(false);
+  const [modalTab, setModalTab] = useState<'custom' | 'commercial' | 'tor'>('custom');
   const [editing, setEditing] = useState<Outbound | null>(null);
   const [form, setForm] = useState<OutboundFormState>(() => defaultFormState(''));
   const [importText, setImportText] = useState('');
   const [importNotice, setImportNotice] = useState('');
   const [formError, setFormError] = useState('');
   const [testingIds, setTestingIds] = useState<Record<number, boolean>>({});
-  const [testMessages, setTestMessages] = useState<Record<number, { ok: boolean; text: string }>>({});
+  const [testMessages, setTestMessages] = useState<
+    Record<number, { ok: boolean; text: string; exitIp?: string; countryCode?: string }>
+  >({});
 
   const canMutate = currentAdmin.role === 'super_admin' || Boolean(currentAdmin.permissions.can_manage_outbounds);
 
@@ -466,13 +631,17 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
     setTestingIds((prev) => ({ ...prev, [ob.id]: true }));
     try {
       const res = await api.testOutbound(ob.id);
+      const ok = res.status ? res.status === 'ok' : res.reachable;
+      const latency = res.latency_ms ?? res.ping_ms;
       setTestMessages((prev) => ({
         ...prev,
         [ob.id]: {
-          ok: res.reachable,
-          text: res.reachable
-            ? `${res.ping_ms} ms (${res.source})`
+          ok,
+          text: ok
+            ? `${latency} ms${res.source ? ` (${res.source})` : ''}`
             : res.error || t.outbounds.unreachable,
+          exitIp: res.exit_ip || undefined,
+          countryCode: res.country_code || undefined,
         },
       }));
       queryClient.invalidateQueries({ queryKey: ['outbounds'] });
@@ -493,6 +662,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
     const defaultNode =
       nodeFilter !== 'all' ? nodeFilter : nodes.length > 0 ? String(nodes[0].id) : '';
     setEditing(null);
+    setModalTab('custom');
     setForm(defaultFormState(defaultNode));
     setImportText('');
     setImportNotice('');
@@ -512,6 +682,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
     hydrated.tag = ob.tag;
     hydrated.enabled = ob.enabled;
     setEditing(ob);
+    setModalTab('custom');
     setForm(hydrated);
     setImportText('');
     setImportNotice('');
@@ -530,6 +701,17 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
       } else if (nextProto === 'wireguard') {
         if (next.endpoint === 'engage.cloudflareclient.com:2408') next.endpoint = '';
         if (next.publicKey === 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=') next.publicKey = '';
+      }
+      const defaultPorts: Partial<Record<OutboundProtocol, string>> = {
+        vless: '443',
+        vmess: '443',
+        trojan: '443',
+        shadowsocks: '8388',
+        socks: '1080',
+        http: '8080',
+      };
+      if (defaultPorts[nextProto] && ['443', '8388', '1080', '8080'].includes(next.port)) {
+        next.port = defaultPorts[nextProto] as string;
       }
       return next;
     });
@@ -602,7 +784,17 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
       ) : (
         <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
           {outbounds.map((ob) => {
-            const endpointStr = parseOutboundEndpointDisplay(ob);
+            const settings = parseOutboundSettings(ob);
+            const metaProvider = String(settings.provider ?? '');
+            const metaCountryCode = String(settings.countryCode ?? '');
+            const metaCountryName = String(settings.countryName ?? '');
+            const metaCity = String(settings.city ?? '');
+            const endpointStr =
+              ob.protocol === 'freedom'
+                ? t.outbounds.directLabel
+                : ob.protocol === 'blackhole'
+                  ? t.outbounds.blockedLabel
+                  : parseOutboundEndpointDisplay(ob);
             const isTesting = Boolean(testingIds[ob.id]);
             const testMsg = testMessages[ob.id];
             const isUnused = ob.bound_inbounds_count === 0;
@@ -621,13 +813,30 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
                           ) : (
                             <ShieldCheck size={12} />
                           )}
-                          {ob.protocol.toUpperCase()}
+                          {PROTOCOL_LABELS[ob.protocol] ?? ob.protocol.toUpperCase()}
                         </Badge>
+                        {metaProvider && metaProvider !== 'tor' && (
+                          <Badge tone="sky">
+                            {flagEmoji(metaCountryCode) && (
+                              <span>{flagEmoji(metaCountryCode)}</span>
+                            )}
+                            {providerDisplayName(metaProvider)}
+                          </Badge>
+                        )}
+                        {ob.protocol === 'tor' && (
+                          <Badge tone="amber">{t.outbounds.torTcpOnly}</Badge>
+                        )}
                         {!ob.enabled && <Badge tone="rose">{t.disabled}</Badge>}
                       </div>
                       <div className="mt-1 flex items-center gap-1.5 text-xs text-inkMuted">
                         <HardDrives size={13} className="shrink-0" />
                         <span className="truncate">{ob.node_name || `#${ob.node_id}`}</span>
+                        {(metaCountryName || metaCity) && (
+                          <span className="truncate">
+                            {flagEmoji(metaCountryCode)}{' '}
+                            {[metaCountryName, metaCity].filter(Boolean).join(' · ')}
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -655,12 +864,29 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
                       <div className="text-[10px] uppercase tracking-wider text-inkMuted">
                         {t.status}
                       </div>
-                      <div className="mt-0.5 flex items-center gap-1.5">
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
                         {testMsg ? (
-                          <Badge tone={testMsg.ok ? 'emerald' : 'rose'}>
-                            <Pulse size={12} />
-                            <span dir="ltr">{testMsg.text}</span>
-                          </Badge>
+                          <>
+                            <Badge tone={testMsg.ok ? 'emerald' : 'rose'} className="max-w-full">
+                              <Pulse size={12} className="shrink-0" />
+                              <span dir="ltr" className="break-words text-start">
+                                {testMsg.text}
+                              </span>
+                            </Badge>
+                            {testMsg.exitIp && (
+                              <Badge tone="sky">
+                                {testMsg.countryCode && flagEmoji(testMsg.countryCode) && (
+                                  <span>{flagEmoji(testMsg.countryCode)}</span>
+                                )}
+                                <span>
+                                  {t.outbounds.exitIp}:{' '}
+                                  <span dir="ltr" className="font-mono">
+                                    {testMsg.exitIp}
+                                  </span>
+                                </span>
+                              </Badge>
+                            )}
+                          </>
                         ) : ob.last_ping_ms !== null && ob.last_ping_ms !== undefined ? (
                           <Badge tone="emerald">
                             <Pulse size={12} />
@@ -713,24 +939,53 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        size="lg"
+        size={!editing && modalTab === 'commercial' ? 'xl' : 'lg'}
         title={editing ? t.outbounds.editOutbound : t.outbounds.addOutbound}
         footer={
           <>
             <Button variant="secondary" size="sm" onClick={() => setModalOpen(false)}>
-              {t.cancel}
+              {editing || modalTab === 'custom' ? t.cancel : t.close}
             </Button>
-            <Button
-              size="sm"
-              disabled={saveMutation.isPending || !form.tag.trim() || !form.nodeId}
-              onClick={() => saveMutation.mutate()}
-            >
-              {editing ? t.saveChanges : t.create}
-            </Button>
+            {(editing || modalTab === 'custom') && (
+              <Button
+                size="sm"
+                disabled={saveMutation.isPending || !form.tag.trim() || !form.nodeId}
+                onClick={() => saveMutation.mutate()}
+              >
+                {editing ? t.saveChanges : t.create}
+              </Button>
+            )}
           </>
         }
       >
         <div className="space-y-4">
+          {!editing && (
+            <SegmentedControl
+              value={modalTab}
+              onChange={(v) => setModalTab(v as 'custom' | 'commercial' | 'tor')}
+              options={[
+                { value: 'custom', label: t.outbounds.tabCustom },
+                { value: 'commercial', label: t.outbounds.tabCommercial },
+                { value: 'tor', label: t.outbounds.tabTor },
+              ]}
+            />
+          )}
+          {!editing && (
+            <div className={modalTab === 'commercial' ? undefined : 'hidden'}>
+            <CommercialVpnPanel
+              nodeOptions={modalNodeOptions}
+              defaultNodeId={form.nodeId || (nodes[0] ? String(nodes[0].id) : '')}
+            />
+            </div>
+          )}
+          {!editing && modalTab === 'tor' && (
+            <TorOutboundPanel
+              nodeOptions={modalNodeOptions}
+              defaultNodeId={form.nodeId || (nodes[0] ? String(nodes[0].id) : '')}
+            />
+          )}
+          {(editing || modalTab === 'custom') && (
+            <>
           <div className="mg-sharp bg-inset p-3">
             <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-ink">
               <DownloadSimple size={14} className="text-accent" />
@@ -790,11 +1045,11 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
+            <div className="w-full sm:w-72">
               <label className="mb-1 block text-xs font-medium text-inkSecondary">
                 {t.protocol}
               </label>
-              <SegmentedControl
+              <Select
                 value={form.protocol}
                 onChange={(v) => handleProtocolSwitch(v as OutboundProtocol)}
                 options={[
@@ -802,6 +1057,13 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
                   { value: 'wireguard', label: 'WireGuard' },
                   { value: 'vless', label: 'VLESS' },
                   { value: 'vmess', label: 'VMess' },
+                  { value: 'trojan', label: 'Trojan' },
+                  { value: 'shadowsocks', label: 'Shadowsocks' },
+                  { value: 'socks', label: 'SOCKS5' },
+                  { value: 'http', label: 'HTTP' },
+                  { value: 'tor', label: 'Tor' },
+                  { value: 'freedom', label: `Freedom (${t.outbounds.directLabel})` },
+                  { value: 'blackhole', label: `Blackhole (${t.outbounds.blockedLabel})` },
                 ]}
               />
             </div>
@@ -813,6 +1075,10 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
               />
             </div>
           </div>
+
+          {editing && (
+            <p className="text-[11px] text-inkMuted">{t.outbounds.secretKeepHint}</p>
+          )}
 
           {form.protocol === 'warp' && (
             <div className="mg-sharp space-y-3 border-warn/30 bg-warn/5 p-3.5">
@@ -839,6 +1105,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
                     {t.outbounds.secretKey}
                   </label>
                   <Input
+                    type="password"
                     dir="ltr"
                     className="font-mono text-xs"
                     value={form.secretKey}
@@ -926,6 +1193,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
                   {t.outbounds.secretKey}
                 </label>
                 <Input
+                  type="password"
                   dir="ltr"
                   className="font-mono text-xs"
                   value={form.secretKey}
@@ -948,9 +1216,10 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
                   {t.outbounds.presharedKey}
                 </label>
                 <Input
+                  type="password"
                   dir="ltr"
                   className="font-mono text-xs"
-                  value={form.presharedKey}
+                  value={form.secretKey}
                   onChange={(e) => setForm((prev) => ({ ...prev, presharedKey: e.target.value }))}
                 />
               </div>
@@ -1408,6 +1677,263 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
                 )}
               </div>
             </div>
+          )}
+
+          {form.protocol === 'freedom' && (
+            <div className="mg-sharp space-y-3 bg-inset p-3.5">
+              <p className="text-xs leading-relaxed text-inkMuted">{t.outbounds.freedomNote}</p>
+              <div className="sm:w-72">
+                <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                  {t.outbounds.domainStrategy}
+                </label>
+                <Select
+                  value={form.domainStrategy}
+                  onChange={(v) => setForm((prev) => ({ ...prev, domainStrategy: v }))}
+                  options={DOMAIN_STRATEGIES}
+                />
+              </div>
+            </div>
+          )}
+
+          {form.protocol === 'blackhole' && (
+            <div className="mg-sharp border-bad/30 bg-bad/5 p-3.5">
+              <p className="text-xs leading-relaxed text-inkMuted">{t.outbounds.blackholeNote}</p>
+            </div>
+          )}
+
+          {(form.protocol === 'socks' || form.protocol === 'http') && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.outbounds.address}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    className="font-mono text-xs"
+                    value={form.address}
+                    onChange={(e) => setForm((prev) => ({ ...prev, address: e.target.value }))}
+                    placeholder="example.com"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.port}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    type="number"
+                    className="font-mono text-xs"
+                    value={form.port}
+                    onChange={(e) => setForm((prev) => ({ ...prev, port: e.target.value }))}
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.outbounds.username}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    className="font-mono text-xs"
+                    value={form.username}
+                    onChange={(e) => setForm((prev) => ({ ...prev, username: e.target.value }))}
+                    autoComplete="off"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.outbounds.password}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    type="password"
+                    className="font-mono text-xs"
+                    value={form.password}
+                    onChange={(e) => setForm((prev) => ({ ...prev, password: e.target.value }))}
+                    placeholder={editing ? t.outbounds.secretKeepHint : undefined}
+                    autoComplete="off"
+                  />
+                </div>
+              </div>
+              {form.protocol === 'socks' && (
+                <Switch
+                  checked={form.udp}
+                  onChange={(v) => setForm((prev) => ({ ...prev, udp: v }))}
+                  label={t.outbounds.enableUdp}
+                />
+              )}
+            </div>
+          )}
+
+          {form.protocol === 'trojan' && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.outbounds.address}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    className="font-mono text-xs"
+                    value={form.address}
+                    onChange={(e) => setForm((prev) => ({ ...prev, address: e.target.value }))}
+                    placeholder="example.com"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.port}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    type="number"
+                    className="font-mono text-xs"
+                    value={form.port}
+                    onChange={(e) => setForm((prev) => ({ ...prev, port: e.target.value }))}
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.outbounds.password}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    type="password"
+                    className="font-mono text-xs"
+                    value={form.password}
+                    onChange={(e) => setForm((prev) => ({ ...prev, password: e.target.value }))}
+                    placeholder={editing ? t.outbounds.secretKeepHint : undefined}
+                    autoComplete="off"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.outbounds.sni}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    className="font-mono text-xs"
+                    value={form.sni}
+                    onChange={(e) => setForm((prev) => ({ ...prev, sni: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.outbounds.fingerprint}
+                  </label>
+                  <Select
+                    value={form.fingerprint}
+                    onChange={(v) => setForm((prev) => ({ ...prev, fingerprint: v }))}
+                    options={FINGERPRINT_OPTIONS}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.outbounds.alpn}
+                  </label>
+                  <MultiSelect
+                    values={form.alpn}
+                    onChange={(vals) => setForm((prev) => ({ ...prev, alpn: vals }))}
+                    options={ALPN_OPTIONS}
+                  />
+                </div>
+              </div>
+              <Switch
+                checked={form.allowInsecure}
+                onChange={(v) => setForm((prev) => ({ ...prev, allowInsecure: v }))}
+                label={t.outbounds.allowInsecure}
+              />
+            </div>
+          )}
+
+          {form.protocol === 'shadowsocks' && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.outbounds.address}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    className="font-mono text-xs"
+                    value={form.address}
+                    onChange={(e) => setForm((prev) => ({ ...prev, address: e.target.value }))}
+                    placeholder="example.com"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.port}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    type="number"
+                    className="font-mono text-xs"
+                    value={form.port}
+                    onChange={(e) => setForm((prev) => ({ ...prev, port: e.target.value }))}
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.outbounds.method}
+                  </label>
+                  <Select
+                    value={form.method}
+                    onChange={(v) => setForm((prev) => ({ ...prev, method: v }))}
+                    options={SS_METHODS}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                    {t.outbounds.password}
+                  </label>
+                  <Input
+                    dir="ltr"
+                    type="password"
+                    className="font-mono text-xs"
+                    value={form.password}
+                    onChange={(e) => setForm((prev) => ({ ...prev, password: e.target.value }))}
+                    placeholder={editing ? t.outbounds.secretKeepHint : undefined}
+                    autoComplete="off"
+                  />
+                </div>
+              </div>
+              <Switch
+                checked={form.udp}
+                onChange={(v) => setForm((prev) => ({ ...prev, udp: v }))}
+                label={t.outbounds.enableUdp}
+              />
+            </div>
+          )}
+
+          {form.protocol === 'tor' && (
+            <div className="mg-sharp space-y-3 border-warn/30 bg-warn/5 p-3.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-ink">Tor</span>
+                <Badge tone="amber">{t.outbounds.torTcpOnly}</Badge>
+              </div>
+              <p className="text-xs leading-relaxed text-inkMuted">{t.outbounds.torNote}</p>
+              <div className="sm:w-72">
+                <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                  {t.outbounds.socksPort}
+                </label>
+                <Input
+                  dir="ltr"
+                  type="number"
+                  className="font-mono text-xs"
+                  value={form.socksPort}
+                  onChange={(e) => setForm((prev) => ({ ...prev, socksPort: e.target.value }))}
+                />
+              </div>
+            </div>
+          )}
+            </>
           )}
         </div>
       </Modal>

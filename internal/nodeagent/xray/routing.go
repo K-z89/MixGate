@@ -3,12 +3,22 @@ package xray
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"strings"
 
 	"mixgate/internal/agenthub"
 )
 
+type OutboundMetadata struct {
+	Provider    string `json:"provider,omitempty"`
+	CountryCode string `json:"countryCode,omitempty"`
+	CountryName string `json:"countryName,omitempty"`
+	City        string `json:"city,omitempty"`
+	Source      string `json:"source,omitempty"`
+}
+
 type OutboundWireGuardSettings struct {
+	OutboundMetadata
 	SecretKey      string   `json:"secretKey"`
 	PublicKey      string   `json:"publicKey"`
 	PresharedKey   string   `json:"presharedKey,omitempty"`
@@ -20,6 +30,7 @@ type OutboundWireGuardSettings struct {
 }
 
 type OutboundWARPSettings struct {
+	OutboundMetadata
 	SecretKey      string   `json:"secretKey"`
 	PublicKey      string   `json:"publicKey"`
 	Endpoint       string   `json:"endpoint"`
@@ -67,6 +78,83 @@ type OutboundVMessSettings struct {
 	AllowInsecure bool     `json:"allowInsecure,omitempty"`
 }
 
+type stringOrList []string
+
+func (v *stringOrList) UnmarshalJSON(raw []byte) error {
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		*v = list
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err != nil {
+		return err
+	}
+	*v = nil
+	for _, part := range strings.Split(single, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			*v = append(*v, trimmed)
+		}
+	}
+	return nil
+}
+
+type OutboundFreedomSettings struct {
+	DomainStrategy string `json:"domainStrategy,omitempty"`
+}
+
+type OutboundProxySettings struct {
+	Address  string `json:"address"`
+	Port     int    `json:"port"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+	UDP      bool   `json:"udp,omitempty"`
+}
+
+type OutboundTrojanSettings struct {
+	Address       string       `json:"address"`
+	Port          int          `json:"port"`
+	Password      string       `json:"password"`
+	Transport     string       `json:"transport,omitempty"`
+	Security      string       `json:"security,omitempty"`
+	SNI           string       `json:"sni,omitempty"`
+	Path          string       `json:"path,omitempty"`
+	Host          string       `json:"host,omitempty"`
+	ServiceName   string       `json:"serviceName,omitempty"`
+	ALPN          stringOrList `json:"alpn,omitempty"`
+	Fingerprint   string       `json:"fingerprint,omitempty"`
+	AllowInsecure bool         `json:"allowInsecure,omitempty"`
+}
+
+type OutboundShadowsocksSettings struct {
+	Address  string `json:"address"`
+	Port     int    `json:"port"`
+	Method   string `json:"method"`
+	Password string `json:"password"`
+	UDP      bool   `json:"udp,omitempty"`
+}
+
+type OutboundTorSettings struct {
+	SocksPort int    `json:"socksPort,omitempty"`
+	Provider  string `json:"provider,omitempty"`
+}
+
+func BuildOutboundEntry(ob agenthub.SyncOutbound) (map[string]any, bool) {
+	return buildXrayOutboundEntry(ob)
+}
+
+func (m *Manager) BinaryPath() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.binaryPath != "" {
+		return m.binaryPath
+	}
+	return StealthBinaryPath(m.engineAlias)
+}
+
 func OutboundTag(outboundID int64) string {
 	return fmt.Sprintf("out_%d", outboundID)
 }
@@ -77,6 +165,27 @@ func WGBridgeInboundTag(inboundID int64) string {
 
 func WGBridgePort(inboundID int64) int {
 	return 42000 + int(inboundID%15000)
+}
+
+func ipv4SafeAddresses(addresses []string) []string {
+	out := make([]string, 0, len(addresses))
+	for _, raw := range addresses {
+		value := strings.TrimSpace(raw)
+		if value == "" {
+			continue
+		}
+		ip := net.ParseIP(value)
+		if ip == nil {
+			if parsed, _, err := net.ParseCIDR(value); err == nil {
+				ip = parsed
+			}
+		}
+		if ip == nil || ip.To4() == nil {
+			continue
+		}
+		out = append(out, value)
+	}
+	return out
 }
 
 func buildXrayOutboundEntry(ob agenthub.SyncOutbound) (map[string]any, bool) {
@@ -95,6 +204,24 @@ func buildXrayOutboundEntry(ob agenthub.SyncOutbound) (map[string]any, bool) {
 		if mtu <= 0 {
 			mtu = 1280
 		}
+		if mtu < 576 {
+			mtu = 576
+		}
+		if mtu > 9000 {
+			mtu = 9000
+		}
+		addresses := ipv4SafeAddresses(cfg.LocalAddresses)
+		if len(addresses) == 0 {
+			return nil, false
+		}
+		if len(cfg.Reserved) != 0 && len(cfg.Reserved) != 3 {
+			return nil, false
+		}
+		for _, value := range cfg.Reserved {
+			if value < 0 || value > 255 {
+				return nil, false
+			}
+		}
 		peer := map[string]any{
 			"publicKey": cfg.PublicKey,
 			"endpoint":  cfg.Endpoint,
@@ -104,7 +231,7 @@ func buildXrayOutboundEntry(ob agenthub.SyncOutbound) (map[string]any, bool) {
 		}
 		settings := map[string]any{
 			"secretKey":  cfg.SecretKey,
-			"address":    cfg.LocalAddresses,
+			"address":    addresses,
 			"peers":      []map[string]any{peer},
 			"mtu":        mtu,
 			"kernelMode": false,
@@ -234,6 +361,133 @@ func buildXrayOutboundEntry(ob agenthub.SyncOutbound) (map[string]any, bool) {
 				streamSec, cfg.SNI, cfg.Fingerprint, cfg.ALPN,
 				"", "", "", cfg.AllowInsecure,
 			),
+		}, true
+
+	case "freedom":
+		var cfg OutboundFreedomSettings
+		if len(ob.Settings) > 0 {
+			if err := json.Unmarshal(ob.Settings, &cfg); err != nil {
+				return nil, false
+			}
+		}
+		settings := map[string]any{}
+		if strategy := strings.TrimSpace(cfg.DomainStrategy); strategy != "" {
+			settings["domainStrategy"] = strategy
+		}
+		return map[string]any{
+			"tag":      tag,
+			"protocol": "freedom",
+			"settings": settings,
+		}, true
+
+	case "blackhole":
+		return map[string]any{
+			"tag":      tag,
+			"protocol": "blackhole",
+			"settings": map[string]any{},
+		}, true
+
+	case "socks", "http":
+		var cfg OutboundProxySettings
+		if err := json.Unmarshal(ob.Settings, &cfg); err != nil || strings.TrimSpace(cfg.Address) == "" || cfg.Port < 1 || cfg.Port > 65535 {
+			return nil, false
+		}
+		server := map[string]any{
+			"address": strings.TrimSpace(cfg.Address),
+			"port":    cfg.Port,
+		}
+		if cfg.Username != "" || cfg.Password != "" {
+			server["users"] = []map[string]any{
+				{
+					"user": cfg.Username,
+					"pass": cfg.Password,
+				},
+			}
+		}
+		proxySettings := map[string]any{
+			"servers": []map[string]any{server},
+		}
+		if strings.EqualFold(strings.TrimSpace(ob.Protocol), "socks") && cfg.UDP {
+			proxySettings["udp"] = true
+		}
+		return map[string]any{
+			"tag":      tag,
+			"protocol": strings.ToLower(strings.TrimSpace(ob.Protocol)),
+			"settings": proxySettings,
+		}, true
+
+	case "trojan":
+		var cfg OutboundTrojanSettings
+		if err := json.Unmarshal(ob.Settings, &cfg); err != nil || strings.TrimSpace(cfg.Address) == "" || cfg.Port < 1 || cfg.Port > 65535 || cfg.Password == "" {
+			return nil, false
+		}
+		security := strings.ToLower(strings.TrimSpace(cfg.Security))
+		if security == "" {
+			security = "tls"
+		}
+		transport := strings.ToLower(strings.TrimSpace(cfg.Transport))
+		if transport == "" || transport == "tcp" {
+			transport = "raw"
+		}
+		return map[string]any{
+			"tag":      tag,
+			"protocol": "trojan",
+			"settings": map[string]any{
+				"servers": []map[string]any{
+					{
+						"address":  strings.TrimSpace(cfg.Address),
+						"port":     cfg.Port,
+						"password": cfg.Password,
+					},
+				},
+			},
+			"streamSettings": buildOutboundStreamSettings(
+				transport, cfg.Path, cfg.Host, cfg.ServiceName, "",
+				security, cfg.SNI, cfg.Fingerprint, []string(cfg.ALPN),
+				"", "", "", cfg.AllowInsecure,
+			),
+		}, true
+
+	case "shadowsocks":
+		var cfg OutboundShadowsocksSettings
+		if err := json.Unmarshal(ob.Settings, &cfg); err != nil || strings.TrimSpace(cfg.Address) == "" || cfg.Port < 1 || cfg.Port > 65535 || strings.TrimSpace(cfg.Method) == "" || cfg.Password == "" {
+			return nil, false
+		}
+		ssServer := map[string]any{
+			"address":  strings.TrimSpace(cfg.Address),
+			"port":     cfg.Port,
+			"method":   strings.TrimSpace(cfg.Method),
+			"password": cfg.Password,
+		}
+		if cfg.UDP {
+			ssServer["network"] = "tcp,udp"
+		}
+		return map[string]any{
+			"tag":      tag,
+			"protocol": "shadowsocks",
+			"settings": map[string]any{
+				"servers": []map[string]any{ssServer},
+			},
+		}, true
+
+	case "tor":
+		var cfg OutboundTorSettings
+		if len(ob.Settings) > 0 {
+			if err := json.Unmarshal(ob.Settings, &cfg); err != nil {
+				return nil, false
+			}
+		}
+		return map[string]any{
+			"tag":      tag,
+			"protocol": "socks",
+			"settings": map[string]any{
+				"servers": []map[string]any{
+					{
+						"address": "127.0.0.1",
+						"port":    agenthub.TorSocksPort(ob.OutboundID, cfg.SocksPort),
+					},
+				},
+			},
 		}, true
 
 	default:

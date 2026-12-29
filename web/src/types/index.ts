@@ -625,7 +625,18 @@ export interface InboundHost {
   updated_at: string;
 }
 
-export type OutboundProtocol = 'wireguard' | 'warp' | 'vless' | 'vmess';
+export type OutboundProtocol =
+  | 'wireguard'
+  | 'warp'
+  | 'vless'
+  | 'vmess'
+  | 'freedom'
+  | 'blackhole'
+  | 'socks'
+  | 'http'
+  | 'trojan'
+  | 'shadowsocks'
+  | 'tor';
 
 export interface Outbound {
   id: number;
@@ -650,11 +661,110 @@ export interface ParsedOutboundResponse {
 }
 
 export interface TestOutboundResponse {
+  status?: 'ok' | 'error';
   reachable: boolean;
   ping_ms: number;
+  latency_ms?: number;
+  exit_ip?: string;
+  country_code?: string;
   error?: string;
-  source: 'node' | 'master';
+  source: 'node' | 'master' | string;
   outbound?: Outbound;
+}
+
+export type VPNProviderId =
+  | 'nordvpn'
+  | 'surfshark'
+  | 'mullvad'
+  | 'airvpn'
+  | 'hideme'
+  | 'cryptostorm'
+  | 'trustzone'
+  | 'xeovo'
+  | 'k1vpn'
+  | 'protonvpn'
+  | 'windscribe'
+  | 'generic';
+
+export interface VPNProviderInfo {
+  id: string;
+  name: string;
+  kind: string;
+}
+
+export interface VPNProviderAccount {
+  id: number;
+  provider: string;
+  name: string;
+  secret_set: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VPNProvidersResponse {
+  providers: VPNProviderInfo[];
+  accounts: VPNProviderAccount[];
+}
+
+export interface VPNProviderServer {
+  id: string;
+  provider: string;
+  country_code: string;
+  country_name: string;
+  city: string;
+  hostname: string;
+  endpoint: string;
+  public_key: string;
+  load?: number | null;
+  tag: string;
+}
+
+export interface VPNProviderCatalogResponse {
+  servers: VPNProviderServer[];
+  account?: VPNProviderAccount;
+}
+
+export interface VPNProviderCreateError {
+  server_id: string;
+  error: string;
+}
+
+export interface VPNProviderCreateResponse {
+  created: Outbound[];
+  errors: VPNProviderCreateError[];
+  count: number;
+}
+
+export interface OutboundImportPreviewItem {
+  index: number;
+  filename: string;
+  tag: string;
+  provider: string;
+  country_code: string;
+  country_name: string;
+  city: string;
+  endpoint: string;
+  mtu?: number;
+  has_preshared_key: boolean;
+  valid: boolean;
+  error?: string;
+}
+
+export interface OutboundImportPreviewResponse {
+  items: OutboundImportPreviewItem[];
+}
+
+export interface OutboundImportError {
+  index?: number;
+  filename?: string;
+  tag?: string;
+  error: string;
+}
+
+export interface OutboundImportResponse {
+  created: Outbound[];
+  errors: OutboundImportError[];
+  count: number;
 }
 
 export type WARPMode = 'all' | 'domains_only';
