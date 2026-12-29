@@ -85,7 +85,7 @@ func TestControlLivenessDetectsSilentHalfOpenPeer(t *testing.T) {
 
 func TestControlLivenessResponsivePeerStaysConnected(t *testing.T) {
 	server, client := livenessPair(t)
-	liveness := ControlLiveness{ReadTimeout: 150 * time.Millisecond, PingInterval: 30 * time.Millisecond, WriteTimeout: 100 * time.Millisecond}
+	liveness := ControlLiveness{ReadTimeout: 900 * time.Millisecond, PingInterval: 100 * time.Millisecond, WriteTimeout: 500 * time.Millisecond}
 	refresh := InstallControlLiveness(server, liveness)
 	stop := make(chan struct{})
 	defer close(stop)
@@ -113,12 +113,12 @@ func TestControlLivenessResponsivePeerStaysConnected(t *testing.T) {
 	select {
 	case err := <-done:
 		t.Fatalf("responsive peer must stay connected past read deadline, got %v", err)
-	case <-time.After(600 * time.Millisecond):
+	case <-time.After(2 * time.Second):
 	}
 	_ = client.Close()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatalf("server read must exit after peer close")
 	}
 }

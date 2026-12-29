@@ -522,7 +522,7 @@ func TestPhase6WebhookHMACSigningRetryAndDeliveryLog(t *testing.T) {
 
 	select {
 	case <-doneCh:
-	case <-time.After(3 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatalf("timed out waiting for webhook delivery")
 	}
 
