@@ -1,12 +1,14 @@
 package agenthub
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -224,17 +226,49 @@ func (h *Hub) PushSyncStateAll(ctx context.Context) {
 	}
 }
 
+func ValidateRestartEngine(raw string) (string, error) {
+	engine := strings.ToLower(strings.TrimSpace(raw))
+	switch engine {
+	case "all", "xray", "tunnels", "agent":
+		return engine, nil
+	default:
+		return "", errors.New("engine must be all, xray, tunnels, or agent")
+	}
+}
+
+func ParseRestartEnginePayload(raw json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", errors.New("restart engine payload is required")
+	}
+	var payload RestartEnginePayload
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&payload); err != nil {
+		return "", fmt.Errorf("invalid restart engine payload: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return "", errors.New("invalid restart engine payload: trailing data")
+		}
+		return "", fmt.Errorf("invalid restart engine payload: %w", err)
+	}
+	return ValidateRestartEngine(payload.Engine)
+}
+
 func (h *Hub) RestartNodeEngine(ctx context.Context, nodeID int64, engine string) error {
+	normalized, err := ValidateRestartEngine(engine)
+	if err != nil {
+		return err
+	}
 	h.mu.RLock()
 	c, ok := h.conns[nodeID]
 	h.mu.RUnlock()
 	if !ok || c == nil {
 		return errors.New("node is not connected")
 	}
-	if strings.TrimSpace(engine) == "" {
-		engine = "all"
-	}
-	raw, err := json.Marshal(RestartEnginePayload{Engine: strings.TrimSpace(engine)})
+	raw, err := json.Marshal(RestartEnginePayload{Engine: normalized})
 	if err != nil {
 		return err
 	}
@@ -683,6 +717,7 @@ func (h *Hub) TestOutboundOnNode(ctx context.Context, nodeID, outboundID int64, 
 	case resp := <-ch:
 		return netprobe.OutboundProbeResult{
 			Reachable: resp.Reachable,
+			Confirmed: resp.Confirmed,
 			PingMs:    resp.PingMs,
 			Error:     resp.Error,
 		}, nil

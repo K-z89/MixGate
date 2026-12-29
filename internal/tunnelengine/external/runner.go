@@ -250,13 +250,7 @@ func (r *ProcessRunner) superviseLoop() {
 				defer func() {
 					_ = recover()
 				}()
-				sc := bufio.NewScanner(pipe)
-				for sc.Scan() {
-					line := strings.TrimSpace(sc.Text())
-					if line != "" {
-						r.recordLogLine(line)
-					}
-				}
+				consumeLogPipe(pipe, r.recordLogLine)
 			}()
 		}
 		capturePipe(stdoutPipe)
@@ -291,6 +285,49 @@ func (r *ProcessRunner) superviseLoop() {
 		}
 		if backoff < 15*time.Second {
 			backoff *= 2
+		}
+	}
+}
+
+const maxLogLineBytes = 4096
+
+func consumeLogPipe(pipe io.Reader, record func(string)) {
+	reader := bufio.NewReaderSize(pipe, 8192)
+	var line []byte
+	emit := func() {
+		if len(line) == 0 {
+			return
+		}
+		text := strings.TrimSpace(string(line))
+		line = line[:0]
+		if text != "" && record != nil {
+			record(text)
+		}
+	}
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(chunk) > 0 {
+			segment := chunk
+			complete := segment[len(segment)-1] == '\n'
+			if complete {
+				segment = segment[:len(segment)-1]
+			}
+			if room := maxLogLineBytes - len(line); room > 0 {
+				if len(segment) > room {
+					segment = segment[:room]
+				}
+				line = append(line, segment...)
+			}
+			if complete {
+				emit()
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			emit()
+			return
 		}
 	}
 }

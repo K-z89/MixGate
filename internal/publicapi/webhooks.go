@@ -27,11 +27,12 @@ import (
 )
 
 const (
-	WebhookSignatureTolerance = 5 * time.Minute
-	DefaultReplayCacheMax     = 10000
-	DefaultReplayCacheTTL     = 11 * time.Minute
-	DefaultWebhookQueueSize   = 256
-	MaxWebhookWorkers         = 16
+	WebhookSignatureTolerance  = 5 * time.Minute
+	DefaultReplayCacheMax      = 10000
+	DefaultReplayCacheTTL      = 11 * time.Minute
+	DefaultWebhookQueueSize    = 256
+	MaxWebhookWorkers          = 16
+	DefaultWebhookDrainTimeout = 30 * time.Second
 )
 
 var (
@@ -119,18 +120,22 @@ func (c *WebhookReplayCache) Len() int {
 }
 
 type WebhookDispatcher struct {
-	store      *database.Store
-	hc         *http.Client
-	netOpts    netsec.Options
-	maxRetries int
-	baseDelay  time.Duration
-	queue      chan webhookJob
-	enqueued   atomic.Int64
-	dropped    atomic.Int64
-	delivered  atomic.Int64
-	wg         sync.WaitGroup
-	stopOnce   sync.Once
-	stopCh     chan struct{}
+	store          *database.Store
+	hc             *http.Client
+	netOpts        netsec.Options
+	maxRetries     atomic.Int64
+	baseDelayNs    atomic.Int64
+	queue          chan webhookJob
+	workers        int
+	enqueued       atomic.Int64
+	dropped        atomic.Int64
+	delivered      atomic.Int64
+	wg             sync.WaitGroup
+	mu             sync.Mutex
+	stopped        bool
+	stopCh         chan struct{}
+	deliveryCtx    context.Context
+	cancelDelivery context.CancelFunc
 }
 
 func NewWebhookDispatcher(store *database.Store, workers int) *WebhookDispatcher {
@@ -151,15 +156,19 @@ func NewWebhookDispatcherWithOptions(store *database.Store, workers int, opts ne
 		opts.Timeout = 10 * time.Second
 	}
 	opts.DisallowCrossHostRedirects = true
+	deliveryCtx, cancelDelivery := context.WithCancel(context.Background())
 	d := &WebhookDispatcher{
-		store:      store,
-		hc:         netsec.NewSafeHTTPClient(opts),
-		netOpts:    opts,
-		maxRetries: 3,
-		baseDelay:  300 * time.Millisecond,
-		queue:      make(chan webhookJob, DefaultWebhookQueueSize),
-		stopCh:     make(chan struct{}),
+		store:          store,
+		hc:             netsec.NewSafeHTTPClient(opts),
+		netOpts:        opts,
+		queue:          make(chan webhookJob, DefaultWebhookQueueSize),
+		workers:        workers,
+		stopCh:         make(chan struct{}),
+		deliveryCtx:    deliveryCtx,
+		cancelDelivery: cancelDelivery,
 	}
+	d.maxRetries.Store(3)
+	d.baseDelayNs.Store(int64(300 * time.Millisecond))
 	for i := 0; i < workers; i++ {
 		d.wg.Add(1)
 		go d.worker()
@@ -171,8 +180,11 @@ func (d *WebhookDispatcher) SetRetryPolicy(maxRetries int, baseDelay time.Durati
 	if maxRetries < 1 {
 		maxRetries = 1
 	}
-	d.maxRetries = maxRetries
-	d.baseDelay = baseDelay
+	if baseDelay < 0 {
+		baseDelay = 0
+	}
+	d.maxRetries.Store(int64(maxRetries))
+	d.baseDelayNs.Store(int64(baseDelay))
 }
 
 func (d *WebhookDispatcher) Attach(bus *events.Bus) {
@@ -340,15 +352,28 @@ func (d *WebhookDispatcher) EnqueueEvent(e events.Event) {
 			summary: fmt.Sprintf("%s -> %s", e.Type, hook.Name),
 			body:    body,
 		}
-		select {
-		case <-d.stopCh:
+		if !d.enqueueJob(job) {
 			return
-		case d.queue <- job:
-			d.enqueued.Add(1)
-		default:
-			d.dropped.Add(1)
-			log.Printf("webhook queue full capacity=%d dropped event=%s webhook_id=%d total_dropped=%d", cap(d.queue), job.event, job.hook.ID, d.dropped.Load())
 		}
+	}
+}
+
+func (d *WebhookDispatcher) enqueueJob(job webhookJob) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.stopped {
+		d.dropped.Add(1)
+		log.Printf("webhook dispatcher stopped dropped event=%s webhook_id=%d total_dropped=%d", job.event, job.hook.ID, d.dropped.Load())
+		return false
+	}
+	select {
+	case d.queue <- job:
+		d.enqueued.Add(1)
+		return true
+	default:
+		d.dropped.Add(1)
+		log.Printf("webhook queue full capacity=%d dropped event=%s webhook_id=%d total_dropped=%d", cap(d.queue), job.event, job.hook.ID, d.dropped.Load())
+		return true
 	}
 }
 
@@ -378,22 +403,56 @@ func (d *WebhookDispatcher) worker() {
 	for {
 		select {
 		case <-d.stopCh:
-			for {
-				select {
-				case job := <-d.queue:
-					d.deliver(job)
-				default:
-					return
-				}
-			}
+			d.drainQueue()
+			return
 		case job := <-d.queue:
 			d.deliver(job)
 		}
 	}
 }
 
+func (d *WebhookDispatcher) drainQueue() {
+	for {
+		if d.deliveryCtx != nil && d.deliveryCtx.Err() != nil {
+			d.abandonQueue()
+			return
+		}
+		select {
+		case job := <-d.queue:
+			d.deliver(job)
+		default:
+			return
+		}
+	}
+}
+
+func (d *WebhookDispatcher) abandonQueue() {
+	abandoned := int64(0)
+	for {
+		select {
+		case <-d.queue:
+			abandoned++
+		default:
+			if abandoned > 0 {
+				d.dropped.Add(abandoned)
+				log.Printf("webhook drain deadline exceeded abandoned queued=%d total_dropped=%d", abandoned, d.dropped.Load())
+			}
+			return
+		}
+	}
+}
+
 func (d *WebhookDispatcher) deliver(job webhookJob) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	parent := d.deliveryCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		d.dropped.Add(1)
+		log.Printf("webhook drain deadline exceeded dropped event=%s webhook_id=%d total_dropped=%d", job.event, job.hook.ID, d.dropped.Load())
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	_, _ = d.deliverWithContext(ctx, job)
 }
@@ -412,14 +471,15 @@ func (d *WebhookDispatcher) deliverWithContext(ctx context.Context, job webhookJ
 	var lastStatus int
 	var lastErr error
 
-	attempts := d.maxRetries
+	attempts := int(d.maxRetries.Load())
 	if attempts < 1 {
 		attempts = 1
 	}
+	baseDelay := time.Duration(d.baseDelayNs.Load())
 
 	for attempt := 0; attempt < attempts; attempt++ {
-		if attempt > 0 && d.baseDelay > 0 {
-			delay := d.baseDelay * time.Duration(1<<(attempt-1))
+		if attempt > 0 && baseDelay > 0 {
+			delay := baseDelay * time.Duration(1<<(attempt-1))
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
@@ -481,24 +541,60 @@ func (d *WebhookDispatcher) deliverWithContext(ctx context.Context, job webhookJ
 type WebhookQueueStats struct {
 	Capacity  int
 	Depth     int
+	Workers   int
+	Stopped   bool
 	Enqueued  int64
 	Dropped   int64
 	Delivered int64
 }
 
 func (d *WebhookDispatcher) QueueStats() WebhookQueueStats {
+	d.mu.Lock()
+	stopped := d.stopped
+	d.mu.Unlock()
 	return WebhookQueueStats{
 		Capacity:  cap(d.queue),
 		Depth:     len(d.queue),
+		Workers:   d.workers,
+		Stopped:   stopped,
 		Enqueued:  d.enqueued.Load(),
 		Dropped:   d.dropped.Load(),
 		Delivered: d.delivered.Load(),
 	}
 }
 
-func (d *WebhookDispatcher) Stop() {
-	d.stopOnce.Do(func() {
+func (d *WebhookDispatcher) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.mu.Lock()
+	if !d.stopped {
+		d.stopped = true
+		if d.stopCh == nil {
+			d.stopCh = make(chan struct{})
+		}
 		close(d.stopCh)
-	})
-	d.wg.Wait()
+	}
+	d.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		d.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		if d.cancelDelivery != nil {
+			d.cancelDelivery()
+		}
+		log.Printf("webhook shutdown drain timed out queued=%d total_dropped=%d err=%v", len(d.queue), d.dropped.Load(), ctx.Err())
+		return ctx.Err()
+	}
+}
+
+func (d *WebhookDispatcher) Stop() {
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultWebhookDrainTimeout)
+	defer cancel()
+	_ = d.Shutdown(ctx)
 }

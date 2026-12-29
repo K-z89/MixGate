@@ -1220,6 +1220,16 @@ func (s *Server) handleProbeReality(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "xver must be 0, 1, or 2")
 		return
 	}
+	if len(req.Targets) > 32 {
+		writeError(w, http.StatusBadRequest, "at most 32 reality targets per probe")
+		return
+	}
+	for _, target := range req.Targets {
+		if len(target) > 255 {
+			writeError(w, http.StatusBadRequest, "reality target is too long")
+			return
+		}
+	}
 	timeoutMs := req.TimeoutMs
 	if timeoutMs <= 0 {
 		timeoutMs = 3000

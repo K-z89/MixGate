@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,25 +49,42 @@ type ProbeOptions struct {
 	Timeout    time.Duration
 	RootCAs    *x509.CertPool
 	ServerName string
+
+	allowLoopbackForTest bool
 }
 
 func NormalizeTarget(raw string) (string, string) {
 	cleaned := strings.TrimSpace(raw)
-	cleaned = strings.TrimPrefix(cleaned, "https://")
-	cleaned = strings.TrimPrefix(cleaned, "http://")
+	lower := strings.ToLower(cleaned)
+	if strings.HasPrefix(lower, "https://") {
+		cleaned = cleaned[len("https://"):]
+	} else if strings.HasPrefix(lower, "http://") {
+		cleaned = cleaned[len("http://"):]
+	}
 	if slash := strings.IndexByte(cleaned, '/'); slash >= 0 {
 		cleaned = cleaned[:slash]
 	}
-	if cleaned == "" {
+	if cleaned == "" || strings.ContainsAny(cleaned, "@\\?# \t\r\n") {
 		return "", ""
 	}
 	host, port, err := net.SplitHostPort(cleaned)
 	if err != nil {
 		host = strings.Trim(cleaned, "[]")
 		port = "443"
+		if strings.Contains(host, ":") {
+			if _, parseErr := netip.ParseAddr(host); parseErr != nil {
+				return "", ""
+			}
+		}
+	}
+	if host == "" {
+		return "", ""
 	}
 	if port == "" {
 		port = "443"
+	}
+	if _, parseErr := netip.ParseAddr(host); parseErr != nil {
+		host = strings.ToLower(strings.TrimSuffix(host, "."))
 	}
 	return net.JoinHostPort(host, port), host
 }
@@ -139,21 +157,35 @@ func ProbeRealityTarget(ctx context.Context, rawTarget string, opts ProbeOptions
 		res.Error = "invalid target"
 		return res
 	}
+	if opts.Xver < 0 || opts.Xver > 2 {
+		res.Error = "xver must be 0, 1, or 2"
+		return res
+	}
+	host, portStr, splitErr := net.SplitHostPort(target)
+	if splitErr != nil {
+		res.Error = "invalid target"
+		return res
+	}
+	if err := validateStrictHostPort(host, portStr, opts.allowLoopbackForTest); err != nil {
+		res.Error = err.Error()
+		return res
+	}
 
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = 3 * time.Second
-	}
-	if timeout > 10*time.Second {
-		timeout = 10 * time.Second
-	}
+	timeout := clampProbeTimeout(opts.Timeout, 3*time.Second, 10*time.Second)
 
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	release, err := acquireProbeSlot(probeCtx)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	defer release()
+
 	start := time.Now()
-	dialer := &net.Dialer{Timeout: timeout}
-	rawConn, err := dialer.DialContext(probeCtx, "tcp", target)
+	dialer := strictProbeDialer(timeout, opts.allowLoopbackForTest)
+	rawConn, err := dialProbeTCP(probeCtx, dialer, "tcp", target)
 	if err != nil {
 		res.Error = err.Error()
 		return res

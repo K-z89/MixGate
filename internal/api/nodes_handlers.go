@@ -126,17 +126,24 @@ func (s *Server) handleRestartNodeEngine(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusForbidden, "node is outside your allowed scope")
 		return
 	}
-	if s.hub == nil {
-		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
-		return
-	}
 	var req struct {
 		Engine string `json:"engine"`
 	}
-	_ = decodeJSON(r, &req)
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid restart engine payload")
+		return
+	}
+	if strings.TrimSpace(req.Engine) == "" {
+		writeError(w, http.StatusBadRequest, "engine must be all, xray, tunnels, or agent")
+		return
+	}
 	engine, engineErr := validateRestartEngine(req.Engine)
 	if engineErr != nil {
 		writeError(w, http.StatusBadRequest, engineErr.Error())
+		return
+	}
+	if s.hub == nil {
+		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
 		return
 	}
 	if err := s.hub.RestartNodeEngine(r.Context(), id, engine); err != nil {

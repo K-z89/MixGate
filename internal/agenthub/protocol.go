@@ -392,6 +392,7 @@ type TestOutboundRequestPayload struct {
 type TestOutboundResponsePayload struct {
 	RequestID string `json:"request_id"`
 	Reachable bool   `json:"reachable"`
+	Confirmed bool   `json:"confirmed,omitempty"`
 	PingMs    int    `json:"ping_ms"`
 	Error     string `json:"error,omitempty"`
 }

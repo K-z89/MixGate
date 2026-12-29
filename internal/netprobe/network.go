@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -32,33 +33,46 @@ type NetworkProbeResult struct {
 	Error       string           `json:"error,omitempty"`
 }
 
+const maxCandidatePorts = 64
+
 func ProbeNetwork(ctx context.Context, req NetworkProbeRequest) NetworkProbeResult {
-	timeout := 2 * time.Second
-	if req.TimeoutMs > 0 {
-		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
+	timeout := clampProbeTimeout(time.Duration(req.TimeoutMs)*time.Millisecond, 2*time.Second, 5*time.Second)
+	if req.TimeoutMs <= 0 {
+		timeout = 2 * time.Second
 	}
 
-	dnsServers := req.DNSServers
-	if len(dnsServers) == 0 {
-		dnsServers = []string{"1.1.1.1", "8.8.8.8", "9.9.9.9"}
+	var entries []dnsServerEntry
+	if len(req.DNSServers) == 0 {
+		detected := detectSystemDNSServers()
+		if len(detected) == 0 {
+			detected = defaultDNSServers
+		}
+		entries = normalizeDNSServerEntries(detected)
+	} else {
+		entries = normalizeDNSServerEntries(req.DNSServers)
 	}
 
 	res := NetworkProbeResult{
 		DetectedMTU: detectInterfaceMTU(),
 		FreePorts:   make([]int, 0),
-		DNSResults:  make([]DNSProbeResult, len(dnsServers)),
+		DNSResults:  make([]DNSProbeResult, len(entries)),
 	}
 
 	var wg sync.WaitGroup
-	for i, srv := range dnsServers {
+	for i, entry := range entries {
+		if !entry.valid {
+			res.DNSResults[i] = DNSProbeResult{Server: entry.raw, Reachable: false}
+			continue
+		}
 		wg.Add(1)
 		go func(idx int, ip string) {
 			defer wg.Done()
 			res.DNSResults[idx] = probeDNSServer(ctx, ip, timeout)
-		}(i, srv)
+		}(i, entry.server)
 	}
 
-	if req.PeerHost != "" {
+	peerHost := strings.TrimSpace(req.PeerHost)
+	if peerHost != "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -66,7 +80,10 @@ func ProbeNetwork(ctx context.Context, req NetworkProbeRequest) NetworkProbeResu
 			if port <= 0 {
 				port = 443
 			}
-			reach, rtt := probePeerHost(ctx, req.PeerHost, port, timeout)
+			if port > 65535 {
+				return
+			}
+			reach, rtt := probePeerHost(ctx, peerHost, port, timeout)
 			res.PeerReach = reach
 			res.PeerRTTMs = rtt
 		}()
@@ -74,17 +91,24 @@ func ProbeNetwork(ctx context.Context, req NetworkProbeRequest) NetworkProbeResu
 
 	wg.Wait()
 
-	sort.Slice(res.DNSResults, func(i, j int) bool {
+	sort.SliceStable(res.DNSResults, func(i, j int) bool {
 		if res.DNSResults[i].Reachable != res.DNSResults[j].Reachable {
 			return res.DNSResults[i].Reachable
 		}
 		return res.DNSResults[i].LatencyMs < res.DNSResults[j].LatencyMs
 	})
 
+	seenPorts := make(map[int]bool)
+	checked := 0
 	for _, p := range req.CandidatePorts {
-		if p <= 0 || p > 65535 {
+		if checked >= maxCandidatePorts {
+			break
+		}
+		if p <= 0 || p > 65535 || seenPorts[p] {
 			continue
 		}
+		seenPorts[p] = true
+		checked++
 		if isPortAvailable(p) {
 			res.FreePorts = append(res.FreePorts, p)
 		}
@@ -114,9 +138,16 @@ func detectInterfaceMTU() int {
 }
 
 func probeDNSServer(ctx context.Context, ip string, timeout time.Duration) DNSProbeResult {
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	release, err := acquireProbeSlot(probeCtx)
+	if err != nil {
+		return DNSProbeResult{Server: ip, Reachable: false}
+	}
+	defer release()
 	start := time.Now()
-	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(ctx, "udp", net.JoinHostPort(ip, "53"))
+	dialer := configuredProbeDialer(timeout)
+	conn, err := dialer.DialContext(probeCtx, "udp", net.JoinHostPort(ip, "53"))
 	if err != nil {
 		return DNSProbeResult{Server: ip, Reachable: false}
 	}
@@ -133,7 +164,7 @@ func probeDNSServer(ctx context.Context, ip string, timeout time.Duration) DNSPr
 	}
 	buf := make([]byte, 512)
 	n, err := conn.Read(buf)
-	if err != nil || n < 12 {
+	if err != nil || n < 12 || buf[0] != 0x12 || buf[1] != 0x34 || buf[2]&0x80 == 0 {
 		return DNSProbeResult{Server: ip, Reachable: false}
 	}
 	elapsed := float64(time.Since(start).Microseconds()) / 1000.0
@@ -145,19 +176,32 @@ func probeDNSServer(ctx context.Context, ip string, timeout time.Duration) DNSPr
 }
 
 func probePeerHost(ctx context.Context, host string, port int, timeout time.Duration) (bool, float64) {
+	if err := validateConfiguredHost(host); err != nil {
+		return false, 0
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	release, err := acquireProbeSlot(probeCtx)
+	if err != nil {
+		return false, 0
+	}
+	defer release()
 	ports := []int{port, 443, 80, 22}
 	seen := make(map[int]bool)
-	dialer := &net.Dialer{Timeout: timeout}
+	dialer := configuredProbeDialer(timeout)
 	for _, p := range ports {
-		if p <= 0 || seen[p] {
+		if p <= 0 || p > 65535 || seen[p] {
 			continue
 		}
 		seen[p] = true
 		start := time.Now()
-		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, fmt.Sprintf("%d", p)))
+		conn, err := dialProbeTCP(probeCtx, dialer, "tcp", net.JoinHostPort(host, fmt.Sprintf("%d", p)))
 		if err == nil {
 			_ = conn.Close()
 			return true, float64(time.Since(start).Microseconds()) / 1000.0
+		}
+		if probeCtx.Err() != nil {
+			return false, 0
 		}
 	}
 	return false, 0

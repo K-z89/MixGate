@@ -209,11 +209,12 @@ func TestPhase3OutboundsRoutingValidationAndIsolationAPI(t *testing.T) {
 	var testResp struct {
 		Reachable bool            `json:"reachable"`
 		PingMs    int             `json:"ping_ms"`
+		Error     string          `json:"error"`
 		Outbound  models.Outbound `json:"outbound"`
 	}
 	_ = json.Unmarshal(testRec.Body.Bytes(), &testResp)
-	if !testResp.Reachable || testResp.PingMs < 1 || testResp.Outbound.LastPingMs == nil {
-		t.Fatalf("expected reachable outbound test result with persisted ping, got %+v", testResp)
+	if testResp.Reachable || testResp.Outbound.LastPingMs != nil || testResp.Error == "" {
+		t.Fatalf("expected loopback outbound probe blocked by SSRF protection, got %+v", testResp)
 	}
 
 	outBRec := doAuthedJSON(handler, http.MethodPost, superPath+"/api/outbounds", cookies, csrf, map[string]any{
