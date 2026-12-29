@@ -197,7 +197,11 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) error {
 		if req.CertPath == "" || req.KeyPath == "" {
 			return errors.New("cert_path and key_path are required for custom mode")
 		}
-		if _, err := tls.LoadX509KeyPair(req.CertPath, req.KeyPath); err != nil {
+		pair, err := tls.LoadX509KeyPair(req.CertPath, req.KeyPath)
+		if err != nil {
+			return fmt.Errorf("custom certificate invalid: %w", err)
+		}
+		if _, err := validatePairChain(pair); err != nil {
 			return fmt.Errorf("custom certificate invalid: %w", err)
 		}
 	}
@@ -205,7 +209,11 @@ func (m *Manager) Update(ctx context.Context, req UpdateRequest) error {
 		if req.SubCertPath == "" || req.SubKeyPath == "" {
 			return errors.New("sub cert path and key path must be provided together")
 		}
-		if _, err := tls.LoadX509KeyPair(req.SubCertPath, req.SubKeyPath); err != nil {
+		pair, err := tls.LoadX509KeyPair(req.SubCertPath, req.SubKeyPath)
+		if err != nil {
+			return fmt.Errorf("sub certificate invalid: %w", err)
+		}
+		if _, err := validatePairChain(pair); err != nil {
 			return fmt.Errorf("sub certificate invalid: %w", err)
 		}
 	}
@@ -242,9 +250,35 @@ func ValidatePair(certPEM, keyPEM string) (*x509.Certificate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid certificate/key pair: %w", err)
 	}
+	return validatePairChain(pair)
+}
+
+func IsSelfSigned(cert *x509.Certificate) bool {
+	if cert == nil {
+		return false
+	}
+	if string(cert.RawSubject) != string(cert.RawIssuer) {
+		return false
+	}
+	return cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil
+}
+
+func validatePairChain(pair tls.Certificate) (*x509.Certificate, error) {
+	if len(pair.Certificate) == 0 {
+		return nil, errors.New("invalid certificate: empty certificate chain")
+	}
 	leaf, err := x509.ParseCertificate(pair.Certificate[0])
 	if err != nil {
 		return nil, fmt.Errorf("invalid certificate: %w", err)
+	}
+	selfSigned := IsSelfSigned(leaf)
+	if !selfSigned && len(pair.Certificate) < 2 {
+		return nil, errors.New("certificate PEM must contain the full chain (leaf plus intermediates, e.g. fullchain.pem), not the leaf alone")
+	}
+	for _, der := range pair.Certificate[1:] {
+		if _, err := x509.ParseCertificate(der); err != nil {
+			return nil, fmt.Errorf("invalid chain certificate: %w", err)
+		}
 	}
 	return leaf, nil
 }
@@ -578,6 +612,13 @@ func (m *Manager) loadPair(cacheID, certPath, keyPath, certPEM, keyPEM string) (
 	if err != nil {
 		return nil, err
 	}
+	if pair.Leaf == nil && len(pair.Certificate) > 0 {
+		leaf, leafErr := x509.ParseCertificate(pair.Certificate[0])
+		if leafErr != nil {
+			return nil, leafErr
+		}
+		pair.Leaf = leaf
+	}
 	m.mu.Lock()
 	m.cache[cacheID] = &cachedCert{cert: &pair, loaded: time.Now(), cacheID: cacheID}
 	m.mu.Unlock()
@@ -689,6 +730,28 @@ func (m *Manager) leafForACMEDomain(ctx context.Context, domain string) (*x509.C
 		return leaf, nil
 	}
 	return nil, errors.New("certificate not yet issued; click Issue / Renew SSL Now to obtain a Let's Encrypt certificate")
+}
+
+func (m *Manager) PanelLeaf(ctx context.Context) (*x509.Certificate, error) {
+	if m == nil || m.store == nil {
+		return nil, errors.New("tls manager unavailable")
+	}
+	cfg := m.LoadConfig(ctx)
+	panelDomain, subDomain := m.domains(ctx)
+	switch cfg.Mode {
+	case ModeCustom:
+		return leafFromPair(cfg.CertPath, cfg.KeyPath, "", "")
+	case ModeUpload:
+		return leafFromPair("", "", m.store.GetSettingOrDefault(ctx, keyCertPEM, ""), m.store.GetSettingOrDefault(ctx, keyKeyPEM, ""))
+	case ModeACME:
+		domain := panelDomain
+		if domain == "" {
+			domain = subDomain
+		}
+		return m.leafForACMEDomain(ctx, domain)
+	default:
+		return nil, errors.New("tls is not enabled")
+	}
 }
 
 func (m *Manager) Status(ctx context.Context) []CertStatus {

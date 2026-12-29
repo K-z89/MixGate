@@ -30,11 +30,101 @@ import (
 )
 
 type agentConn struct {
-	nodeID int64
-	role   string
-	arch   string
-	ws     *websocket.Conn
-	mu     sync.Mutex
+	nodeID       int64
+	role         string
+	arch         string
+	ws           *websocket.Conn
+	writeTimeout time.Duration
+	mu           sync.Mutex
+}
+
+type ControlLiveness struct {
+	ReadTimeout  time.Duration
+	PingInterval time.Duration
+	WriteTimeout time.Duration
+}
+
+func DefaultControlLiveness() ControlLiveness {
+	return ControlLiveness{
+		ReadTimeout:  45 * time.Second,
+		PingInterval: 15 * time.Second,
+		WriteTimeout: 10 * time.Second,
+	}
+}
+
+func (l ControlLiveness) Normalized() ControlLiveness {
+	d := DefaultControlLiveness()
+	if l.ReadTimeout <= 0 {
+		l.ReadTimeout = d.ReadTimeout
+	}
+	if l.PingInterval <= 0 {
+		l.PingInterval = d.PingInterval
+	}
+	if l.WriteTimeout <= 0 {
+		l.WriteTimeout = d.WriteTimeout
+	}
+	return l
+}
+
+func InstallControlLiveness(ws *websocket.Conn, l ControlLiveness) func() {
+	l = l.Normalized()
+	refresh := func() {
+		_ = ws.SetReadDeadline(time.Now().Add(l.ReadTimeout))
+	}
+	ws.SetPongHandler(func(string) error {
+		refresh()
+		return nil
+	})
+	ws.SetPingHandler(func(appData string) error {
+		refresh()
+		return ws.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(l.WriteTimeout))
+	})
+	refresh()
+	return refresh
+}
+
+func RunControlPingLoop(stop <-chan struct{}, ws *websocket.Conn, l ControlLiveness, onFailure func(error)) {
+	l = l.Normalized()
+	ticker := time.NewTicker(l.PingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if err := ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(l.WriteTimeout)); err != nil {
+				if onFailure != nil {
+					onFailure(err)
+				}
+				return
+			}
+		}
+	}
+}
+
+func ControlCloseReason(err error) string {
+	if err == nil {
+		return "closed"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "read deadline expired (half-open or blackholed peer, missed pong/heartbeat): " + err.Error()
+	}
+	if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+		return "peer closed connection: " + err.Error()
+	}
+	return err.Error()
+}
+
+func NextReconnectBackoff(current, maxBackoff time.Duration) time.Duration {
+	if maxBackoff <= 0 {
+		maxBackoff = 10 * time.Second
+	}
+	next := current * 2
+	if next <= 0 || next > maxBackoff {
+		return maxBackoff
+	}
+	return next
 }
 
 type checksumCacheEntry struct {
@@ -52,13 +142,15 @@ type nodeUpdateTracker struct {
 func (a *agentConn) send(env Envelope) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_ = a.ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	timeout := a.writeTimeout
+	if timeout <= 0 {
+		timeout = DefaultControlLiveness().WriteTimeout
+	}
+	_ = a.ws.SetWriteDeadline(time.Now().Add(timeout))
 	return a.ws.WriteJSON(env)
 }
 
 func (a *agentConn) close() {
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	_ = a.ws.Close()
 }
 
@@ -118,6 +210,8 @@ type Hub struct {
 	xrayMetricsWaiters   map[string]chan QueryXrayMetricsResponsePayload
 
 	srv            *http.Server
+	enrollHandler  http.Handler
+	liveness       ControlLiveness
 	staleTimeout   time.Duration
 	monitorStopCh  chan struct{}
 	monitorStopped chan struct{}
@@ -154,6 +248,7 @@ func NewHub(store *database.Store, ca *pki.CA) *Hub {
 		engineInstallWaiters: make(map[string]chan InstallEngineResponsePayload),
 		xrayConfigWaiters:    make(map[string]chan QueryXrayConfigResponsePayload),
 		xrayMetricsWaiters:   make(map[string]chan QueryXrayMetricsResponsePayload),
+		liveness:             DefaultControlLiveness(),
 		staleTimeout:         30 * time.Second,
 		monitorStopCh:        make(chan struct{}),
 		monitorStopped:       make(chan struct{}),
@@ -536,11 +631,18 @@ func (h *Hub) SetTrafficDeltaHook(fn func(ctx context.Context, clientID int64, c
 	h.onTrafficDelta = fn
 }
 
+func (h *Hub) SetEnrollHandler(handler http.Handler) {
+	h.enrollHandler = handler
+}
+
 func (h *Hub) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/agent/ws", h.handleAgentWS)
 	mux.HandleFunc("/agent/version", h.handleAgentVersion)
 	mux.HandleFunc("GET /agent/artifacts/{kind}/{version}/{arch}", h.handleAgentArtifact)
+	if h.enrollHandler != nil {
+		mux.Handle("/api/", h.enrollHandler)
+	}
 	return mux
 }
 
@@ -559,7 +661,11 @@ func (h *Hub) Start(addr string) error {
 	if err != nil {
 		return fmt.Errorf("listen mTLS control plane: %w", err)
 	}
-	tlsLn := tls.NewListener(ln, h.ca.ServerTLSConfig())
+	return h.StartWithListener(ln)
+}
+
+func (h *Hub) StartWithListener(ln net.Listener) error {
+	tlsLn := tls.NewListener(ln, h.ca.ControlPlaneTLSConfig())
 	h.srv = &http.Server{
 		Handler:           h.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -1332,7 +1438,9 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ac := &agentConn{nodeID: node.ID, role: node.NodeRole, arch: "amd64", ws: ws}
+	liveness := h.liveness.Normalized()
+	ac := &agentConn{nodeID: node.ID, role: node.NodeRole, arch: "amd64", ws: ws, writeTimeout: liveness.WriteTimeout}
+	refreshReadDeadline := InstallControlLiveness(ws, liveness)
 	h.mu.Lock()
 	if prev, exists := h.conns[node.ID]; exists {
 		prev.close()
@@ -1384,12 +1492,27 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	ws.SetReadLimit(4 << 20)
+	pingStop := make(chan struct{})
+	defer close(pingStop)
+	go RunControlPingLoop(pingStop, ws, liveness, func(err error) {
+		log.Printf("agent hub node %d control ping write failed, closing dead connection: %v", node.ID, err)
+		ac.close()
+	})
+	heartbeatQueue := make(chan HeartbeatPayload, 8)
+	defer close(heartbeatQueue)
+	go func() {
+		for hb := range heartbeatQueue {
+			h.ProcessHeartbeat(context.Background(), node.ID, hb)
+		}
+	}()
+	refreshReadDeadline()
 	for {
-		_ = ws.SetReadDeadline(time.Now().Add(45 * time.Second))
 		var env Envelope
 		if err := ws.ReadJSON(&env); err != nil {
+			log.Printf("agent hub node %d control connection closed: %s", node.ID, ControlCloseReason(err))
 			return
 		}
+		refreshReadDeadline()
 		if !IsAllowedMessageType(env.Type) {
 			_ = h.store.AppendNodeError(context.Background(), node.ID, "rejected disallowed rpc message type")
 			return
@@ -1400,7 +1523,11 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 			if err := json.Unmarshal(env.Payload, &hb); err != nil {
 				continue
 			}
-			h.ProcessHeartbeat(context.Background(), node.ID, hb)
+			select {
+			case heartbeatQueue <- hb:
+			default:
+				log.Printf("agent hub node %d heartbeat queue full, dropping telemetry sample to keep control liveness responsive", node.ID)
+			}
 		case TypeSyncAck:
 			var ack SyncAckPayload
 			if err := json.Unmarshal(env.Payload, &ack); err == nil && !ack.Success && ack.Message != "" {

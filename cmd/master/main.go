@@ -30,8 +30,12 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 2 && os.Args[1] == "serve" && isHelpArg(os.Args[2]) {
+		printMasterUsage(os.Stdout)
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] != "serve" {
-		if os.Args[1] == "version" {
+		if os.Args[1] == "version" || isHelpArg(os.Args[1]) {
 			_ = runCLI(nil, os.Args[1:], os.Stdout)
 			return
 		}
@@ -107,6 +111,7 @@ func run() error {
 
 	apiServer := api.NewServer(cfg, store, authMgr, limiter, webFS)
 	apiServer.SetControlPlane(ca, hub)
+	hub.SetEnrollHandler(apiServer.EnrollHandler())
 	restartCh := make(chan struct{}, 1)
 	apiServer.SetRestartFunc(func() {
 		select {
@@ -171,26 +176,36 @@ func run() error {
 		Exporter: apiServer,
 		TLS:      activeTLS,
 	})
+	controlAddr := fmt.Sprintf("%s:%d", cfg.ControlHost, cfg.ControlPort)
+	subAddr := fmt.Sprintf("%s:%d", subBindHost, cfg.SubPort)
+	listeners, err := bindAllListeners([]namedAddr{
+		{name: "control plane", addr: controlAddr},
+		{name: "panel", addr: panelHTTP.Addr},
+		{name: "subscription", addr: subAddr},
+	})
+	if err != nil {
+		return err
+	}
+	panelLn := listeners["panel"]
+
 	poller := panelpoller.New(store, 30*time.Second)
 	poller.Start()
 	defer poller.Stop()
 
+	log.Printf("MixGate Admin Panel listening on %s (scheme=%s, url=%s)", panelHTTP.Addr, panelScheme, displayPanelURL)
+	log.Printf("MixGate Subscription Server listening on %s (url=%s)", subAddr, displaySubURL)
+	log.Printf("MixGate mTLS Agent Control Plane listening on %s", controlAddr)
+
 	errCh := make(chan error, 3)
 	go func() {
-		log.Printf("MixGate Admin Panel listening on %s (scheme=%s, url=%s)", panelHTTP.Addr, panelScheme, displayPanelURL)
 		var serveErr error
 		if activeTLS != nil {
-			ln, lnErr := net.Listen("tcp", panelHTTP.Addr)
-			if lnErr != nil {
-				errCh <- fmt.Errorf("panel listen: %w", lnErr)
-				return
-			}
-			serveErr = panelHTTP.Serve(tlsmgr.NewHTTPSRedirectListener(ln, activeTLS, tlsmgr.RedirectConfig{
+			serveErr = panelHTTP.Serve(tlsmgr.NewHTTPSRedirectListener(panelLn, activeTLS, tlsmgr.RedirectConfig{
 				CanonicalHost: cfg.PanelDomain,
 				AllowedHosts:  []string{cfg.PanelDomain, cfg.SubDomain, cfg.PublicIP},
 			}))
 		} else {
-			serveErr = panelHTTP.ListenAndServe()
+			serveErr = panelHTTP.Serve(panelLn)
 		}
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("panel server: %w", serveErr)
@@ -198,16 +213,13 @@ func run() error {
 	}()
 
 	go func() {
-		log.Printf("MixGate Subscription Server listening on %s:%d (url=%s)", subBindHost, cfg.SubPort, displaySubURL)
-		if serveErr := subSrv.Start(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		if serveErr := subSrv.StartWithListener(listeners["subscription"]); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("sub server: %w", serveErr)
 		}
 	}()
 
 	go func() {
-		controlAddr := fmt.Sprintf("%s:%d", cfg.ControlHost, cfg.ControlPort)
-		log.Printf("MixGate mTLS Agent Control Plane listening on %s", controlAddr)
-		if serveErr := hub.Start(controlAddr); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		if serveErr := hub.StartWithListener(listeners["control plane"]); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("control plane server: %w", serveErr)
 		}
 	}()
@@ -221,6 +233,7 @@ func run() error {
 	case <-restartCh:
 		log.Printf("Panel restart requested via dashboard, exiting cleanly for supervisor restart...")
 	case serveErr := <-errCh:
+		_ = panelHTTP.Close()
 		return serveErr
 	}
 
@@ -238,6 +251,35 @@ func run() error {
 		notifyCancel()
 	}
 	return nil
+}
+
+type namedAddr struct {
+	name string
+	addr string
+}
+
+func bindAllListeners(addrs []namedAddr) (map[string]net.Listener, error) {
+	listeners := make(map[string]net.Listener, len(addrs))
+	seen := make(map[string]string, len(addrs))
+	closeAll := func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}
+	for _, target := range addrs {
+		if other, dup := seen[target.addr]; dup {
+			closeAll()
+			return nil, fmt.Errorf("%s listen %s: address already used by %s listener", target.name, target.addr, other)
+		}
+		seen[target.addr] = target.name
+		ln, err := net.Listen("tcp", target.addr)
+		if err != nil {
+			closeAll()
+			return nil, fmt.Errorf("%s listen %s: %w", target.name, target.addr, err)
+		}
+		listeners[target.name] = ln
+	}
+	return listeners, nil
 }
 
 func loadOrCreateJWTSecret(ctx context.Context, store *database.Store, envSecret string) (string, error) {

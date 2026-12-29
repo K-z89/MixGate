@@ -11,6 +11,8 @@ CONFIG_ENV_FILE="/etc/mixgate/config.env"
 SERVICE_NAME="mixgate.service"
 BOT_DIR="/opt/mixgate-bot"
 BOT_SERVICE_FILE="/etc/systemd/system/mixgate-bot.service"
+NODE_DATA_DIR="/var/lib/mixgate/node_mix"
+NODE_LEGACY_CRED_DIR="/etc/mixgate/node_mix"
 APPLY_UPDATE_HELPER="/usr/local/libexec/mixgate-apply-update"
 
 RED='\033[0;31m'
@@ -59,16 +61,130 @@ is_port_in_use() {
 }
 
 pick_random_port() {
-  local attempt port
-  for attempt in $(seq 1 120); do
+  local attempt port excluded skip
+  for attempt in $(seq 1 200); do
     port="$(( (RANDOM * 32768 + RANDOM) % 50001 + 10000 ))"
-    if ! is_port_in_use "${port}"; then
+    skip=0
+    for excluded in "$@"; do
+      if [[ -n "${excluded}" && "${port}" -eq "${excluded}" ]]; then
+        skip=1
+      fi
+    done
+    if [[ "${skip}" -eq 0 ]] && ! is_port_in_use "${port}"; then
       echo "${port}"
       return 0
     fi
   done
   echo "0"
 }
+
+validate_new_port_input() {
+  local val="$1"
+  if [[ ! "${val}" =~ ^[0-9]+$ ]] || (( val < 1024 || val > 65535 )); then
+    return 1
+  fi
+  if [[ "${val}" -eq 80 || "${val}" -eq 443 ]]; then
+    return 1
+  fi
+  if is_port_in_use "${val}"; then
+    return 1
+  fi
+  return 0
+}
+get_env_port() {
+  local key="$1"
+  if [[ -f "${ENV_FILE}" ]]; then
+    grep -E "^${key}=" "${ENV_FILE}" | tail -n 1 | cut -d= -f2- || true
+  fi
+}
+
+get_current_control_port() {
+  get_env_port "MIXGATE_CONTROL_PORT"
+}
+
+resolve_local_node_data_dir() {
+  if [[ -f "${NODE_LEGACY_CRED_DIR}/agent.json" ]]; then
+    printf "%s" "${NODE_LEGACY_CRED_DIR}"
+  else
+    printf "%s" "${NODE_DATA_DIR}"
+  fi
+}
+
+set_env_value() {
+  local file="$1"
+  local key="$2"
+  local value="$3"
+  local tmp_file
+  mkdir -p "$(dirname "${file}")"
+  tmp_file="$(mktemp)"
+  if [[ -f "${file}" ]]; then
+    grep -v -E "^${key}=" "${file}" > "${tmp_file}" || true
+  fi
+  printf "%s=%s\n" "${key}" "${value}" >> "${tmp_file}"
+  if [[ -f "${file}" ]]; then
+    cat "${tmp_file}" > "${file}"
+  else
+    install -m 0640 "${tmp_file}" "${file}"
+    if id -u mixgate >/dev/null 2>&1; then
+      chown mixgate:mixgate "${file}" || true
+    fi
+  fi
+  rm -f "${tmp_file}"
+}
+
+sync_local_agent_control_port() {
+  local port="$1"
+  local dir agent_file tmp_file
+  for dir in "${NODE_DATA_DIR}" "${NODE_LEGACY_CRED_DIR}"; do
+    agent_file="${dir}/agent.json"
+    if [[ -f "${agent_file}" ]]; then
+      tmp_file="$(mktemp)"
+      sed -E "s/\"control_port\"[[:space:]]*:[[:space:]]*[0-9]+/\"control_port\": ${port}/" "${agent_file}" > "${tmp_file}"
+      cat "${tmp_file}" > "${agent_file}"
+      rm -f "${tmp_file}"
+      log_ok "Updated local agent.json control_port in ${dir}."
+    fi
+  done
+}
+
+update_control_port_firewall() {
+  local old_port="$1"
+  local new_port="$2"
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    ufw allow "${new_port}/tcp" >/dev/null 2>&1 || log_warn "Could not allow control port ${new_port}/tcp in ufw; open it manually."
+    if [[ "${old_port}" =~ ^[0-9]+$ && "${old_port}" != "${new_port}" ]]; then
+      ufw delete allow "${old_port}/tcp" >/dev/null 2>&1 || true
+    fi
+  fi
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-port="${new_port}/tcp" >/dev/null 2>&1 || log_warn "Could not allow control port ${new_port}/tcp in firewalld; open it manually."
+    if [[ "${old_port}" =~ ^[0-9]+$ && "${old_port}" != "${new_port}" ]]; then
+      firewall-cmd --permanent --remove-port="${old_port}/tcp" >/dev/null 2>&1 || true
+    fi
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+}
+
+ensure_local_node_unit_data_dir() {
+  local unit_file="/etc/systemd/system/node_mix.service"
+  local resolved current tmp_file
+  if [[ ! -f "${unit_file}" ]]; then
+    return 0
+  fi
+  resolved="$(resolve_local_node_data_dir)"
+  current="$(grep -E '^ExecStart=' "${unit_file}" | tail -n 1 | sed -n -E 's/.*--data-dir[[:space:]]+([^[:space:]]+).*/\1/p' || true)"
+  if [[ "${current}" == "${NODE_DATA_DIR}" || "${current}" == "${NODE_LEGACY_CRED_DIR}" ]]; then
+    if [[ "${current}" != "${resolved}" ]]; then
+      tmp_file="$(mktemp)"
+      sed -E "s|--data-dir[[:space:]]+${current}|--data-dir ${resolved}|" "${unit_file}" > "${tmp_file}"
+      cat "${tmp_file}" > "${unit_file}"
+      rm -f "${tmp_file}"
+      systemctl daemon-reload || true
+      log_ok "Local node_mix.service data dir set to ${resolved}."
+    fi
+  fi
+}
+
 
 get_current_db_type() {
   if [[ -f "${CONFIG_ENV_FILE}" ]]; then
@@ -139,13 +255,18 @@ detect_public_ipv4() {
 }
 
 run_master_cli() {
-  local cur_type cur_dsn pub_ip=""
+  local cur_type cur_dsn pub_ip="" ctrl_port=""
   cur_type="$(get_current_db_type)"
   cur_dsn="$(get_current_db_dsn)"
   if [[ -f "${ENV_FILE}" ]]; then
     pub_ip="$(grep -E '^MIXGATE_PUBLIC_IP=' "${ENV_FILE}" | tail -n 1 | cut -d= -f2- || true)"
+    ctrl_port="$(get_current_control_port)"
   fi
-  DB_TYPE="${cur_type}" DB_DSN="${cur_dsn}" MIXGATE_DATA_DIR="${DATA_DIR}" MIXGATE_CONFIG_ENV="${CONFIG_ENV_FILE}" MIXGATE_PUBLIC_IP="${pub_ip}" "${BIN_PATH}" "$@"
+  if [[ "${ctrl_port}" =~ ^[0-9]+$ ]]; then
+    DB_TYPE="${cur_type}" DB_DSN="${cur_dsn}" MIXGATE_DATA_DIR="${DATA_DIR}" MIXGATE_CONFIG_ENV="${CONFIG_ENV_FILE}" MIXGATE_PUBLIC_IP="${pub_ip}" MIXGATE_CONTROL_PORT="${ctrl_port}" "${BIN_PATH}" "$@"
+  else
+    DB_TYPE="${cur_type}" DB_DSN="${cur_dsn}" MIXGATE_DATA_DIR="${DATA_DIR}" MIXGATE_CONFIG_ENV="${CONFIG_ENV_FILE}" MIXGATE_PUBLIC_IP="${pub_ip}" "${BIN_PATH}" "$@"
+  fi
 }
 
 generate_random_password() {
@@ -393,6 +514,7 @@ EOF
 }
 
 prepare_bot_environment() {
+  ensure_local_node_unit_data_dir
   install_bot_prerequisites
   write_bot_systemd_unit
   install_apply_update_helper
@@ -633,7 +755,7 @@ option_change_database() {
 option_change_panel_port() {
   read -r -p "Enter Panel Port (press Enter to assign a random available port): " new_port
   if [[ -z "${new_port}" ]]; then
-    new_port="$(pick_random_port)"
+    new_port="$(pick_random_port "$(get_env_port MIXGATE_SUB_PORT)" "$(get_current_control_port)")"
   fi
   out="$(run_master_cli set-panel-port "${new_port}")"
   log_ok "${out}"
@@ -644,12 +766,76 @@ option_change_panel_port() {
 option_change_sub_port() {
   read -r -p "Enter Sub Link Port (press Enter to assign a random available port): " new_port
   if [[ -z "${new_port}" ]]; then
-    new_port="$(pick_random_port)"
+    new_port="$(pick_random_port "$(get_env_port MIXGATE_PANEL_PORT)" "$(get_current_control_port)")"
   fi
   out="$(run_master_cli set-sub-port "${new_port}")"
   log_ok "${out}"
   systemctl restart "${SERVICE_NAME}"
   log_ok "Restarted ${SERVICE_NAME}."
+}
+
+option_change_control_port() {
+  local current_port panel_port sub_port new_port input_port
+  current_port="$(get_current_control_port)"
+  panel_port="$(get_env_port MIXGATE_PANEL_PORT)"
+  sub_port="$(get_env_port MIXGATE_SUB_PORT)"
+  printf "\n${BOLD}${CYAN}--- Change Control Port (mTLS) ---${RESET}\n"
+  printf " Current Control Port : %s\n" "${current_port:-unset}"
+  printf " Panel Port           : %s\n" "${panel_port:-unknown}"
+  printf " Sub Link Port        : %s\n" "${sub_port:-unknown}"
+  new_port=""
+  while true; do
+    read -r -p "Enter new Control Port (1024-65535; press Enter for random, 0 to cancel): " input_port || return 0
+    if [[ "${input_port}" == "0" ]]; then
+      log_info "Control port change cancelled."
+      return 0
+    fi
+    if [[ -z "${input_port}" ]]; then
+      new_port="$(pick_random_port "${panel_port}" "${sub_port}" "${current_port}")"
+      if [[ "${new_port}" == "0" ]]; then
+        log_err "Could not locate a free TCP port in range 10000-60000."
+        return 1
+      fi
+      break
+    fi
+    if validate_new_port_input "${input_port}" && [[ "${input_port}" != "${panel_port}" && "${input_port}" != "${sub_port}" ]]; then
+      new_port="${input_port}"
+      break
+    fi
+    log_warn "Invalid, reserved (80/443), in-use, or conflicts with Panel/Sub Port. Try again."
+  done
+  if [[ "${new_port}" == "${current_port}" ]]; then
+    log_ok "Control Port is already ${new_port}."
+    return 0
+  fi
+  log_info "Changing Control Port from ${current_port:-unset} to ${new_port}..."
+  set_env_value "${ENV_FILE}" "MIXGATE_CONTROL_PORT" "${new_port}"
+  sync_local_agent_control_port "${new_port}"
+  ensure_local_node_unit_data_dir
+  update_control_port_firewall "${current_port}" "${new_port}"
+  if systemctl cat "${SERVICE_NAME}" >/dev/null 2>&1; then
+    systemctl restart "${SERVICE_NAME}" || true
+    sleep 1
+    if ! systemctl is-active --quiet "${SERVICE_NAME}"; then
+      log_err "${SERVICE_NAME} failed to start on control port ${new_port}; rolling back..."
+      if [[ "${current_port}" =~ ^[0-9]+$ ]]; then
+        set_env_value "${ENV_FILE}" "MIXGATE_CONTROL_PORT" "${current_port}"
+        sync_local_agent_control_port "${current_port}"
+        update_control_port_firewall "${new_port}" "${current_port}"
+      fi
+      systemctl restart "${SERVICE_NAME}" || true
+      return 1
+    fi
+    log_ok "${SERVICE_NAME} restarted on Control Port ${new_port}."
+  else
+    log_warn "${SERVICE_NAME} unit not found; control port saved to ${ENV_FILE} for next install/start."
+  fi
+  if systemctl cat node_mix.service >/dev/null 2>&1; then
+    systemctl restart node_mix.service || log_warn "node_mix.service restart failed; check: journalctl -u node_mix -n 30"
+    log_ok "Local node_mix.service restarted with updated agent.json."
+  fi
+  log_warn "Remote nodes still use the old control port in their agent.json; re-run the bootstrap command from Master on each remote node (or update its agent.json control_port) to reconnect."
+  log_ok "Control Port changed to ${new_port} and persisted to ${ENV_FILE}."
 }
 
 option_obtain_ssl() {
@@ -790,12 +976,23 @@ option_uninstall() {
     cp -f "${DATA_DIR}/mixgate.db" "${backup_dest}"
     log_ok "Database copied to ${backup_dest}"
   fi
+  systemctl stop mixgate-bot.service 2>/dev/null || true
+  systemctl disable mixgate-bot.service 2>/dev/null || true
+  systemctl stop node_mix.service 2>/dev/null || true
+  systemctl disable node_mix.service 2>/dev/null || true
   systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
   systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
-  rm -f "/etc/systemd/system/${SERVICE_NAME}"
+  rm -f /etc/systemd/system/mixgate-bot.service
+  rm -f /etc/systemd/system/node_mix.service
+  rm -f /etc/systemd/system/mixgate.service
+  rm -f /usr/local/bin/node_mix
+  rm -f /usr/local/bin/node_mix-bin
+  rm -f /usr/local/bin/node_mix-agent
+  rm -rf /var/lib/mixgate/node_mix
+  rm -rf /etc/mixgate
+  rm -f "${BIN_PATH}" "${CLI_PATH}" "${CLI_ALIAS}" "${APPLY_UPDATE_HELPER}" /etc/sudoers.d/mixgate
+  rm -rf "${DATA_DIR}"
   systemctl daemon-reload
-  rm -f "${BIN_PATH}" "${CLI_PATH}" "${CLI_ALIAS}" "${APPLY_UPDATE_HELPER}" "${ENV_FILE}" "${CONFIG_ENV_FILE}" /etc/sudoers.d/mixgate
-  rm -rf "${DATA_DIR}" /etc/mixgate
   log_ok "MixGate Master Panel completely uninstalled."
   exit 0
 }
@@ -957,13 +1154,12 @@ option_ufw_manager() {
   ssh_port="$(detect_active_ssh_port)"
   panel_port="$(grep -E '^MIXGATE_PANEL_PORT=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2 || echo '2053')"
   sub_port="$(grep -E '^MIXGATE_SUB_PORT=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2 || echo '2096')"
-  ctrl_port="$(grep -E '^MIXGATE_CONTROL_PORT=' "${ENV_FILE}" 2>/dev/null | tail -n 1 | cut -d= -f2 || echo '2083')"
+  ctrl_port="$(get_current_control_port)"
   panel_port="${panel_port:-2053}"
   sub_port="${sub_port:-2096}"
-  ctrl_port="${ctrl_port:-2083}"
 
   printf "\n${BOLD}${CYAN}--- Firewall (UFW) Quick Manager ---${RESET}\n"
-  printf "  Detected Safe Ports: SSH=%s, Panel=%s, Sub=%s, Control=%s\n" "${ssh_port}" "${panel_port}" "${sub_port}" "${ctrl_port}"
+  printf "  Detected Safe Ports: SSH=%s, Panel=%s, Sub=%s, Control=%s\n" "${ssh_port}" "${panel_port}" "${sub_port}" "${ctrl_port:-unset}"
   printf "  1) Show UFW Status\n"
   printf "  2) Enable UFW (Auto-Allow SSH + MixGate + 80/443)\n"
   printf "  3) Open Custom Port (e.g. 443/tcp or 51820/udp)\n"
@@ -978,7 +1174,11 @@ option_ufw_manager() {
       ufw allow "${ssh_port}/tcp" >/dev/null
       ufw allow "${panel_port}/tcp" >/dev/null
       ufw allow "${sub_port}/tcp" >/dev/null
-      ufw allow "${ctrl_port}/tcp" >/dev/null
+      if [[ "${ctrl_port}" =~ ^[0-9]+$ ]]; then
+        ufw allow "${ctrl_port}/tcp" >/dev/null
+      else
+        log_warn "MIXGATE_CONTROL_PORT is unset in ${ENV_FILE}; set it via menu option 22, then allow that port in UFW."
+      fi
       ufw allow 80/tcp >/dev/null
       ufw allow 443/tcp >/dev/null
       ufw --force enable
@@ -1093,6 +1293,7 @@ show_menu() {
   printf " 19) Cloudflare DNS-01 SSL Certificate (Wildcard/Proxied)\n"
   printf " 20) Firewall (UFW) Quick Manager\n"
   printf " 21) Network Speedtest (Ookla / LibreSpeed)\n"
+  printf " 22) Change Control Port (mTLS)\n"
   printf "  0) Exit\n"
   printf "${BOLD}${CYAN}==========================================${RESET}\n"
 }
@@ -1105,7 +1306,7 @@ main() {
   fi
   while true; do
     show_menu
-    read -r -p "Select an option [0-21]: " choice || exit 0
+    read -r -p "Select an option [0-22]: " choice || exit 0
     case "${choice}" in
       1) option_show_info ;;
       2) option_install_update ;;
@@ -1128,6 +1329,7 @@ main() {
       19) option_cloudflare_dns_ssl ;;
       20) option_ufw_manager ;;
       21) option_speedtest ;;
+      22) option_change_control_port ;;
       0) exit 0 ;;
       *) log_warn "Invalid choice." ;;
     esac

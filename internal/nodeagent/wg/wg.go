@@ -202,6 +202,51 @@ type Manager struct {
 	peerLookup   map[string]PeerSpec
 	lastCounters map[string]peerCounter
 	lastError    string
+	protectedIPs []net.IP
+}
+
+func (m *Manager) SetProtectedControlIPs(ips []net.IP) {
+	seen := make(map[string]struct{})
+	protected := make([]net.IP, 0, len(ips))
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		key := ip.String()
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		protected = append(protected, ip)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.protectedIPs = protected
+}
+
+func (m *Manager) protectedIPInCIDR(cidr string) (net.IP, bool) {
+	_, ipNet, err := net.ParseCIDR(cidr)
+	if err != nil || ipNet == nil {
+		return nil, false
+	}
+	for _, ip := range m.protectedIPs {
+		if ipNet.Contains(ip) {
+			return ip, true
+		}
+	}
+	return nil, false
+}
+
+func (m *Manager) isProtectedIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	for _, protected := range m.protectedIPs {
+		if protected.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func NewManager(driver Driver) *Manager {
@@ -283,6 +328,21 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			preservePrevious(inb.InboundID)
 			continue
 		}
+		if protectedIP, conflicts := m.protectedIPInCIDR(addrCIDR); conflicts {
+			errs = append(errs, fmt.Errorf("wg inbound %s: subnet %s contains protected master control IP %s, refusing to blackhole control plane route", inb.Tag, addrCIDR, protectedIP.String()))
+			previousConflicts := false
+			for _, spec := range m.active {
+				if spec.InboundID == inb.InboundID {
+					if _, prevConflicts := m.protectedIPInCIDR(spec.AddressCIDR); prevConflicts {
+						previousConflicts = true
+					}
+				}
+			}
+			if !previousConflicts {
+				preservePrevious(inb.InboundID)
+			}
+			continue
+		}
 		if inb.ListenPort < 1 || inb.ListenPort > 65535 {
 			errs = append(errs, fmt.Errorf("wg inbound %s: invalid listen port %d", inb.Tag, inb.ListenPort))
 			preservePrevious(inb.InboundID)
@@ -330,6 +390,10 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			peerIP, _, err := net.ParseCIDR(hostCIDR)
 			if err != nil || peerIP == nil {
 				errs = append(errs, fmt.Errorf("wg inbound %s client %d: invalid assigned ip %q", inb.Tag, cl.ClientID, assignedIP))
+				continue
+			}
+			if m.isProtectedIP(peerIP) {
+				errs = append(errs, fmt.Errorf("wg inbound %s client %d: assigned ip %s is the protected master control IP, refusing peer", inb.Tag, cl.ClientID, peerIP.String()))
 				continue
 			}
 			if other, dup := seenPubKeys[pubKey]; dup {

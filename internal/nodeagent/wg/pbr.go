@@ -122,6 +122,10 @@ func (m *Manager) ReconcilePBR(inbounds []agenthub.SyncInbound, rules []agenthub
 			}
 			continue
 		}
+		if protectedIP, conflicts := m.protectedIPInCIDR(subnet); conflicts {
+			errs = append(errs, fmt.Errorf("wg pbr inbound %d: subnet %s contains protected master control IP %s, refusing pbr bridge", spec.InboundID, subnet, protectedIP.String()))
+			continue
+		}
 		desired[spec.InboundID] = PBRBridgeSpec{
 			InboundID:     spec.InboundID,
 			InterfaceName: spec.InterfaceName,

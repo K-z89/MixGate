@@ -195,6 +195,33 @@ type Agent struct {
 	restartTunnelsFn         func() error
 	stopEnginesFn            func()
 	heartbeatFn              func() agenthub.Envelope
+	ensureEngineFn           func(context.Context)
+	connectFn                func(context.Context) (bool, error)
+
+	liveness          agenthub.ControlLiveness
+	heartbeatInterval time.Duration
+	reconnectBase     time.Duration
+	reconnectMax      time.Duration
+	syncStateTimeout  time.Duration
+
+	syncMu      sync.Mutex
+	syncPending *syncStateJob
+	syncSignal  chan struct{}
+	syncOnce    sync.Once
+
+	tunnelQueue chan syncStateWaiter
+	tunnelOnce  sync.Once
+}
+
+type syncStateWaiter struct {
+	env  agenthub.Envelope
+	send func(agenthub.Envelope) error
+}
+
+type syncStateJob struct {
+	env     agenthub.Envelope
+	send    func(agenthub.Envelope) error
+	waiters []syncStateWaiter
 }
 
 func NewAgent(dataDir string) (*Agent, error) {
@@ -236,24 +263,99 @@ func NewAgent(dataDir string) (*Agent, error) {
 		tunMgr.SetMasterRelay(masterControlBase, tlsCfg)
 	}
 
-	return &Agent{
-		dataDir:        dataDir,
-		cfg:            &cfg,
-		tlsConfig:      tlsCfg,
-		wgMgr:          wg.NewManager(nil),
-		xrayMgr:        xrayMgr,
-		mtMgr:          mtproto.NewManager(),
-		classicMgr:     classicvpn.NewManager(dataDir, nil),
-		tunnelMgr:      tunMgr,
-		telemetry:      telemetry.NewCollector(),
-		releaseBaseURL: selfupdate.DefaultReleaseBaseURL,
-		exitFn:         os.Exit,
-		restartDelay:   200 * time.Millisecond,
-	}, nil
+	agent := &Agent{
+		dataDir:           dataDir,
+		cfg:               &cfg,
+		tlsConfig:         tlsCfg,
+		wgMgr:             wg.NewManager(nil),
+		xrayMgr:           xrayMgr,
+		mtMgr:             mtproto.NewManager(),
+		classicMgr:        classicvpn.NewManager(dataDir, nil),
+		tunnelMgr:         tunMgr,
+		telemetry:         telemetry.NewCollector(),
+		releaseBaseURL:    selfupdate.DefaultReleaseBaseURL,
+		exitFn:            os.Exit,
+		restartDelay:      200 * time.Millisecond,
+		liveness:          agenthub.DefaultControlLiveness(),
+		heartbeatInterval: 10 * time.Second,
+		reconnectBase:     2 * time.Second,
+		reconnectMax:      10 * time.Second,
+		syncStateTimeout:  2 * time.Minute,
+	}
+	agent.protectControlPlaneRoute(context.Background(), nil)
+	return agent, nil
+}
+
+func (a *Agent) resolveMasterIPs(ctx context.Context) []net.IP {
+	if a.cfg == nil {
+		return nil
+	}
+	host := strings.TrimSpace(a.cfg.MasterHost)
+	if host == "" {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+	if err != nil {
+		log.Printf("node_mix master host resolve warning for control route protection: %v", err)
+		return nil
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, addr := range addrs {
+		if addr.IP != nil {
+			ips = append(ips, addr.IP)
+		}
+	}
+	return ips
+}
+
+func (a *Agent) protectControlPlaneRoute(ctx context.Context, remote net.Addr) {
+	if a.wgMgr == nil {
+		return
+	}
+	var ips []net.IP
+	if remote == nil {
+		ips = a.resolveMasterIPs(ctx)
+	} else if a.cfg != nil {
+		if ip := net.ParseIP(strings.TrimSpace(a.cfg.MasterHost)); ip != nil {
+			ips = append(ips, ip)
+		}
+	}
+	if remote != nil {
+		if tcpAddr, ok := remote.(*net.TCPAddr); ok && tcpAddr.IP != nil {
+			ips = append(ips, tcpAddr.IP)
+		} else if host, _, err := net.SplitHostPort(remote.String()); err == nil {
+			if ip := net.ParseIP(host); ip != nil {
+				ips = append(ips, ip)
+			}
+		}
+	}
+	if len(ips) > 0 {
+		a.wgMgr.SetProtectedControlIPs(ips)
+	}
+}
+
+func (a *Agent) controlLiveness() agenthub.ControlLiveness {
+	return a.liveness.Normalized()
+}
+
+func (a *Agent) heartbeatPeriod() time.Duration {
+	if a.heartbeatInterval > 0 {
+		return a.heartbeatInterval
+	}
+	return 10 * time.Second
 }
 
 func (a *Agent) Run(ctx context.Context) error {
 	go func() {
+		if a.ensureEngineFn != nil {
+			a.ensureEngineFn(ctx)
+			return
+		}
 		if _, err := xray.EnsureBinary(ctx, ""); err != nil {
 			log.Printf("node_mix startup engine check warning: %v", err)
 		}
@@ -261,26 +363,46 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err := a.loadAndApplyPersistedState(); err != nil {
 		log.Printf("graceful degradation local state apply warning: %v", err)
 	}
-	if err := a.tunnelMgr.LoadPersistedState(); err != nil {
-		log.Printf("graceful degradation local tunnel state warning: %v", err)
+	if a.tunnelMgr != nil {
+		if err := a.tunnelMgr.LoadPersistedState(); err != nil {
+			log.Printf("graceful degradation local tunnel state warning: %v", err)
+		}
 	}
 
-	backoff := 2 * time.Second
+	base := a.reconnectBase
+	if base <= 0 {
+		base = 2 * time.Second
+	}
+	maxBackoff := a.reconnectMax
+	if maxBackoff <= 0 {
+		maxBackoff = 10 * time.Second
+	}
+	if base > maxBackoff {
+		base = maxBackoff
+	}
+	backoff := base
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err := a.connectAndServe(ctx)
+		var connected bool
+		var err error
+		if a.connectFn != nil {
+			connected, err = a.connectFn(ctx)
+		} else {
+			connected, err = a.connectAndServe(ctx)
+		}
+		if connected {
+			backoff = base
+		}
 		if err != nil && ctx.Err() == nil {
-			log.Printf("node_mix control connection closed: %v (reconnecting in %s)", err, backoff)
+			log.Printf("node_mix control connection closed: %s (reconnecting in %s; running tunnels and WireGuard interfaces left untouched)", agenthub.ControlCloseReason(err), backoff)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(backoff):
-			if backoff < 30*time.Second {
-				backoff *= 2
-			}
+			backoff = agenthub.NextReconnectBackoff(backoff, maxBackoff)
 		}
 	}
 }
@@ -480,7 +602,78 @@ func (a *Agent) loadAndApplyPersistedState() error {
 	return a.ApplySyncState(state)
 }
 
-func (a *Agent) handleSyncState(env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) {
+func (a *Agent) enqueueSyncState(env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) {
+	a.syncOnce.Do(func() {
+		a.syncSignal = make(chan struct{}, 1)
+		go a.syncStateWorker()
+	})
+	a.syncMu.Lock()
+	if a.syncPending == nil {
+		a.syncPending = &syncStateJob{env: env, send: sendEnvelope}
+	} else {
+		a.syncPending.waiters = append(a.syncPending.waiters, syncStateWaiter{env: a.syncPending.env, send: a.syncPending.send})
+		a.syncPending.env = env
+		a.syncPending.send = sendEnvelope
+	}
+	a.syncMu.Unlock()
+	select {
+	case a.syncSignal <- struct{}{}:
+	default:
+	}
+}
+
+func (a *Agent) syncStateWorker() {
+	for range a.syncSignal {
+		for {
+			a.syncMu.Lock()
+			job := a.syncPending
+			a.syncPending = nil
+			a.syncMu.Unlock()
+			if job == nil {
+				break
+			}
+			a.runSyncStateJob(job)
+		}
+	}
+}
+
+func (a *Agent) runSyncStateJob(job *syncStateJob) {
+	done := make(chan bool, 1)
+	go func() {
+		done <- a.handleSyncState(job.env, job.send)
+	}()
+	timeout := a.syncStateTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	timer := time.NewTimer(timeout)
+	var success bool
+	select {
+	case success = <-done:
+		timer.Stop()
+	case <-timer.C:
+		log.Printf("node_mix sync state reconcile exceeded %s; heartbeat and ping continue, ack still sent only after reconcile completes", timeout)
+		success = <-done
+	}
+	for _, waiter := range job.waiters {
+		var superseded agenthub.SyncStatePayload
+		version := waiter.env.Seq
+		if err := json.Unmarshal(waiter.env.Payload, &superseded); err == nil && superseded.Version != 0 {
+			version = superseded.Version
+		}
+		msg := "superseded by newer sync state; latest state applied"
+		if !success {
+			msg = "superseded by newer sync state; latest state reconcile failed"
+		}
+		sendSyncAck(waiter.send, version, agenthub.SyncAckPayload{
+			Version: version,
+			Success: success,
+			Message: msg,
+		})
+	}
+}
+
+func (a *Agent) handleSyncState(env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) bool {
 	var state agenthub.SyncStatePayload
 	if err := json.Unmarshal(env.Payload, &state); err != nil {
 		msg := "invalid sync state payload: " + err.Error()
@@ -490,7 +683,7 @@ func (a *Agent) handleSyncState(env agenthub.Envelope, sendEnvelope func(agenthu
 			Success: false,
 			Message: msg,
 		})
-		return
+		return false
 	}
 	if mv := strings.TrimSpace(state.MasterVersion); mv != "" {
 		if err := atomicWriteFile(filepath.Join(a.dataDir, "master_version"), []byte(mv+"\n"), 0o644); err != nil {
@@ -510,6 +703,24 @@ func (a *Agent) handleSyncState(env agenthub.Envelope, sendEnvelope func(agenthu
 	}
 	sendSyncAck(sendEnvelope, state.Version, ack)
 	_ = sendEnvelope(a.heartbeatEnvelope())
+	return applyErr == nil
+}
+
+func (a *Agent) dispatchSyncTunnels(env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) {
+	a.tunnelOnce.Do(func() {
+		a.tunnelQueue = make(chan syncStateWaiter, 8)
+		go func() {
+			for job := range a.tunnelQueue {
+				a.handleSyncTunnels(job.env, job.send)
+			}
+		}()
+	})
+	select {
+	case a.tunnelQueue <- syncStateWaiter{env: env, send: sendEnvelope}:
+	default:
+		log.Printf("node_mix sync tunnels dispatch queue full, handling inline")
+		a.handleSyncTunnels(env, sendEnvelope)
+	}
 }
 
 func (a *Agent) handleSyncTunnels(env agenthub.Envelope, sendEnvelope func(agenthub.Envelope) error) {
@@ -636,7 +847,7 @@ func (a *Agent) handleRestartEngine(env agenthub.Envelope, sendEnvelope func(age
 	_ = sendEnvelope(a.heartbeatEnvelope())
 }
 
-func (a *Agent) connectAndServe(ctx context.Context) error {
+func (a *Agent) connectAndServe(ctx context.Context) (bool, error) {
 	wsURL := fmt.Sprintf("wss://%s:%d/agent/ws", a.cfg.MasterHost, a.cfg.ControlPort)
 	dialer := websocket.Dialer{
 		TLSClientConfig:  a.tlsConfig,
@@ -644,9 +855,10 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 	}
 	ws, resp, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer ws.Close()
+	a.protectControlPlaneRoute(ctx, ws.RemoteAddr())
 	if resp != nil {
 		if mv := strings.TrimSpace(resp.Header.Get("X-MixGate-Master-Version")); mv != "" {
 			if err := atomicWriteFile(filepath.Join(a.dataDir, "master_version"), []byte(mv+"\n"), 0o644); err != nil {
@@ -656,21 +868,46 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 		}
 	}
 
+	return true, a.serveWS(ctx, ws)
+}
+
+func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
+	liveness := a.controlLiveness()
+	refreshReadDeadline := agenthub.InstallControlLiveness(ws, liveness)
+
 	var writeMu sync.Mutex
 	sendEnvelope := func(env agenthub.Envelope) error {
 		writeMu.Lock()
-		defer writeMu.Unlock()
-		_ = ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		return ws.WriteJSON(env)
+		_ = ws.SetWriteDeadline(time.Now().Add(liveness.WriteTimeout))
+		err := ws.WriteJSON(env)
+		writeMu.Unlock()
+		if err != nil {
+			log.Printf("node_mix control write failed, closing dead connection for reconnect: %v", err)
+			_ = ws.Close()
+		}
+		return err
 	}
 
 	hbStop := make(chan struct{})
 	defer close(hbStop)
 
+	go agenthub.RunControlPingLoop(hbStop, ws, liveness, func(err error) {
+		log.Printf("node_mix control ping write failed, closing dead connection for reconnect: %v", err)
+		_ = ws.Close()
+	})
 	go func() {
-		ticker := time.NewTicker(10 * time.Second)
+		select {
+		case <-ctx.Done():
+			_ = ws.Close()
+		case <-hbStop:
+		}
+	}()
+	go func() {
+		ticker := time.NewTicker(a.heartbeatPeriod())
 		defer ticker.Stop()
-		_ = sendEnvelope(a.buildHeartbeatEnvelope())
+		if err := sendEnvelope(a.heartbeatEnvelope()); err != nil {
+			return
+		}
 		for {
 			select {
 			case <-hbStop:
@@ -678,7 +915,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := sendEnvelope(a.buildHeartbeatEnvelope()); err != nil {
+				if err := sendEnvelope(a.heartbeatEnvelope()); err != nil {
 					return
 				}
 			}
@@ -690,11 +927,12 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 		if err := ws.ReadJSON(&env); err != nil {
 			return err
 		}
+		refreshReadDeadline()
 		if !agenthub.IsAllowedMessageType(env.Type) {
 			continue
 		}
 		if env.Type == agenthub.TypeSyncState {
-			a.handleSyncState(env, sendEnvelope)
+			a.enqueueSyncState(env, sendEnvelope)
 		} else if env.Type == agenthub.TypeProbeReality {
 			var probeReq agenthub.ProbeRealityRequestPayload
 			if err := json.Unmarshal(env.Payload, &probeReq); err != nil {
@@ -719,7 +957,7 @@ func (a *Agent) connectAndServe(ctx context.Context) error {
 				})
 			}(probeReq)
 		} else if env.Type == agenthub.TypeSyncTunnels {
-			a.handleSyncTunnels(env, sendEnvelope)
+			a.dispatchSyncTunnels(env, sendEnvelope)
 		} else if env.Type == agenthub.TypeInstallEngine {
 			var instReq agenthub.InstallEngineRequestPayload
 			if err := json.Unmarshal(env.Payload, &instReq); err != nil {

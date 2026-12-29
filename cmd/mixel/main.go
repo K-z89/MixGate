@@ -109,7 +109,7 @@ func main() {
 
 func printUsage() {
 	fmt.Fprintln(os.Stderr, "Usage:")
-	fmt.Fprintln(os.Stderr, "  mixel enroll --master <url> --token <token> --data-dir <dir> [--host <ip>]")
+	fmt.Fprintln(os.Stderr, "  mixel enroll --master <url> --token <token> --data-dir <dir> [--host <ip>] [--ca-cert <pem>] [--ca-pin <sha256>]")
 	fmt.Fprintln(os.Stderr, "  mixel run --data-dir <dir>")
 	fmt.Fprintln(os.Stderr, "  mixel status --data-dir <dir>")
 	fmt.Fprintln(os.Stderr, "  mixel doctor --data-dir <dir>")

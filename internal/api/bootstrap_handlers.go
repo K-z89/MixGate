@@ -1,12 +1,21 @@
 package api
 
 import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"mixgate/internal/models"
 	"mixgate/internal/pki"
+	"mixgate/internal/tlsmgr"
 	"mixgate/internal/version"
 )
 
@@ -41,12 +50,12 @@ func (s *Server) serveBootstrapScript(w http.ResponseWriter, r *http.Request, ex
 		return
 	}
 
-	masterURL := s.resolveMasterEnrollURL(r)
-	caPEM := ""
-	if s.ca != nil && len(s.ca.CertPEM) > 0 {
-		caPEM = strings.TrimSpace(string(s.ca.CertPEM))
+	plan, err := s.resolveBootstrapPlan(r)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
 	}
-	script := renderAgentBootstrapScript(expectedRole, masterURL, rawToken, version.Version, caPEM)
+	script := renderAgentBootstrapScriptWithPlan(expectedRole, plan, rawToken, version.Version)
 
 	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -54,19 +63,159 @@ func (s *Server) serveBootstrapScript(w http.ResponseWriter, r *http.Request, ex
 	_, _ = w.Write([]byte(script))
 }
 
+type bootstrapPlan struct {
+	masterURL  string
+	caPEM      string
+	caPin      string
+	curlPin    string
+	viaControl bool
+}
+
+func pinnedPubkeyForCert(cert *x509.Certificate) string {
+	if cert == nil {
+		return ""
+	}
+	spki, err := x509.MarshalPKIXPublicKey(cert.PublicKey)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(spki)
+	return "sha256//" + base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func planBootstrapEnroll(rawMasterURL string, controlPort int, ca *pki.CA, panelLeaf *x509.Certificate) (bootstrapPlan, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawMasterURL), "/")
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" {
+		return bootstrapPlan{}, errors.New("master enrollment URL is not configured")
+	}
+	caPEM := ""
+	if ca != nil && len(ca.CertPEM) > 0 {
+		caPEM = strings.TrimSpace(string(ca.CertPEM))
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		plan := bootstrapPlan{masterURL: trimmed, caPEM: caPEM}
+		if panelLeaf != nil && tlsmgr.IsSelfSigned(panelLeaf) {
+			plan.caPin = pki.CertFingerprint(panelLeaf)
+			plan.curlPin = pinnedPubkeyForCert(panelLeaf)
+		}
+		return plan, nil
+	case "http":
+		if pki.IsLoopbackHost(u.Hostname()) {
+			return bootstrapPlan{masterURL: trimmed}, nil
+		}
+		if ca == nil || ca.Cert == nil || caPEM == "" {
+			return bootstrapPlan{}, errors.New("panel is plain HTTP and master CA is unavailable; enable panel HTTPS or initialize the control plane before generating a bootstrap command")
+		}
+		if controlPort < 1 || controlPort > 65535 {
+			return bootstrapPlan{}, errors.New("panel is plain HTTP and no valid TLS control port is configured; enable panel HTTPS or configure the control port before generating a bootstrap command")
+		}
+		host := u.Hostname()
+		if validated, vErr := validateHostOrIP(host); vErr == nil {
+			host = validated
+		}
+		return bootstrapPlan{
+			masterURL:  "https://" + net.JoinHostPort(host, strconv.Itoa(controlPort)),
+			caPEM:      caPEM,
+			caPin:      pki.CertFingerprint(ca.Cert),
+			viaControl: true,
+		}, nil
+	default:
+		return bootstrapPlan{}, errors.New("master enrollment URL must use https")
+	}
+}
+
+type controlPlaneRequestKey struct{}
+
+func markControlPlaneRequest(r *http.Request) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), controlPlaneRequestKey{}, true))
+}
+
+func isControlPlaneRequest(r *http.Request) bool {
+	marked, _ := r.Context().Value(controlPlaneRequestKey{}).(bool)
+	return marked
+}
+
+func (s *Server) resolveBootstrapPlan(r *http.Request) (bootstrapPlan, error) {
+	if isControlPlaneRequest(r) {
+		if s.ca == nil || s.ca.Cert == nil || len(s.ca.CertPEM) == 0 {
+			return bootstrapPlan{}, errors.New("master CA is unavailable; initialize the control plane before generating a bootstrap command")
+		}
+		hostPort, err := validateNodeHostPort(r.Host)
+		if err != nil {
+			return bootstrapPlan{}, errors.New("control plane host is not configured")
+		}
+		return bootstrapPlan{
+			masterURL:  "https://" + hostPort,
+			caPEM:      strings.TrimSpace(string(s.ca.CertPEM)),
+			caPin:      pki.CertFingerprint(s.ca.Cert),
+			viaControl: true,
+		}, nil
+	}
+	controlPort := 0
+	if s.cfg != nil {
+		controlPort = s.cfg.ControlPort
+	}
+	var panelLeaf *x509.Certificate
+	if s.tlsMgr != nil {
+		panelLeaf, _ = s.tlsMgr.PanelLeaf(r.Context())
+	}
+	return planBootstrapEnroll(s.resolveMasterEnrollURL(r), controlPort, s.ca, panelLeaf)
+}
+
+func (s *Server) BootstrapBaseURL(r *http.Request) (string, error) {
+	plan, err := s.resolveBootstrapPlan(r)
+	if err != nil {
+		return "", err
+	}
+	return plan.masterURL, nil
+}
+
+func (s *Server) BootstrapViaControl(r *http.Request) (bool, error) {
+	plan, err := s.resolveBootstrapPlan(r)
+	if err != nil {
+		return false, err
+	}
+	return plan.viaControl, nil
+}
+
+func (s *Server) ControlPinnedPubkey() string {
+	if s.ca == nil || len(s.ca.ServerCert.Certificate) == 0 {
+		return ""
+	}
+	leaf := s.ca.ServerCert.Leaf
+	if leaf == nil {
+		parsed, err := x509.ParseCertificate(s.ca.ServerCert.Certificate[0])
+		if err != nil {
+			return ""
+		}
+		leaf = parsed
+	}
+	return pinnedPubkeyForCert(leaf)
+}
+
 func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
 func renderAgentBootstrapScript(role, masterURL, token, ver, caPEM string) string {
+	return renderAgentBootstrapScriptWithPlan(role, bootstrapPlan{masterURL: masterURL, caPEM: caPEM}, token, ver)
+}
+
+func renderAgentBootstrapScriptWithPlan(role string, plan bootstrapPlan, token, ver string) string {
+	masterURL := plan.masterURL
+	caPEM := plan.caPEM
 	binName := "node_mix"
 	serviceName := "node_mix"
 	dataDir := "/var/lib/mixgate/node_mix"
+	legacyDataDir := "/etc/mixgate/node_mix"
 	menuScript := "node_mix_menu.sh"
 	if role == models.NodeRoleMixel {
 		binName = "mixel"
 		serviceName = "mixel"
 		dataDir = "/var/lib/mixgate/mixel"
+		legacyDataDir = "/etc/mixgate/mixel"
 		menuScript = "mixel_menu.sh"
 	}
 
@@ -80,6 +229,9 @@ func renderAgentBootstrapScript(role, masterURL, token, ver, caPEM string) strin
 	b.WriteString("BIN_NAME=" + shellSingleQuote(binName) + "\n")
 	b.WriteString("SERVICE_NAME=" + shellSingleQuote(serviceName) + "\n")
 	b.WriteString("DATA_DIR=" + shellSingleQuote(dataDir) + "\n")
+	b.WriteString("LEGACY_DATA_DIR=" + shellSingleQuote(legacyDataDir) + "\n")
+	b.WriteString("CA_PIN=" + shellSingleQuote(plan.caPin) + "\n")
+	b.WriteString("CURL_PIN=" + shellSingleQuote(plan.curlPin) + "\n")
 	b.WriteString("MENU_SCRIPT=" + shellSingleQuote(menuScript) + "\n")
 	b.WriteString("INSTALL_DIR=\"/usr/local/bin\"\n\n")
 	b.WriteString("if [[ \"$(id -u)\" -ne 0 ]]; then\n")
@@ -191,30 +343,61 @@ func renderAgentBootstrapScript(role, masterURL, token, ver, caPEM string) strin
 	b.WriteString("  exit 1\n")
 	b.WriteString("fi\n")
 	b.WriteString("(cd \"${TMP_DIR}\" && printf '%s\\n' \"${ASSET_SUM}\" | sha256sum -c -)\n")
-	b.WriteString("install -m 0755 \"${TMP_DIR}/${ASSET_NAME}\" \"${INSTALL_DIR}/${BIN_NAME}-bin\"\n")
+	b.WriteString("install -m 0755 \"${TMP_DIR}/${ASSET_NAME}\" \"${TMP_DIR}/${BIN_NAME}-bin\"\n")
 	b.WriteString("curl -fsSL \"${RELEASE_BASE}/${MENU_SCRIPT}\" -o \"${TMP_DIR}/${MENU_SCRIPT}\"\n")
 	b.WriteString("MENU_SUM=\"$(grep -E \"^[0-9a-fA-F]{64}[[:space:]]+\\*?${MENU_SCRIPT}$\" \"${TMP_DIR}/checksums.txt\" | head -n 1 || true)\"\n")
 	b.WriteString("if [[ -z \"${MENU_SUM}\" ]]; then\n")
 	b.WriteString("  echo \"Error: checksum missing for ${MENU_SCRIPT} in checksums.txt\" >&2\n")
 	b.WriteString("  exit 1\n")
 	b.WriteString("fi\n")
-	b.WriteString("(cd \"${TMP_DIR}\" && printf '%s\\n' \"${MENU_SUM}\" | sha256sum -c -)\n")
-	b.WriteString("install -m 0755 \"${TMP_DIR}/${MENU_SCRIPT}\" \"${INSTALL_DIR}/${BIN_NAME}\"\n\n")
+	b.WriteString("(cd \"${TMP_DIR}\" && printf '%s\\n' \"${MENU_SUM}\" | sha256sum -c -)\n\n")
 	b.WriteString("mkdir -p \"${DATA_DIR}\"\n")
 	b.WriteString("chmod 0700 \"${DATA_DIR}\"\n")
-	b.WriteString("printf '%s\\n' \"${MASTER_URL}\" > \"${DATA_DIR}/master_url\"\n")
-	b.WriteString("printf '%s\\n' \"${TARGET_VERSION}\" > \"${DATA_DIR}/master_version\"\n\n")
+	b.WriteString("if [[ -f \"${LEGACY_DATA_DIR}/agent.json\" && ! -f \"${DATA_DIR}/agent.json\" ]]; then\n")
+	b.WriteString("  echo \"Note: legacy credentials found in ${LEGACY_DATA_DIR}; new credentials will be written to ${DATA_DIR} and the legacy directory is left untouched.\"\n")
+	b.WriteString("fi\n\n")
 	b.WriteString("PUBLIC_HOST=\"$(curl -4 -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')\"\n")
 	b.WriteString("ENROLL_ARGS=()\n")
-	if caPEM != "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(masterURL)), "https://") {
+	isHTTPS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(masterURL)), "https://")
+	if caPEM != "" && isHTTPS {
 		b.WriteString("cat > \"${TMP_DIR}/master-ca.crt\" <<'MIXGATE_CA_EOF'\n")
 		b.WriteString(strings.TrimSpace(caPEM) + "\n")
 		b.WriteString("MIXGATE_CA_EOF\n")
 		b.WriteString("chmod 0600 \"${TMP_DIR}/master-ca.crt\"\n")
-		b.WriteString("curl -fsSL --cacert \"${TMP_DIR}/master-ca.crt\" --max-time 5 \"${MASTER_URL}/api/version\" >/dev/null\n")
-		b.WriteString("ENROLL_ARGS+=(--ca-cert \"${TMP_DIR}/master-ca.crt\")\n\n")
+		b.WriteString("ENROLL_ARGS+=(--ca-cert \"${TMP_DIR}/master-ca.crt\")\n")
 	}
-	b.WriteString("\"${INSTALL_DIR}/${BIN_NAME}-bin\" enroll --master \"${MASTER_URL}\" --token \"${ENROLL_TOKEN}\" --data-dir \"${DATA_DIR}\" --host \"${PUBLIC_HOST}\" \"${ENROLL_ARGS[@]}\"\n\n")
+	if plan.caPin != "" {
+		b.WriteString("ENROLL_ARGS+=(--ca-pin \"${CA_PIN}\")\n")
+	}
+	if isHTTPS {
+		b.WriteString("probe_master() {\n")
+		if plan.curlPin != "" {
+			b.WriteString("  curl -fsSL --pinnedpubkey \"${CURL_PIN}\" --max-time 5 \"${MASTER_URL}/api/version\" >/dev/null\n")
+		} else if plan.viaControl && caPEM != "" {
+			b.WriteString("  curl -fsSL --cacert \"${TMP_DIR}/master-ca.crt\" --max-time 5 \"${MASTER_URL}/api/version\" >/dev/null\n")
+		} else if caPEM != "" {
+			b.WriteString("  curl -fsSL --max-time 5 \"${MASTER_URL}/api/version\" >/dev/null 2>&1 || curl -fsSL --cacert \"${TMP_DIR}/master-ca.crt\" --max-time 5 \"${MASTER_URL}/api/version\" >/dev/null\n")
+		} else {
+			b.WriteString("  curl -fsSL --max-time 5 \"${MASTER_URL}/api/version\" >/dev/null\n")
+		}
+		b.WriteString("}\n")
+		b.WriteString("if ! probe_master; then\n")
+		b.WriteString("  echo \"Error: cannot reach a TLS-verified enrollment endpoint at ${MASTER_URL}. Nothing was installed. Check that the master HTTPS/control port is open in the firewall, then request a fresh enrollment command and retry.\" >&2\n")
+		b.WriteString("  exit 1\n")
+		b.WriteString("fi\n\n")
+	}
+	b.WriteString("if ! \"${TMP_DIR}/${BIN_NAME}-bin\" enroll --master \"${MASTER_URL}\" --token \"${ENROLL_TOKEN}\" --data-dir \"${DATA_DIR}\" --host \"${PUBLIC_HOST}\" \"${ENROLL_ARGS[@]}\"; then\n")
+	b.WriteString("  echo \"Error: enrollment failed; no binary, menu script, or service was installed, so there is no half-installed agent to clean up. Fix the error above, request a fresh enrollment command (tokens are single-use), and re-run it.\" >&2\n")
+	b.WriteString("  exit 1\n")
+	b.WriteString("fi\n")
+	b.WriteString("if [[ ! -s \"${DATA_DIR}/agent.json\" ]]; then\n")
+	b.WriteString("  echo \"Error: enrollment reported success but ${DATA_DIR}/agent.json is missing; nothing was installed. Request a fresh enrollment command and re-run it.\" >&2\n")
+	b.WriteString("  exit 1\n")
+	b.WriteString("fi\n\n")
+	b.WriteString("install -m 0755 \"${TMP_DIR}/${BIN_NAME}-bin\" \"${INSTALL_DIR}/${BIN_NAME}-bin\"\n")
+	b.WriteString("install -m 0755 \"${TMP_DIR}/${MENU_SCRIPT}\" \"${INSTALL_DIR}/${BIN_NAME}\"\n")
+	b.WriteString("printf '%s\\n' \"${MASTER_URL}\" > \"${DATA_DIR}/master_url\"\n")
+	b.WriteString("printf '%s\\n' \"${TARGET_VERSION}\" > \"${DATA_DIR}/master_version\"\n\n")
 	b.WriteString("cat > \"/etc/systemd/system/${SERVICE_NAME}.service\" <<EOF\n")
 	b.WriteString("[Unit]\n")
 	b.WriteString(fmt.Sprintf("Description=MixGate %s Agent\n", serviceName))
@@ -230,7 +413,10 @@ func renderAgentBootstrapScript(role, masterURL, token, ver, caPEM string) strin
 	b.WriteString("WantedBy=multi-user.target\n")
 	b.WriteString("EOF\n\n")
 	b.WriteString("systemctl daemon-reload\n")
-	b.WriteString("systemctl enable --now \"${SERVICE_NAME}.service\"\n")
+	b.WriteString("if ! systemctl enable --now \"${SERVICE_NAME}.service\"; then\n")
+	b.WriteString("  echo \"Error: enrollment succeeded and credentials are in ${DATA_DIR}, but the ${SERVICE_NAME} service failed to start. Run 'systemctl status ${SERVICE_NAME}' and 'journalctl -u ${SERVICE_NAME} -n 50', fix the cause, then 'systemctl enable --now ${SERVICE_NAME}'. Do not re-run this bootstrap command; its token was already consumed.\" >&2\n")
+	b.WriteString("  exit 1\n")
+	b.WriteString("fi\n")
 	b.WriteString("echo \"${BIN_NAME} enrolled and started successfully. Run '${BIN_NAME}' for the management menu.\"\n")
 	return b.String()
 }

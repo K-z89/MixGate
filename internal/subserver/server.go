@@ -236,11 +236,15 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) Start() error {
+	ln, err := net.Listen("tcp", s.httpServer.Addr)
+	if err != nil {
+		return err
+	}
+	return s.StartWithListener(ln)
+}
+
+func (s *Server) StartWithListener(ln net.Listener) error {
 	if s.tlsConfig != nil {
-		ln, err := net.Listen("tcp", s.httpServer.Addr)
-		if err != nil {
-			return err
-		}
 		canonicalSub := ""
 		allowed := make([]string, 0, 4)
 		if s.store != nil {
@@ -271,7 +275,7 @@ func (s *Server) Start() error {
 			AllowedHosts:  allowed,
 		}))
 	}
-	return s.httpServer.ListenAndServe()
+	return s.httpServer.Serve(ln)
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {

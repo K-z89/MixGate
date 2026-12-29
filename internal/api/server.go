@@ -459,6 +459,17 @@ func (s *Server) Handler() http.Handler {
 	)
 }
 
+func (s *Server) EnrollHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/version", s.handleVersion)
+	mux.HandleFunc("POST /api/enroll", s.enrollRateLimit(s.handleEnrollAgent))
+	mux.HandleFunc("GET /api/bootstrap/node/{token}", s.enrollRateLimit(s.handleBootstrapNode))
+	mux.HandleFunc("GET /api/bootstrap/mixel/{token}", s.enrollRateLimit(s.handleBootstrapMixel))
+	return maxBodyLimitMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mux.ServeHTTP(w, markControlPlaneRequest(r))
+	}))
+}
+
 type enrollStatusWriter struct {
 	http.ResponseWriter
 	status int
