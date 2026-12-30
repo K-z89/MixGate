@@ -117,6 +117,28 @@ func ControlCloseReason(err error) string {
 	return err.Error()
 }
 
+func ReconnectDelay(current, base, maxBackoff, connectedFor time.Duration, connected bool) time.Duration {
+	if base <= 0 {
+		base = 2 * time.Second
+	}
+	if maxBackoff <= 0 {
+		maxBackoff = 10 * time.Second
+	}
+	if base > maxBackoff {
+		base = maxBackoff
+	}
+	if connected && connectedFor >= 30*time.Second {
+		return base
+	}
+	if current < base {
+		return base
+	}
+	if current > maxBackoff {
+		return maxBackoff
+	}
+	return current
+}
+
 func NextReconnectBackoff(current, maxBackoff time.Duration) time.Duration {
 	if maxBackoff <= 0 {
 		maxBackoff = 10 * time.Second
@@ -191,8 +213,10 @@ type Hub struct {
 	onTrafficDelta func(ctx context.Context, clientID int64, clientName string, deltaBytes int64)
 	upgrader       websocket.Upgrader
 
-	mu    sync.RWMutex
-	conns map[int64]*agentConn
+	mu          sync.RWMutex
+	conns       map[int64]*agentConn
+	syncBuildMu sync.Mutex
+	statusMu    sync.Mutex
 
 	metricsMu        sync.RWMutex
 	nodeMetrics      map[int64]nodeLiveMetric
@@ -1121,7 +1145,7 @@ func (h *Hub) PushSyncTunnels(ctx context.Context, nodeID int64) error {
 	c, ok := h.conns[nodeID]
 	h.mu.RUnlock()
 	if !ok || c == nil {
-		return nil
+		return fmt.Errorf("node %d is not connected; tunnel sync will be pushed on reconnect", nodeID)
 	}
 
 	payload, err := h.BuildSyncTunnels(ctx, nodeID)
@@ -1140,6 +1164,8 @@ func (h *Hub) PushSyncTunnels(ctx context.Context, nodeID int64) error {
 }
 
 func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsPayload, error) {
+	h.syncBuildMu.Lock()
+	defer h.syncBuildMu.Unlock()
 	tunnels, err := h.store.ListTunnels(ctx, nodeID)
 	if err != nil {
 		return nil, err
@@ -1181,12 +1207,16 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 		tlsFingerprint := strings.ToLower(strings.TrimSpace(t.Config.TLSCertFingerprint))
 		if strings.TrimSpace(t.Config.TLSCertPath) == "" {
 			if t.Config.TLSCertPEM == "" || t.Config.TLSKeyPEM == "" || tlsFingerprint == "" {
-				if cPEM, kPEM, fp, gErr := pki.GenerateSelfSignedTunnelCert(t.Config.SNI); gErr == nil {
-					t.Config.TLSCertPEM = cPEM
-					t.Config.TLSKeyPEM = kPEM
-					t.Config.TLSCertFingerprint = fp
-					tlsFingerprint = fp
-					_, _ = h.store.UpdateTunnel(ctx, &t)
+				cPEM, kPEM, fp, gErr := pki.GenerateSelfSignedTunnelCert(t.Config.SNI)
+				if gErr != nil {
+					return nil, fmt.Errorf("generate tunnel %d tls cert: %w", t.ID, gErr)
+				}
+				t.Config.TLSCertPEM = cPEM
+				t.Config.TLSKeyPEM = kPEM
+				t.Config.TLSCertFingerprint = fp
+				tlsFingerprint = fp
+				if _, uErr := h.store.UpdateTunnel(ctx, &t); uErr != nil {
+					return nil, fmt.Errorf("persist tunnel %d tls cert: %w", t.ID, uErr)
 				}
 			}
 			if role == "iran" {
@@ -1476,14 +1506,14 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		if !wasActive {
 			return
 		}
-		_ = h.store.SetNodeStatus(context.Background(), node.ID, "offline")
-		h.mu.RLock()
-		_, reconnected := h.conns[node.ID]
-		h.mu.RUnlock()
-		if reconnected {
+		h.statusMu.Lock()
+		if h.IsNodeConnected(node.ID) {
 			_ = h.store.SetNodeStatus(context.Background(), node.ID, "online")
+			h.statusMu.Unlock()
 			return
 		}
+		_ = h.store.MarkNodeOffline(context.Background(), node.ID)
+		h.statusMu.Unlock()
 		if h.events != nil {
 			h.events.Publish(events.Event{
 				Type:    events.NodeOffline,
@@ -1510,7 +1540,9 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	wasOffline := node.Status != "online"
+	h.statusMu.Lock()
 	_ = h.store.SetNodeStatus(context.Background(), node.ID, "online")
+	h.statusMu.Unlock()
 	if wasOffline && h.events != nil {
 		h.events.Publish(events.Event{
 			Type:    events.NodeOnline,
@@ -2440,7 +2472,6 @@ func (h *Hub) sweepStaleNodes() {
 	if len(stale) == 0 {
 		return
 	}
-	_, _ = h.store.MarkStaleNodesOffline(ctx, h.staleTimeout)
 	now := time.Now()
 	for _, n := range stale {
 		h.mu.RLock()
@@ -2453,13 +2484,27 @@ func (h *Hub) sweepStaleNodes() {
 			heartbeatRecent := !lastSeen.IsZero() && now.Sub(lastSeen) <= h.staleTimeout
 			connectionRecent := !ac.connectedAt.IsZero() && now.Sub(ac.connectedAt) <= h.staleTimeout
 			if heartbeatRecent || connectionRecent {
-				_ = h.store.SetNodeStatus(ctx, n.ID, "online")
 				continue
 			}
 			log.Printf("agent hub node %d heartbeat silent past %s on live control connection, closing it to force reconnect", n.ID, h.staleTimeout)
+			h.statusMu.Lock()
+			h.mu.RLock()
+			cur, stillConnected := h.conns[n.ID]
+			h.mu.RUnlock()
+			if stillConnected && cur == ac {
+				_ = h.store.MarkNodeOffline(ctx, n.ID)
+			}
+			h.statusMu.Unlock()
 			ac.close()
 			continue
 		}
+		h.statusMu.Lock()
+		if h.IsNodeConnected(n.ID) {
+			h.statusMu.Unlock()
+			continue
+		}
+		_ = h.store.MarkNodeOffline(ctx, n.ID)
+		h.statusMu.Unlock()
 		if h.events != nil {
 			h.events.Publish(events.Event{
 				Type:    events.NodeOffline,

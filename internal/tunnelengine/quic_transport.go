@@ -114,8 +114,8 @@ func (r *quicReverseRunner) quicConfig() *quic.Config {
 		hb = 5 * time.Second
 	}
 	return &quic.Config{
-		KeepAlivePeriod: hb,
-		MaxIdleTimeout:  hb * 4,
+		KeepAlivePeriod:    hb,
+		MaxIdleTimeout:     hb * 4,
 		MaxIncomingStreams: 4096,
 	}
 }
@@ -436,15 +436,23 @@ func (r *quicReverseRunner) startForeignClient() error {
 
 func (r *quicReverseRunner) maintainForeignQUIC(target string) {
 	backoff := 200 * time.Millisecond
-	tlsCfg, tlsErr := BuildTunnelClientTLSConfig(r.cfg, []string{quicALPN})
-	if tlsErr != nil {
-		r.stats.setError(FormatDialError("udp_quic", target, tlsErr))
-		return
+	growBackoff := func() {
+		if backoff < 6*time.Second {
+			backoff *= 2
+		}
 	}
-
 	for {
 		if r.ctx.Err() != nil {
 			return
+		}
+		tlsCfg, tlsErr := BuildTunnelClientTLSConfig(r.cfg, []string{quicALPN})
+		if tlsErr != nil {
+			r.stats.setError(FormatDialError("udp_quic", target, tlsErr))
+			if !sleepCtx(r.ctx, backoff) {
+				return
+			}
+			growBackoff()
+			continue
 		}
 		dialCtx, cancel := context.WithTimeout(r.ctx, 8*time.Second)
 		qc, err := quic.DialAddr(dialCtx, target, tlsCfg, r.quicConfig())
@@ -454,9 +462,7 @@ func (r *quicReverseRunner) maintainForeignQUIC(target string) {
 			if !sleepCtx(r.ctx, backoff) {
 				return
 			}
-			if backoff < 6*time.Second {
-				backoff *= 2
-			}
+			growBackoff()
 			continue
 		}
 
@@ -469,6 +475,7 @@ func (r *quicReverseRunner) maintainForeignQUIC(target string) {
 			if !sleepCtx(r.ctx, backoff) {
 				return
 			}
+			growBackoff()
 			continue
 		}
 		authNC := &quicStreamNetConn{stream: authStream, local: qc.LocalAddr(), remote: qc.RemoteAddr()}
@@ -479,6 +486,7 @@ func (r *quicReverseRunner) maintainForeignQUIC(target string) {
 			if !sleepCtx(r.ctx, backoff) {
 				return
 			}
+			growBackoff()
 			continue
 		}
 		_ = authStream.Close()
@@ -500,6 +508,13 @@ func (r *quicReverseRunner) maintainForeignQUIC(target string) {
 		}
 		r.stats.activeConns.Add(-1)
 		_ = qc.CloseWithError(0, "reconnect")
+		if r.ctx.Err() != nil {
+			return
+		}
+		if !sleepCtx(r.ctx, backoff) {
+			return
+		}
+		growBackoff()
 	}
 }
 

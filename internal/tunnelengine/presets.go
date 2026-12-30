@@ -217,6 +217,8 @@ func FormatDialError(proto, target string, err error) string {
 	msg := err.Error()
 	lower := strings.ToLower(msg)
 	switch {
+	case strings.Contains(lower, "no recent network activity") || strings.Contains(lower, "handshake timeout"):
+		return fmt.Sprintf("dial %s %s: no response from Iran carrier (check UDP transport port is open on Iran firewall and the mixel agent is listening)", proto, target)
 	case strings.Contains(lower, "i/o timeout") || strings.Contains(lower, "deadline exceeded"):
 		return fmt.Sprintf("dial %s %s: i/o timeout (check Iran firewall on transport port)", proto, target)
 	case strings.Contains(lower, "connection refused"):

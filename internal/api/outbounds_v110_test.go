@@ -27,6 +27,9 @@ func TestValidateNewOutboundProtocols(t *testing.T) {
 		{"shadowsocks", `{"address":"ss.example.com","port":8388,"method":"AES-256-GCM","password":"secret"}`, `"method":"aes-256-gcm"`},
 		{"tor", `{}`, `"provider":"tor"`},
 		{"tor", `{"socksPort":19999}`, `"socksPort":19999`},
+		{"tor", `{"exitCountry":"nl"}`, `"exitCountry":"NL"`},
+		{"tor", `{"exitCountry":"DE","socksPort":19999}`, `"exitCountry":"DE"`},
+		{"tor", `{"exitCountry":""}`, `"provider":"tor"`},
 	}
 	for _, tc := range valid {
 		normalized, err := validateAndNormalizeOutboundSettings(tc.protocol, json.RawMessage(tc.settings))
@@ -51,6 +54,13 @@ func TestValidateNewOutboundProtocols(t *testing.T) {
 		{"shadowsocks", `{"address":"ss.example.com","port":8388,"method":"aes-256-gcm"}`},
 		{"tor", `{"socksPort":80}`},
 		{"tor", `{"provider":"other"}`},
+		{"tor", `{"exitCountry":"XX"}`},
+		{"tor", `{"exitCountry":"UK"}`},
+		{"tor", `{"exitCountry":"NLD"}`},
+		{"tor", `{"exitCountry":"{nl}"}`},
+		{"tor", `{"exitCountry":"nl,de"}`},
+		{"tor", `{"exitCountry":"nl\nStrictNodes 0"}`},
+		{"tor", `{"exitCountry":123}`},
 	}
 	for _, tc := range invalid {
 		if _, err := validateAndNormalizeOutboundSettings(tc.protocol, json.RawMessage(tc.settings)); err == nil {
@@ -236,5 +246,24 @@ func TestCreateTorAndFreedomOutboundsViaAPI(t *testing.T) {
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("create %s outbound: %d %s", tc.protocol, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestValidateTorExitCountryAnyCountryOmitsField(t *testing.T) {
+	for _, settings := range []string{`{}`, `{"exitCountry":""}`, `{"exitCountry":"  "}`} {
+		normalized, err := validateAndNormalizeOutboundSettings("tor", json.RawMessage(settings))
+		if err != nil {
+			t.Fatalf("%s: %v", settings, err)
+		}
+		if strings.Contains(normalized, "exitCountry") {
+			t.Fatalf("any-country settings must omit exitCountry: %s", normalized)
+		}
+	}
+	normalized, err := validateAndNormalizeOutboundSettings("tor", json.RawMessage(`{"exitCountry":" jp "}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(normalized, `"exitCountry":"JP"`) {
+		t.Fatalf("exitCountry must persist normalized: %s", normalized)
 	}
 }

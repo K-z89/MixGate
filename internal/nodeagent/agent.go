@@ -395,14 +395,13 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		var connected bool
 		var err error
+		connectStarted := time.Now()
 		if a.connectFn != nil {
 			connected, err = a.connectFn(ctx)
 		} else {
 			connected, err = a.connectAndServe(ctx)
 		}
-		if connected {
-			backoff = base
-		}
+		backoff = agenthub.ReconnectDelay(backoff, base, maxBackoff, time.Since(connectStarted), connected)
 		if err != nil && ctx.Err() == nil {
 			log.Printf("node_mix control connection closed: %s (reconnecting in %s; running tunnels and WireGuard interfaces left untouched)", agenthub.ControlCloseReason(err), backoff)
 		}
