@@ -21,44 +21,44 @@ import (
 )
 
 type tunnelPayload struct {
-	Name              string     `json:"name"`
-	IranNodeID        flexInt64  `json:"iran_node_id"`
-	ForeignNodeID     flexInt64  `json:"foreign_node_id"`
-	InboundID         *flexInt64 `json:"inbound_id"`
-	Engine            string     `json:"engine"`
-	Mode              string     `json:"mode"`
-	Protocol          string     `json:"protocol"`
-	CarryTCP          *bool      `json:"carry_tcp"`
-	CarryUDP          *bool      `json:"carry_udp"`
-	Preset            string     `json:"preset"`
-	ListenPort        int        `json:"listen_port"`
-	TargetHost        string     `json:"target_host"`
-	TargetPort        int        `json:"target_port"`
-	TransportPort     int        `json:"transport_port"`
-	MTU               int        `json:"mtu"`
-	KeepaliveSec      int        `json:"keepalive_sec"`
-	HeartbeatSec      int        `json:"heartbeat_sec"`
-	MuxConns          int        `json:"mux_conns"`
-	ConnectionPool    int        `json:"connection_pool"`
-	ChannelSize       int        `json:"channel_size"`
-	NoDelay           *bool      `json:"nodelay"`
-	ObfsTLS           *bool      `json:"obfs_tls"`
-	WSPath            string     `json:"ws_path"`
-	TrafficLimitBytes *int64     `json:"traffic_limit_bytes"`
-	FallbackMode      string     `json:"fallback_mode"`
-	NoisePrivateKey   string     `json:"noise_private_key"`
-	NoisePublicKey    string     `json:"noise_public_key"`
-	TLSCertPath       string     `json:"tls_cert_path"`
-	TLSKeyPath        string     `json:"tls_key_path"`
-	SNI               string     `json:"sni"`
-	AggressivePool    *bool      `json:"aggressive_pool"`
-	MuxVersion        int        `json:"mux_version"`
-	MuxFrameSize      int        `json:"mux_framesize"`
-	MuxReceiveBuffer  int        `json:"mux_recievebuffer"`
-	MuxStreamBuffer   int        `json:"mux_streambuffer"`
-	MSS               int        `json:"mss"`
-	SoRcvBuf          int        `json:"so_rcvbuf"`
-	SoSndBuf          int        `json:"so_sndbuf"`
+	Name                     string     `json:"name"`
+	IranNodeID               flexInt64  `json:"iran_node_id"`
+	ForeignNodeID            flexInt64  `json:"foreign_node_id"`
+	InboundID                *flexInt64 `json:"inbound_id"`
+	Engine                   string     `json:"engine"`
+	Mode                     string     `json:"mode"`
+	Protocol                 string     `json:"protocol"`
+	CarryTCP                 *bool      `json:"carry_tcp"`
+	CarryUDP                 *bool      `json:"carry_udp"`
+	Preset                   string     `json:"preset"`
+	ListenPort               int        `json:"listen_port"`
+	TargetHost               string     `json:"target_host"`
+	TargetPort               int        `json:"target_port"`
+	TransportPort            int        `json:"transport_port"`
+	MTU                      int        `json:"mtu"`
+	KeepaliveSec             int        `json:"keepalive_sec"`
+	HeartbeatSec             int        `json:"heartbeat_sec"`
+	MuxConns                 int        `json:"mux_conns"`
+	ConnectionPool           int        `json:"connection_pool"`
+	ChannelSize              int        `json:"channel_size"`
+	NoDelay                  *bool      `json:"nodelay"`
+	ObfsTLS                  *bool      `json:"obfs_tls"`
+	WSPath                   string     `json:"ws_path"`
+	TrafficLimitBytes        *int64     `json:"traffic_limit_bytes"`
+	FallbackMode             string     `json:"fallback_mode"`
+	NoisePrivateKey          string     `json:"noise_private_key"`
+	NoisePublicKey           string     `json:"noise_public_key"`
+	TLSCertPath              string     `json:"tls_cert_path"`
+	TLSKeyPath               string     `json:"tls_key_path"`
+	SNI                      string     `json:"sni"`
+	AggressivePool           *bool      `json:"aggressive_pool"`
+	MuxVersion               int        `json:"mux_version"`
+	MuxFrameSize             int        `json:"mux_framesize"`
+	MuxReceiveBuffer         int        `json:"mux_recievebuffer"`
+	MuxStreamBuffer          int        `json:"mux_streambuffer"`
+	MSS                      int        `json:"mss"`
+	SoRcvBuf                 int        `json:"so_rcvbuf"`
+	SoSndBuf                 int        `json:"so_sndbuf"`
 	DialTimeout              int        `json:"dial_timeout"`
 	RetryInterval            int        `json:"retry_interval"`
 	SendProxyProtocol        *bool      `json:"send_proxy_protocol"`
@@ -187,11 +187,12 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.pushTunnelSync(r.Context(), saved.IranNodeID, saved.ForeignNodeID)
+	syncResult := s.pushTunnelSync(r.Context(), saved.IranNodeID, saved.ForeignNodeID)
 	normalizeLoadedTunnelConfig(saved)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"tunnel":    saved,
 		"auto_host": createdHost,
+		"sync":      syncResult,
 	})
 }
 
@@ -291,9 +292,12 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.pushTunnelSync(r.Context(), existing.IranNodeID, existing.ForeignNodeID, saved.IranNodeID, saved.ForeignNodeID)
+	syncResult := s.pushTunnelSync(r.Context(), saved.IranNodeID, saved.ForeignNodeID)
+	if existing.IranNodeID != saved.IranNodeID || existing.ForeignNodeID != saved.ForeignNodeID {
+		s.pushTunnelSync(r.Context(), existing.IranNodeID, existing.ForeignNodeID)
+	}
 	normalizeLoadedTunnelConfig(saved)
-	writeJSON(w, http.StatusOK, map[string]any{"tunnel": saved})
+	writeJSON(w, http.StatusOK, map[string]any{"tunnel": saved, "sync": syncResult})
 }
 
 func (s *Server) handleToggleTunnel(w http.ResponseWriter, r *http.Request) {
@@ -987,6 +991,15 @@ func (s *Server) validateAndBuildTunnel(
 		enabled = existing.Enabled
 	}
 
+	tlsCertPEM := ""
+	tlsKeyPEM := ""
+	tlsCertFingerprint := ""
+	if existing != nil {
+		tlsCertPEM = existing.Config.TLSCertPEM
+		tlsKeyPEM = existing.Config.TLSKeyPEM
+		tlsCertFingerprint = existing.Config.TLSCertFingerprint
+	}
+
 	tun := &models.Tunnel{
 		Name:                 name,
 		IranNodeID:           iranNodeID,
@@ -1004,33 +1017,36 @@ func (s *Server) validateAndBuildTunnel(
 		SendProxyProtocol:    sendProxy,
 		ProxyProtocolVersion: ppVer,
 		Config: models.TunnelConfig{
-			MuxConns:         muxConns,
-			ObfsTLS:          obfsTLS,
-			CarryTCP:         carryTCP,
-			CarryUDP:         carryUDP,
-			Preset:           preset,
-			ConnectionPool:   connPool,
-			ChannelSize:      chanSize,
-			NoDelay:          noDelay,
-			HeartbeatSec:     heartbeatSec,
-			WSPath:           wsPath,
-			TargetHost:       targetHost,
-			FallbackMode:     fallbackMode,
-			NoisePrivateKey:  noisePriv,
-			NoisePublicKey:   noisePub,
-			TLSCertPath:      tlsCert,
-			TLSKeyPath:       tlsKey,
-			SNI:              sni,
-			AggressivePool:   aggPool,
-			MuxVersion:       req.MuxVersion,
-			MuxFrameSize:     req.MuxFrameSize,
-			MuxReceiveBuffer: req.MuxReceiveBuffer,
-			MuxStreamBuffer:  req.MuxStreamBuffer,
-			MSS:              req.MSS,
-			SoRcvBuf:         req.SoRcvBuf,
-			SoSndBuf:         req.SoSndBuf,
-			DialTimeout:      req.DialTimeout,
-			RetryInterval:    req.RetryInterval,
+			MuxConns:           muxConns,
+			ObfsTLS:            obfsTLS,
+			CarryTCP:           carryTCP,
+			CarryUDP:           carryUDP,
+			Preset:             preset,
+			ConnectionPool:     connPool,
+			ChannelSize:        chanSize,
+			NoDelay:            noDelay,
+			HeartbeatSec:       heartbeatSec,
+			WSPath:             wsPath,
+			TargetHost:         targetHost,
+			FallbackMode:       fallbackMode,
+			NoisePrivateKey:    noisePriv,
+			NoisePublicKey:     noisePub,
+			TLSCertPath:        tlsCert,
+			TLSKeyPath:         tlsKey,
+			TLSCertPEM:         tlsCertPEM,
+			TLSKeyPEM:          tlsKeyPEM,
+			TLSCertFingerprint: tlsCertFingerprint,
+			SNI:                sni,
+			AggressivePool:     aggPool,
+			MuxVersion:         req.MuxVersion,
+			MuxFrameSize:       req.MuxFrameSize,
+			MuxReceiveBuffer:   req.MuxReceiveBuffer,
+			MuxStreamBuffer:    req.MuxStreamBuffer,
+			MSS:                req.MSS,
+			SoRcvBuf:           req.SoRcvBuf,
+			SoSndBuf:           req.SoSndBuf,
+			DialTimeout:        req.DialTimeout,
+			RetryInterval:      req.RetryInterval,
 		},
 		Enabled: enabled,
 		Status:  "pending",
@@ -1072,16 +1088,24 @@ func (s *Server) pickFreeTransportPort(ctx context.Context, iranNodeID, foreignN
 	return 0, errors.New("no free transport port found")
 }
 
-func (s *Server) pushTunnelSync(ctx context.Context, nodeIDs ...int64) {
-	if s.hub == nil {
-		return
-	}
+func (s *Server) pushTunnelSync(ctx context.Context, nodeIDs ...int64) map[string]string {
+	result := make(map[string]string, len(nodeIDs))
 	seen := make(map[int64]bool)
 	for _, id := range nodeIDs {
 		if id <= 0 || seen[id] {
 			continue
 		}
 		seen[id] = true
-		_ = s.hub.PushSyncTunnels(ctx, id)
+		key := strconv.FormatInt(id, 10)
+		if s.hub == nil {
+			result[key] = "pending: agent hub unavailable; sync will be pushed on reconnect"
+			continue
+		}
+		if err := s.hub.PushSyncTunnels(ctx, id); err != nil {
+			result[key] = "pending: " + err.Error()
+		} else {
+			result[key] = "sent"
+		}
 	}
+	return result
 }

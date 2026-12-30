@@ -1005,7 +1005,7 @@ export const api = {
     enabled?: boolean;
     auto_create_host?: boolean;
   }) =>
-    request<{ tunnel: TunnelItem; auto_host?: InboundHost | null }>('/api/tunnels', {
+    request<{ tunnel: TunnelItem; auto_host?: InboundHost | null; sync?: Record<string, string> }>('/api/tunnels', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -1047,7 +1047,7 @@ export const api = {
       auto_create_host?: boolean;
     },
   ) =>
-    request<{ tunnel: TunnelItem }>(`/api/tunnels/${id}`, {
+    request<{ tunnel: TunnelItem; sync?: Record<string, string> }>(`/api/tunnels/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),

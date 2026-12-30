@@ -276,6 +276,11 @@ func (s *Store) SetNodeStatus(ctx context.Context, nodeID int64, status string) 
 	return err
 }
 
+func (s *Store) MarkNodeOffline(ctx context.Context, nodeID int64) error {
+	_, err := s.exec(ctx, "UPDATE nodes SET status = 'offline', active_clients = 0 WHERE id = ?", nodeID)
+	return err
+}
+
 func (s *Store) MarkStaleNodesOffline(ctx context.Context, timeout time.Duration) (int64, error) {
 	cutoff := time.Now().UTC().Add(-timeout).Format(time.RFC3339)
 	res, err := s.exec(ctx, `

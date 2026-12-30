@@ -517,6 +517,18 @@ func extractInt64Any(vals ...any) int64 {
 	return 0
 }
 
+func udpPortBound(port int) bool {
+	if port <= 0 {
+		return false
+	}
+	ln, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: port})
+	if err != nil {
+		return true
+	}
+	_ = ln.Close()
+	return false
+}
+
 func (r *ProcessRunner) Probe(ctx context.Context, count int, timeout time.Duration) (latencyMs float64, jitterMs float64, packetLoss float64, err error) {
 	if !r.IsRunning() {
 		tail := r.getLastLog()
@@ -532,50 +544,59 @@ func (r *ProcessRunner) Probe(ctx context.Context, count int, timeout time.Durat
 		count = 3
 	}
 
-	probeTargets := make([]string, 0, 2)
-	if r.cfg.CarryTCP && r.cfg.ListenPort > 0 {
-		probeTargets = append(probeTargets, fmt.Sprintf("127.0.0.1:%d", r.cfg.ListenPort))
-	}
-	if r.cfg.TransportPort > 0 {
-		probeTargets = append(probeTargets, fmt.Sprintf("127.0.0.1:%d", r.cfg.TransportPort))
-	}
-	if len(probeTargets) == 0 && r.cfg.ListenPort > 0 {
-		probeTargets = append(probeTargets, fmt.Sprintf("127.0.0.1:%d", r.cfg.ListenPort))
-	}
-
-	samples := make([]float64, 0, count)
-	for _, target := range probeTargets {
-		for i := 0; i < count; i++ {
-			if ctx.Err() != nil {
-				break
-			}
-			start := time.Now()
-			d := &net.Dialer{Timeout: timeout}
-			c, dErr := d.DialContext(ctx, "tcp", target)
-			if dErr == nil {
-				_ = c.Close()
-				samples = append(samples, float64(time.Since(start).Microseconds())/1000.0)
-			}
-		}
-		if len(samples) > 0 {
-			break
-		}
-	}
-	if len(samples) == 0 {
-		if !r.cfg.CarryTCP || r.lastRxBytes.Load() > 0 || r.lastTxBytes.Load() > 0 || r.lastConns.Load() > 0 {
+	carryTCP := r.cfg.CarryTCP || (!r.cfg.CarryTCP && !r.cfg.CarryUDP)
+	if !carryTCP {
+		if r.lastRxBytes.Load() > 0 || r.lastTxBytes.Load() > 0 || r.lastConns.Load() > 0 {
 			if r.sink != nil {
 				r.sink.SetError("")
 			}
 			return 1.0, 0, 0, nil
 		}
-		return 0, 0, 100, fmt.Errorf("%s listening port %s unreachable", r.cfg.Engine, probeTargets[0])
+		if r.cfg.Role == "iran" && udpPortBound(r.cfg.ListenPort) {
+			if r.sink != nil {
+				r.sink.SetError("")
+			}
+			return 1.0, 0, 0, nil
+		}
+		msg := fmt.Sprintf("%s UDP forward port %d is not bound on Iran yet (waiting for kharej carrier/bind)", r.cfg.Engine, r.cfg.ListenPort)
+		if r.sink != nil {
+			r.sink.SetError(msg)
+		}
+		return 0, 0, 100, fmt.Errorf("%s", msg)
+	}
+
+	if r.cfg.ListenPort <= 0 {
+		return 0, 0, 100, fmt.Errorf("%s tunnel has no listen_port to probe", r.cfg.Engine)
+	}
+	target := fmt.Sprintf("127.0.0.1:%d", r.cfg.ListenPort)
+	samples := make([]float64, 0, count)
+	for i := 0; i < count; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		start := time.Now()
+		d := &net.Dialer{Timeout: timeout}
+		c, dErr := d.DialContext(ctx, "tcp", target)
+		if dErr == nil {
+			_ = c.Close()
+			samples = append(samples, float64(time.Since(start).Microseconds())/1000.0)
+		}
+	}
+	if len(samples) == 0 {
+		if r.lastRxBytes.Load() > 0 || r.lastTxBytes.Load() > 0 || r.lastConns.Load() > 0 {
+			if r.sink != nil {
+				r.sink.SetError("")
+			}
+			return 1.0, 0, 0, nil
+		}
+		return 0, 0, 100, fmt.Errorf("%s forward port %s unreachable (kharej carrier not bound yet or target down)", r.cfg.Engine, target)
 	}
 	if r.sink != nil {
 		r.sink.SetError("")
 	}
 	var sum float64
-	for _, s := range samples {
-		sum += s
+	for _, sample := range samples {
+		sum += sample
 	}
 	avg := sum / float64(len(samples))
 	loss := float64(count-len(samples)) / float64(count) * 100.0

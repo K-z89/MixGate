@@ -177,15 +177,18 @@ type TunnelStatus struct {
 }
 
 type managedTunnel struct {
-	cfg    agenthub.SyncTunnelItem
-	cfgKey string
-	runner tunnelRunner
-	stats  *tunnelRuntimeStats
+	cfg       agenthub.SyncTunnelItem
+	cfgKey    string
+	runner    tunnelRunner
+	stats     *tunnelRuntimeStats
+	attempts  int
+	nextRetry time.Time
 }
 
 type pendingReconcile struct {
 	items  []agenthub.SyncTunnelItem
 	onDone []func(error)
+	gen    int64
 }
 
 type Manager struct {
@@ -199,7 +202,11 @@ type Manager struct {
 	mu              sync.RWMutex
 	active          map[int64]*managedTunnel
 	failed          map[int64]*managedTunnel
+	desired         []agenthub.SyncTunnelItem
 	reservedPorts   map[int]bool
+	enginesMu       sync.Mutex
+	enginesCache    map[string]models.TunnelEngineInfo
+	enginesCachedAt time.Time
 	ctx             context.Context
 	cancel          context.CancelFunc
 	wg              sync.WaitGroup
@@ -208,6 +215,8 @@ type Manager struct {
 	pendingMu       sync.Mutex
 	pending         *pendingReconcile
 	reconcileSignal chan struct{}
+	enqueueGen      atomic.Int64
+	appliedGen      atomic.Int64
 }
 
 func NewManager(dataDir string) *Manager {
@@ -250,11 +259,13 @@ func (m *Manager) EnqueueReconcile(items []agenthub.SyncTunnelItem, onDone func(
 
 	m.ensureReconcileWorker()
 
+	gen := m.enqueueGen.Add(1)
 	m.pendingMu.Lock()
 	if m.pending == nil {
-		m.pending = &pendingReconcile{items: copied}
+		m.pending = &pendingReconcile{items: copied, gen: gen}
 	} else {
 		m.pending.items = copied
+		m.pending.gen = gen
 	}
 	if onDone != nil {
 		m.pending.onDone = append(m.pending.onDone, onDone)
@@ -293,6 +304,7 @@ func (m *Manager) ensureReconcileWorker() {
 						break
 					}
 					err := m.reconcileSafe(job.items)
+					m.appliedGen.Store(job.gen)
 					for _, cb := range job.onDone {
 						func(fn func(error)) {
 							defer func() { _ = recover() }()
@@ -395,7 +407,30 @@ func (m *Manager) resolveRelayInstallOptions(engine, targetVer, artifactPath str
 }
 
 func (m *Manager) DetectEngines() map[string]models.TunnelEngineInfo {
-	return external.DetectInstalledEngines(m.enginesDir)
+	m.enginesMu.Lock()
+	defer m.enginesMu.Unlock()
+	if m.enginesCache != nil && time.Since(m.enginesCachedAt) < 60*time.Second {
+		out := make(map[string]models.TunnelEngineInfo, len(m.enginesCache))
+		for k, v := range m.enginesCache {
+			out[k] = v
+		}
+		return out
+	}
+	detected := external.DetectInstalledEngines(m.enginesDir)
+	m.enginesCache = detected
+	m.enginesCachedAt = time.Now()
+	out := make(map[string]models.TunnelEngineInfo, len(detected))
+	for k, v := range detected {
+		out[k] = v
+	}
+	return out
+}
+
+func (m *Manager) invalidateEnginesCache() {
+	m.enginesMu.Lock()
+	m.enginesCache = nil
+	m.enginesCachedAt = time.Time{}
+	m.enginesMu.Unlock()
 }
 
 func (m *Manager) InstallEngine(ctx context.Context, engine, targetVer string) (models.TunnelEngineInfo, error) {
@@ -404,7 +439,9 @@ func (m *Manager) InstallEngine(ctx context.Context, engine, targetVer string) (
 
 func (m *Manager) InstallEngineWithRelay(ctx context.Context, engine, targetVer, masterArtifactURL string) (models.TunnelEngineInfo, error) {
 	opts := m.resolveRelayInstallOptions(engine, targetVer, masterArtifactURL, true)
-	return external.InstallEngine(ctx, m.enginesDir, engine, targetVer, opts)
+	info, err := external.InstallEngine(ctx, m.enginesDir, engine, targetVer, opts)
+	m.invalidateEnginesCache()
+	return info, err
 }
 
 func (m *Manager) SetProbeInterval(d time.Duration) {
@@ -477,14 +514,52 @@ func (m *Manager) PersistState(payload agenthub.SyncTunnelsPayload) error {
 	return os.Rename(tmp, dst)
 }
 
+func failedRetryDelay(attempts int) time.Duration {
+	delay := 10 * time.Second
+	for i := 1; i < attempts && delay < 2*time.Minute; i++ {
+		delay *= 2
+	}
+	if delay > 2*time.Minute {
+		delay = 2 * time.Minute
+	}
+	return delay
+}
+
+func (m *Manager) recordFailedTunnel(cfg agenthub.SyncTunnelItem, stats *tunnelRuntimeStats) {
+	key := tunnelConfigKey(cfg)
+	m.mu.Lock()
+	attempts := 1
+	if prev, ok := m.failed[cfg.TunnelID]; ok && prev.cfgKey == key {
+		attempts = prev.attempts + 1
+	}
+	m.failed[cfg.TunnelID] = &managedTunnel{
+		cfg:       cfg,
+		cfgKey:    key,
+		stats:     stats,
+		attempts:  attempts,
+		nextRetry: time.Now().Add(failedRetryDelay(attempts)),
+	}
+	m.mu.Unlock()
+}
+
 func (m *Manager) Reconcile(items []agenthub.SyncTunnelItem) error {
 	m.reconcileMu.Lock()
 	defer m.reconcileMu.Unlock()
 
 	desired := make(map[int64]agenthub.SyncTunnelItem, len(items))
+	desiredList := make([]agenthub.SyncTunnelItem, 0, len(items))
 	for _, item := range items {
 		if !item.Enabled {
 			continue
+		}
+		if _, dup := desired[item.TunnelID]; dup {
+			for i := range desiredList {
+				if desiredList[i].TunnelID == item.TunnelID {
+					desiredList[i] = item
+				}
+			}
+		} else {
+			desiredList = append(desiredList, item)
 		}
 		desired[item.TunnelID] = item
 	}
@@ -493,6 +568,7 @@ func (m *Manager) Reconcile(items []agenthub.SyncTunnelItem) error {
 	var toStart []agenthub.SyncTunnelItem
 
 	m.mu.Lock()
+	m.desired = desiredList
 	for id, cur := range m.active {
 		next, exists := desired[id]
 		if !exists || tunnelConfigKey(next) != cur.cfgKey {
@@ -500,13 +576,16 @@ func (m *Manager) Reconcile(items []agenthub.SyncTunnelItem) error {
 			delete(m.active, id)
 		}
 	}
-	for id := range m.failed {
-		if _, exists := desired[id]; !exists {
+	for id, cur := range m.failed {
+		next, exists := desired[id]
+		if !exists {
+			delete(m.failed, id)
+		} else if tunnelConfigKey(next) != cur.cfgKey {
 			delete(m.failed, id)
 		}
 	}
-	for id, cfg := range desired {
-		if _, exists := m.active[id]; !exists {
+	for _, cfg := range desiredList {
+		if _, exists := m.active[cfg.TunnelID]; !exists {
 			toStart = append(toStart, cfg)
 		}
 	}
@@ -516,55 +595,86 @@ func (m *Manager) Reconcile(items []agenthub.SyncTunnelItem) error {
 		stopRunnerWithTimeout(r, 5*time.Second)
 	}
 
-	var errs []string
-	for _, cfg := range toStart {
-		if m.ctx.Err() != nil {
-			break
-		}
-		id := cfg.TunnelID
-		if err := m.validateTunnelPorts(cfg); err != nil {
-			stats := newTunnelRuntimeStats()
-			stats.setHealth("down", 0, 0, 100, err.Error())
-			m.mu.Lock()
-			m.failed[id] = &managedTunnel{
-				cfg:    cfg,
-				cfgKey: tunnelConfigKey(cfg),
-				stats:  stats,
-			}
-			m.mu.Unlock()
-			errs = append(errs, fmt.Sprintf("tunnel %d (%s): %v", id, cfg.Name, err))
-			continue
-		}
-
-		stats := newTunnelRuntimeStats()
-		runner, err := m.startTunnelRunnerSafe(m.ctx, cfg, stats)
-		if err != nil {
-			stats.setHealth("down", 0, 0, 100, err.Error())
-			m.mu.Lock()
-			m.failed[id] = &managedTunnel{
-				cfg:    cfg,
-				cfgKey: tunnelConfigKey(cfg),
-				stats:  stats,
-			}
-			m.mu.Unlock()
-			errs = append(errs, fmt.Sprintf("tunnel %d (%s): %v", id, cfg.Name, err))
-			continue
-		}
-		m.mu.Lock()
-		delete(m.failed, id)
-		m.active[id] = &managedTunnel{
-			cfg:    cfg,
-			cfgKey: tunnelConfigKey(cfg),
-			runner: runner,
-			stats:  stats,
-		}
-		m.mu.Unlock()
+	type startResult struct {
+		cfg agenthub.SyncTunnelItem
+		err error
 	}
+	results := make(chan startResult, len(toStart))
+	sem := make(chan struct{}, 4)
+	var startWG sync.WaitGroup
+	for _, cfg := range toStart {
+		startWG.Add(1)
+		go func(cfg agenthub.SyncTunnelItem) {
+			defer startWG.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if m.ctx.Err() != nil {
+				results <- startResult{cfg: cfg, err: m.ctx.Err()}
+				return
+			}
+			if err := m.validateTunnelPorts(cfg); err != nil {
+				stats := newTunnelRuntimeStats()
+				stats.setHealth("down", 0, 0, 100, err.Error())
+				m.recordFailedTunnel(cfg, stats)
+				results <- startResult{cfg: cfg, err: err}
+				return
+			}
+			stats := newTunnelRuntimeStats()
+			runner, err := m.startTunnelRunnerSafe(m.ctx, cfg, stats)
+			if err != nil {
+				stats.setHealth("down", 0, 0, 100, err.Error())
+				m.recordFailedTunnel(cfg, stats)
+				results <- startResult{cfg: cfg, err: err}
+				return
+			}
+			m.mu.Lock()
+			delete(m.failed, cfg.TunnelID)
+			m.active[cfg.TunnelID] = &managedTunnel{
+				cfg:    cfg,
+				cfgKey: tunnelConfigKey(cfg),
+				runner: runner,
+				stats:  stats,
+			}
+			m.mu.Unlock()
+			m.invalidateEnginesCache()
+			results <- startResult{cfg: cfg}
+		}(cfg)
+	}
+	startWG.Wait()
+	close(results)
 
+	var errs []string
+	for res := range results {
+		if res.err != nil && m.ctx.Err() == nil {
+			errs = append(errs, fmt.Sprintf("tunnel %d (%s): %v", res.cfg.TunnelID, res.cfg.Name, res.err))
+		}
+	}
+	sort.Strings(errs)
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+func (m *Manager) retryDueFailedTunnels() {
+	if m.ctx.Err() != nil {
+		return
+	}
+	now := time.Now()
+	m.mu.RLock()
+	due := false
+	for _, mt := range m.failed {
+		if !mt.nextRetry.After(now) {
+			due = true
+			break
+		}
+	}
+	desired := make([]agenthub.SyncTunnelItem, len(m.desired))
+	copy(desired, m.desired)
+	m.mu.RUnlock()
+	if due && len(desired) > 0 && m.enqueueGen.Load() == m.appliedGen.Load() {
+		m.EnqueueReconcile(desired, nil)
+	}
 }
 
 func (m *Manager) validateTunnelPorts(cfg agenthub.SyncTunnelItem) error {
@@ -588,6 +698,7 @@ func (m *Manager) startTunnelRunnerSafe(ctx context.Context, cfg agenthub.SyncTu
 }
 
 func (m *Manager) ProbeNow(ctx context.Context) {
+	m.retryDueFailedTunnels()
 	m.mu.RLock()
 	list := make([]*managedTunnel, 0, len(m.active))
 	for _, mt := range m.active {
@@ -624,12 +735,29 @@ func (m *Manager) ProbeNow(ctx context.Context) {
 func (m *Manager) TestTunnel(ctx context.Context, tunnelID int64, timeout time.Duration) LinkTestResult {
 	m.mu.RLock()
 	mt, ok := m.active[tunnelID]
+	failedMT, failed := m.failed[tunnelID]
 	m.mu.RUnlock()
 	if !ok || mt == nil {
+		if failed && failedMT != nil {
+			snap := failedMT.stats.snapshot(failedMT.cfg)
+			reason := snap.LastError
+			if reason == "" {
+				reason = "unknown start error"
+			}
+			msg := fmt.Sprintf("tunnel failed to start on this relay: %s", reason)
+			return LinkTestResult{
+				Reachable:     false,
+				PacketLoss:    100,
+				Error:         msg,
+				Detail:        msg + " (automatic retry with backoff is scheduled; check engine install and port availability)",
+				RequiredPorts: RequiredIranPorts(failedMT.cfg),
+			}
+		}
 		return LinkTestResult{
 			Reachable:  false,
 			PacketLoss: 100,
-			Error:      "tunnel is not active on this relay",
+			Error:      "tunnel is not active on this relay (no applied sync for this tunnel yet; check agent connection and sync ack)",
+			Detail:     "tunnel is not active on this relay (no applied sync for this tunnel yet; check agent connection and sync ack)",
 		}
 	}
 	res := mt.runner.TestLink(ctx, timeout)
@@ -677,12 +805,12 @@ func (m *Manager) CollectTelemetry() []agenthub.TunnelTelemetryItem {
 	for _, mt := range m.failed {
 		snap := mt.stats.snapshot(mt.cfg)
 		out = append(out, agenthub.TunnelTelemetryItem{
-			TunnelID:    snap.TunnelID,
-			Role:        mt.cfg.Role,
-			Status:      "down",
-			PacketLoss:  100,
-			LastError:   snap.LastError,
-			Diagnostic:  snap.Diagnostic,
+			TunnelID:   snap.TunnelID,
+			Role:       mt.cfg.Role,
+			Status:     "down",
+			PacketLoss: 100,
+			LastError:  snap.LastError,
+			Diagnostic: snap.Diagnostic,
 		})
 	}
 	return out

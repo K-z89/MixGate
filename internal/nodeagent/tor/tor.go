@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"mixgate/internal/agenthub"
+	"mixgate/internal/torexit"
 )
 
 const MissingBinaryError = "tor binary not installed on node; install tor package (for example: apt install tor) and retry"
@@ -29,16 +30,17 @@ type Status struct {
 }
 
 type instance struct {
-	port       int
-	refs       map[int64]bool
-	cancel     context.CancelFunc
-	cmd        *exec.Cmd
-	done       chan error
-	stderr     *boundedBuffer
-	stopping   bool
-	exited     bool
-	configPath string
-	dataDir    string
+	port        int
+	exitCountry string
+	refs        map[int64]bool
+	cancel      context.CancelFunc
+	cmd         *exec.Cmd
+	done        chan error
+	stderr      *boundedBuffer
+	stopping    bool
+	exited      bool
+	configPath  string
+	dataDir     string
 }
 
 type boundedBuffer struct {
@@ -70,7 +72,7 @@ type Manager struct {
 	commandFactory func(ctx context.Context, name string, args ...string) *exec.Cmd
 	waitTimeout    time.Duration
 	procs          map[int64]*instance
-	synced         map[int64]int
+	synced         map[int64]desiredInstance
 	lastError      string
 	missingBinary  bool
 }
@@ -85,7 +87,7 @@ func NewManager(dataDir string) *Manager {
 	}
 }
 
-func buildTorConfig(port int, dataDir string) string {
+func buildTorConfig(port int, dataDir string, exitCountry string) string {
 	lines := []string{
 		"SocksPort 127.0.0.1:" + strconv.Itoa(port),
 		"DataDirectory " + dataDir,
@@ -94,36 +96,67 @@ func buildTorConfig(port int, dataDir string) string {
 		"SafeLogging 1",
 		"Log notice stderr",
 	}
+	if code, ok := torexit.Normalize(exitCountry); ok && code != "" {
+		lines = append(lines, "ExitNodes {"+strings.ToLower(code)+"}", "StrictNodes 1")
+	}
 	return strings.Join(lines, "\n") + "\n"
 }
 
-func torSettingsPort(settings json.RawMessage) int {
-	var cfg struct {
-		SocksPort int `json:"socksPort"`
-	}
-	if len(settings) > 0 {
-		_ = json.Unmarshal(settings, &cfg)
-	}
-	return cfg.SocksPort
+type desiredInstance struct {
+	port        int
+	exitCountry string
 }
 
-func desiredPorts(outbounds []agenthub.SyncOutbound) map[int64]int {
-	desired := make(map[int64]int)
+func desiredForOutbound(ob agenthub.SyncOutbound) (desiredInstance, error) {
+	var cfg struct {
+		SocksPort   int    `json:"socksPort"`
+		ExitCountry string `json:"exitCountry"`
+	}
+	if len(ob.Settings) > 0 {
+		if err := json.Unmarshal(ob.Settings, &cfg); err != nil {
+			return desiredInstance{}, fmt.Errorf("tor outbound %d: invalid tor settings", ob.OutboundID)
+		}
+	}
+	code, ok := torexit.Normalize(cfg.ExitCountry)
+	if !ok {
+		return desiredInstance{}, fmt.Errorf("tor outbound %d: invalid tor exitCountry", ob.OutboundID)
+	}
+	return desiredInstance{
+		port:        agenthub.TorSocksPort(ob.OutboundID, cfg.SocksPort),
+		exitCountry: code,
+	}, nil
+}
+
+func desiredInstances(outbounds []agenthub.SyncOutbound) (map[int64]desiredInstance, []string) {
+	desired := make(map[int64]desiredInstance)
+	var errs []string
 	for _, ob := range outbounds {
 		if !ob.Enabled || !strings.EqualFold(strings.TrimSpace(ob.Protocol), "tor") {
 			continue
 		}
-		desired[ob.OutboundID] = agenthub.TorSocksPort(ob.OutboundID, torSettingsPort(ob.Settings))
+		want, err := desiredForOutbound(ob)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		desired[ob.OutboundID] = want
 	}
-	return desired
+	return desired, errs
 }
 
 func (m *Manager) Reconcile(outbounds []agenthub.SyncOutbound) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	desired := desiredPorts(outbounds)
+	desired, errs := desiredInstances(outbounds)
 	m.synced = desired
-	return m.reconcileLocked(desired, true)
+	if err := m.reconcileLocked(desired, true); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if len(errs) > 0 {
+		m.lastError = strings.Join(errs, "; ")
+		return errors.New(m.lastError)
+	}
+	return nil
 }
 
 func (m *Manager) ReleaseEphemeral(outboundID int64) {
@@ -143,26 +176,29 @@ func (m *Manager) EnsureOutbound(ob agenthub.SyncOutbound) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	desired := map[int64]int{
-		ob.OutboundID: agenthub.TorSocksPort(ob.OutboundID, torSettingsPort(ob.Settings)),
+	want, err := desiredForOutbound(ob)
+	if err != nil {
+		m.lastError = err.Error()
+		return err
 	}
+	desired := map[int64]desiredInstance{ob.OutboundID: want}
 	return m.reconcileLocked(desired, false)
 }
 
-func (m *Manager) reconcileLocked(desired map[int64]int, prune bool) error {
+func (m *Manager) reconcileLocked(desired map[int64]desiredInstance, prune bool) error {
 	if m.procs == nil {
 		m.procs = make(map[int64]*instance)
 	}
 	if prune {
 		for id, inst := range m.procs {
-			port, ok := desired[id]
-			if !ok || port != inst.port {
+			want, ok := desired[id]
+			if !ok || want.port != inst.port || want.exitCountry != inst.exitCountry {
 				m.detachLocked(id)
 			}
 		}
 	} else {
-		for id, port := range desired {
-			if inst, ok := m.procs[id]; ok && inst.port != port {
+		for id, want := range desired {
+			if inst, ok := m.procs[id]; ok && (inst.port != want.port || inst.exitCountry != want.exitCountry) {
 				m.detachLocked(id)
 			}
 		}
@@ -205,16 +241,20 @@ func (m *Manager) reconcileLocked(desired map[int64]int, prune bool) error {
 
 	var errs []string
 	for _, id := range ids {
-		port := desired[id]
-		if inst, ok := m.procs[id]; ok && !inst.exited && inst.port == port {
+		want := desired[id]
+		if inst, ok := m.procs[id]; ok && !inst.exited && inst.port == want.port && inst.exitCountry == want.exitCountry {
 			continue
 		}
-		if existing := m.instanceForPortLocked(port); existing != nil && !existing.exited {
+		if existing := m.instanceForPortLocked(want.port); existing != nil && !existing.exited {
+			if existing.exitCountry != want.exitCountry {
+				errs = append(errs, fmt.Sprintf("tor outbound %d: socks port %d is already used by a tor outbound with a different exit country", id, want.port))
+				continue
+			}
 			existing.refs[id] = true
 			m.procs[id] = existing
 			continue
 		}
-		inst, err := m.startLocked(binaryPath, id, port)
+		inst, err := m.startLocked(binaryPath, id, want)
 		if err != nil {
 			errs = append(errs, err.Error())
 			continue
@@ -239,14 +279,14 @@ func (m *Manager) instanceForPortLocked(port int) *instance {
 	return nil
 }
 
-func (m *Manager) startLocked(binaryPath string, outboundID int64, port int) (*instance, error) {
+func (m *Manager) startLocked(binaryPath string, outboundID int64, want desiredInstance) (*instance, error) {
 	baseDir := filepath.Join(m.dataDir, "tor", strconv.FormatInt(outboundID, 10))
 	dataDir := filepath.Join(baseDir, "data")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("tor outbound %d: create data directory: %w", outboundID, err)
 	}
 	configPath := filepath.Join(baseDir, "torrc")
-	if err := os.WriteFile(configPath, []byte(buildTorConfig(port, dataDir)), 0o600); err != nil {
+	if err := os.WriteFile(configPath, []byte(buildTorConfig(want.port, dataDir, want.exitCountry)), 0o600); err != nil {
 		return nil, fmt.Errorf("tor outbound %d: write config: %w", outboundID, err)
 	}
 	_ = os.Chmod(configPath, 0o600)
@@ -269,14 +309,15 @@ func (m *Manager) startLocked(binaryPath string, outboundID int64, port int) (*i
 		return nil, fmt.Errorf("tor outbound %d: start tor: %w", outboundID, err)
 	}
 	inst := &instance{
-		port:       port,
-		refs:       map[int64]bool{outboundID: true},
-		cancel:     cancel,
-		cmd:        cmd,
-		done:       make(chan error, 1),
-		stderr:     stderr,
-		configPath: configPath,
-		dataDir:    dataDir,
+		port:        want.port,
+		exitCountry: want.exitCountry,
+		refs:        map[int64]bool{outboundID: true},
+		cancel:      cancel,
+		cmd:         cmd,
+		done:        make(chan error, 1),
+		stderr:      stderr,
+		configPath:  configPath,
+		dataDir:     dataDir,
 	}
 	go m.monitor(inst)
 	if err := m.waitForPortLocked(inst); err != nil {

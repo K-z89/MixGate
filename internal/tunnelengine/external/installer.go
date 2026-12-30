@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"mixgate/internal/models"
@@ -31,6 +32,7 @@ const (
 )
 
 var (
+	installLocks   sync.Map
 	versionTokenRe = regexp.MustCompile(`(?i)v?([0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?)`)
 	trustedHosts   = map[string]bool{
 		"github.com":                           true,
@@ -421,7 +423,7 @@ func DetectInstalledEngines(enginesDir string) map[string]models.TunnelEngineInf
 			Installed: false,
 			Path:      p,
 		}
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Size() > 0 && st.Mode()&0o111 != 0 {
 			info.Installed = true
 			info.Version = detectBinaryVersion(p, eng)
 		}
@@ -465,7 +467,7 @@ func EnsureEngineBinary(ctx context.Context, enginesDir, engine string, opts *In
 	}
 	force := opts != nil && opts.Force
 	if !force {
-		if st, err := os.Stat(targetPath); err == nil && !st.IsDir() {
+		if st, err := os.Stat(targetPath); err == nil && !st.IsDir() && st.Size() > 0 && st.Mode()&0o111 != 0 {
 			return targetPath, nil
 		}
 	}
@@ -476,8 +478,24 @@ func EnsureEngineBinary(ctx context.Context, enginesDir, engine string, opts *In
 	return info.Path, nil
 }
 
+func installLockFor(dir, engine string) *sync.Mutex {
+	key := filepath.Clean(dir) + "|" + strings.ToLower(strings.TrimSpace(engine))
+	lock, _ := installLocks.LoadOrStore(key, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
+
 func InstallEngine(ctx context.Context, enginesDir, engine, targetVer string, opts *InstallOptions) (models.TunnelEngineInfo, error) {
 	eng := strings.ToLower(strings.TrimSpace(engine))
+	lock := installLockFor(ResolveEnginesDir(enginesDir), eng)
+	lock.Lock()
+	defer lock.Unlock()
+	if opts == nil || !opts.Force {
+		if targetPath := EngineBinaryPath(enginesDir, eng); targetPath != "" {
+			if st, err := os.Stat(targetPath); err == nil && !st.IsDir() && st.Size() > 0 && st.Mode()&0o111 != 0 {
+				return models.TunnelEngineInfo{Installed: true, Version: detectBinaryVersion(targetPath, eng), Path: targetPath}, nil
+			}
+		}
+	}
 	if eng == "native" {
 		return models.TunnelEngineInfo{Installed: true, Version: version.Version, Path: "built-in"}, nil
 	}
@@ -681,22 +699,33 @@ func extractBinaryFromZip(archivePath, binaryName, dstPath string) error {
 }
 
 func writeAtomicExecutable(r io.Reader, dstPath string) error {
-	tmpPath := dstPath + ".tmp"
-	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return err
+	}
+	out, err := os.CreateTemp(filepath.Dir(dstPath), filepath.Base(dstPath)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, io.LimitReader(r, 128<<20)); err != nil {
+	tmpPath := out.Name()
+	defer os.Remove(tmpPath)
+	written, err := io.Copy(out, io.LimitReader(r, 128<<20))
+	if err != nil {
 		_ = out.Close()
-		_ = os.Remove(tmpPath)
+		return err
+	}
+	if written == 0 {
+		_ = out.Close()
+		return fmt.Errorf("extracted binary %q is empty", filepath.Base(dstPath))
+	}
+	if err := out.Chmod(0o755); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
 		return err
 	}
 	if err := out.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Chmod(tmpPath, 0o755); err != nil {
-		_ = os.Remove(tmpPath)
 		return err
 	}
 	return os.Rename(tmpPath, dstPath)

@@ -25,6 +25,7 @@ import (
 	"mixgate/internal/models"
 	"mixgate/internal/netprobe"
 	"mixgate/internal/netsec"
+	"mixgate/internal/torexit"
 )
 
 const (
@@ -170,8 +171,9 @@ type ShadowsocksOutboundSettings struct {
 }
 
 type TorOutboundSettings struct {
-	SocksPort int    `json:"socksPort,omitempty"`
-	Provider  string `json:"provider,omitempty"`
+	SocksPort   int    `json:"socksPort,omitempty"`
+	Provider    string `json:"provider,omitempty"`
+	ExitCountry string `json:"exitCountry,omitempty"`
 }
 
 func redactOutbound(ob models.Outbound) models.Outbound {
@@ -870,6 +872,11 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		if cfg.Provider != "tor" {
 			return "", errors.New("tor provider must be tor")
 		}
+		exitCountry, ok := torexit.Normalize(cfg.ExitCountry)
+		if !ok {
+			return "", errors.New("tor exitCountry must be empty (any country) or a valid ISO 3166-1 alpha-2 country code")
+		}
+		cfg.ExitCountry = exitCountry
 		b, err := json.Marshal(cfg)
 		return string(b), err
 

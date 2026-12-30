@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"mixgate/internal/agenthub"
+	"mixgate/internal/torexit"
 )
 
 func TestTorHelperProcess(t *testing.T) {
@@ -98,9 +99,16 @@ func helperManager(t *testing.T) *Manager {
 }
 
 func torOutbound(id int64, port int, enabled bool) agenthub.SyncOutbound {
+	return torOutboundCountry(id, port, enabled, "")
+}
+
+func torOutboundCountry(id int64, port int, enabled bool, exitCountry string) agenthub.SyncOutbound {
 	settings := map[string]any{"provider": "tor"}
 	if port > 0 {
 		settings["socksPort"] = port
+	}
+	if exitCountry != "" {
+		settings["exitCountry"] = exitCountry
 	}
 	raw, _ := json.Marshal(settings)
 	return agenthub.SyncOutbound{
@@ -113,7 +121,7 @@ func torOutbound(id int64, port int, enabled bool) agenthub.SyncOutbound {
 }
 
 func TestBuildTorConfigLoopbackOnly(t *testing.T) {
-	cfg := buildTorConfig(19050, "/tmp/tor-data")
+	cfg := buildTorConfig(19050, "/tmp/tor-data", "")
 	if !strings.Contains(cfg, "SocksPort 127.0.0.1:19050") {
 		t.Fatalf("config must bind socks to loopback: %q", cfg)
 	}
@@ -224,5 +232,111 @@ func TestTorReleaseEphemeralStopsOnlyUnsynced(t *testing.T) {
 	m.ReleaseEphemeral(2)
 	if got := m.Status().Instances; got != 1 {
 		t.Fatalf("ephemeral instance must stop on release, instances = %d", got)
+	}
+}
+
+func TestBuildTorConfigExitCountryPerCountry(t *testing.T) {
+	for _, code := range torexit.Codes() {
+		cfg := buildTorConfig(19050, "/tmp/tor-data", code)
+		want := "ExitNodes {" + strings.ToLower(code) + "}"
+		if !strings.Contains(cfg, want) {
+			t.Fatalf("%s config missing %q: %q", code, want, cfg)
+		}
+		if !strings.Contains(cfg, "StrictNodes 1") {
+			t.Fatalf("%s config must pin strictly: %q", code, cfg)
+		}
+		if !strings.Contains(cfg, "SocksPort 127.0.0.1:19050") || !strings.Contains(cfg, "ClientOnly 1") {
+			t.Fatalf("%s config lost loopback/client-only lines: %q", code, cfg)
+		}
+	}
+	lower := buildTorConfig(19050, "/tmp/tor-data", "nl")
+	if !strings.Contains(lower, "ExitNodes {nl}") {
+		t.Fatalf("lowercase code must normalize: %q", lower)
+	}
+	for _, bad := range []string{"XX", "{nl}", "nl,de", "nl\nStrictNodes 0"} {
+		cfg := buildTorConfig(19050, "/tmp/tor-data", bad)
+		if strings.Contains(cfg, "ExitNodes") || strings.Contains(cfg, "StrictNodes") {
+			t.Fatalf("invalid country %q must never reach torrc: %q", bad, cfg)
+		}
+	}
+}
+
+func TestTorExitCountryChangeRestartsSamePort(t *testing.T) {
+	m := helperManager(t)
+	port := freePort(t)
+	if err := m.Reconcile([]agenthub.SyncOutbound{torOutboundCountry(7, port, true, "NL")}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(m.dataDir, "tor", "7", "torrc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "ExitNodes {nl}") || !strings.Contains(string(raw), "StrictNodes 1") {
+		t.Fatalf("torrc must pin NL: %q", raw)
+	}
+	if err := m.Reconcile([]agenthub.SyncOutbound{torOutboundCountry(7, port, true, "DE")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Status().Instances; got != 1 {
+		t.Fatalf("instances after country change = %d, want 1", got)
+	}
+	raw, err = os.ReadFile(filepath.Join(m.dataDir, "tor", "7", "torrc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "ExitNodes {de}") || strings.Contains(string(raw), "{nl}") {
+		t.Fatalf("torrc must repin DE after change: %q", raw)
+	}
+	if err := m.Reconcile([]agenthub.SyncOutbound{torOutbound(7, port, true)}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(filepath.Join(m.dataDir, "tor", "7", "torrc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "ExitNodes") || strings.Contains(string(raw), "StrictNodes") {
+		t.Fatalf("any-country torrc must not pin: %q", raw)
+	}
+}
+
+func TestTorSamePortSharingRequiresSameExitCountry(t *testing.T) {
+	m := helperManager(t)
+	port := freePort(t)
+	err := m.Reconcile([]agenthub.SyncOutbound{
+		torOutboundCountry(1, port, true, "NL"),
+		torOutboundCountry(2, port, true, "DE"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "different exit country") {
+		t.Fatalf("conflicting countries on one port must error, got %v", err)
+	}
+	if got := m.Status().Instances; got != 1 {
+		t.Fatalf("instances = %d, want 1", got)
+	}
+	if err := m.Reconcile([]agenthub.SyncOutbound{
+		torOutboundCountry(1, port, true, "NL"),
+		torOutboundCountry(2, port, true, "nl"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Status().Instances; got != 1 {
+		t.Fatalf("same country must share one instance, got %d", got)
+	}
+}
+
+func TestTorInvalidExitCountryRejectedAndStopsInstance(t *testing.T) {
+	m := helperManager(t)
+	port := freePort(t)
+	if err := m.Reconcile([]agenthub.SyncOutbound{torOutboundCountry(5, port, true, "NL")}); err != nil {
+		t.Fatal(err)
+	}
+	err := m.Reconcile([]agenthub.SyncOutbound{torOutboundCountry(5, port, true, "nl\nStrictNodes 0")})
+	if err == nil || !strings.Contains(err.Error(), "invalid tor exitCountry") {
+		t.Fatalf("injection country must be rejected, got %v", err)
+	}
+	if st := m.Status(); st.Running || st.Instances != 0 {
+		t.Fatalf("invalid country must stop the instance: %+v", st)
+	}
+	if err := m.EnsureOutbound(torOutboundCountry(6, port, true, "XX")); err == nil {
+		t.Fatal("EnsureOutbound must reject unknown country")
 	}
 }

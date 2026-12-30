@@ -25,6 +25,8 @@ import { MultiSelect } from '../components/ui/MultiSelect';
 import { SegmentedControl, Switch } from '../components/ui/Controls';
 import { CommercialVpnPanel, TorOutboundPanel } from '../components/outbounds/ProviderPanels';
 import { flagEmoji, providerDisplayName } from '../components/outbounds/providerMeta';
+import { TorCountrySelect } from '../components/outbounds/TorCountrySelect';
+import { torCountryName } from '../components/outbounds/torCountries';
 
 interface OutboundsPageProps {
   currentAdmin: Admin;
@@ -205,6 +207,7 @@ interface OutboundFormState {
   domainStrategy: string;
   udp: boolean;
   socksPort: string;
+  torExitCountry: string;
   metaProvider: string;
   metaCountryCode: string;
   metaCountryName: string;
@@ -254,6 +257,7 @@ function defaultFormState(defaultNodeId: string): OutboundFormState {
     domainStrategy: 'AsIs',
     udp: false,
     socksPort: '0',
+    torExitCountry: '',
     metaProvider: '',
     metaCountryCode: '',
     metaCountryName: '',
@@ -351,6 +355,7 @@ function hydrateFormFromSettings(
     next.domainStrategy = String(settings.domainStrategy ?? 'AsIs');
   } else if (protocol === 'tor') {
     next.socksPort = String(settings.socksPort ?? 0);
+    next.torExitCountry = String(settings.exitCountry ?? '').toUpperCase();
   }
   return next;
 }
@@ -470,6 +475,7 @@ function buildSettingsPayload(form: OutboundFormState): Record<string, unknown> 
     return {
       socksPort: Number.parseInt(form.socksPort, 10) || 0,
       provider: 'tor',
+      ...(form.torExitCountry ? { exitCountry: form.torExitCountry } : {}),
     };
   }
 
@@ -493,7 +499,7 @@ function buildSettingsPayload(form: OutboundFormState): Record<string, unknown> 
 
 export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
   const confirm = useConfirm();
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const queryClient = useQueryClient();
 
   const [nodeFilter, setNodeFilter] = useState<string>('all');
@@ -789,6 +795,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
             const metaCountryCode = String(settings.countryCode ?? '');
             const metaCountryName = String(settings.countryName ?? '');
             const metaCity = String(settings.city ?? '');
+            const torExitCountry = String(settings.exitCountry ?? '').toUpperCase();
             const endpointStr =
               ob.protocol === 'freedom'
                 ? t.outbounds.directLabel
@@ -825,6 +832,14 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
                         )}
                         {ob.protocol === 'tor' && (
                           <Badge tone="amber">{t.outbounds.torTcpOnly}</Badge>
+                        )}
+                        {ob.protocol === 'tor' && (
+                          <Badge tone="sky">
+                            <span>{torExitCountry ? flagEmoji(torExitCountry) : '🌐'}</span>
+                            {torExitCountry
+                              ? torCountryName(torExitCountry, lang)
+                              : t.outbounds.torAnyCountry}
+                          </Badge>
                         )}
                         {!ob.enabled && <Badge tone="rose">{t.disabled}</Badge>}
                       </div>
@@ -1919,6 +1934,10 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
                 <Badge tone="amber">{t.outbounds.torTcpOnly}</Badge>
               </div>
               <p className="text-xs leading-relaxed text-inkMuted">{t.outbounds.torNote}</p>
+              <TorCountrySelect
+                value={form.torExitCountry}
+                onChange={(v) => setForm((prev) => ({ ...prev, torExitCountry: v }))}
+              />
               <div className="sm:w-72">
                 <label className="mb-1 block text-xs font-medium text-inkSecondary">
                   {t.outbounds.socksPort}

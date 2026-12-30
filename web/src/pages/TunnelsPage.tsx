@@ -285,15 +285,17 @@ export function TunnelsPage() {
       }
       return api.createTunnel(payload);
     },
-    onSuccess: () => {
+    onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['tunnels'] });
       queryClient.invalidateQueries({ queryKey: ['hosts'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
       setTunnelModalOpen(false);
       setTunError('');
+      const syncValues = Object.values(res?.sync ?? {});
+      const syncPending = syncValues.length === 0 || syncValues.some((v) => v !== 'sent');
       setFeedback({
-        type: 'ok',
-        text: t.tunnels.tunnelSavedSynced,
+        type: syncPending ? 'err' : 'ok',
+        text: syncPending ? t.tunnels.tunnelSavedSyncPending : t.tunnels.tunnelSavedSynced,
       });
     },
     onError: (err) => setTunError(err instanceof ApiError ? err.message : 'Failed to save tunnel'),
@@ -608,7 +610,19 @@ export function TunnelsPage() {
                         ? 'rose'
                         : 'neutral';
                 const reqPorts = testResults[tun.id]?.required_ports ?? requiredPortsForTunnel(tun);
-                const liveTest = testResults[tun.id];
+                const rawLiveTest = testResults[tun.id];
+                const storedErrors = [tun.iran_error, tun.foreign_error, tun.last_error].filter(Boolean);
+                const liveTest =
+                  rawLiveTest &&
+                  !rawLiveTest.reachable &&
+                  storedErrors.some(
+                    (stored) =>
+                      stored === rawLiveTest.error ||
+                      stored === rawLiveTest.detail ||
+                      (rawLiveTest.detail || '').startsWith(stored as string),
+                  )
+                    ? undefined
+                    : rawLiveTest;
                 const totalBytes = (tun.rx_bytes || 0) + (tun.tx_bytes || 0);
                 const limitBytes = tun.traffic_limit_bytes || 0;
                 const limitPct = limitBytes > 0 ? Math.min(100, Math.round((totalBytes / limitBytes) * 100)) : 0;

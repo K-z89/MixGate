@@ -26,6 +26,7 @@ import {
   flagEmoji,
   providerDisplayName,
 } from './providerMeta';
+import { TorCountrySelect } from './TorCountrySelect';
 
 interface ProviderPanelsProps {
   nodeOptions: SelectOption[];
@@ -737,6 +738,7 @@ export function TorOutboundPanel({ nodeOptions, defaultNodeId }: ProviderPanelsP
   const queryClient = useQueryClient();
   const [nodeId, setNodeId] = useState(defaultNodeId);
   const [tag, setTag] = useState('tor');
+  const [exitCountry, setExitCountry] = useState('');
   const [error, setError] = useState('');
   const [created, setCreated] = useState(false);
 
@@ -746,7 +748,7 @@ export function TorOutboundPanel({ nodeOptions, defaultNodeId }: ProviderPanelsP
         node_id: Number(nodeId),
         tag: tag.trim() || 'tor',
         protocol: 'tor',
-        settings: { socksPort: 0, provider: 'tor' },
+        settings: { socksPort: 0, provider: 'tor', ...(exitCountry ? { exitCountry } : {}) },
         enabled: true,
       }),
     onSuccess: () => {
@@ -785,6 +787,7 @@ export function TorOutboundPanel({ nodeOptions, defaultNodeId }: ProviderPanelsP
             />
           </div>
         </div>
+        <TorCountrySelect value={exitCountry} onChange={setExitCountry} />
         {error && (
           <div className="mg-sharp border-bad/35 bg-bad/10 px-3 py-2 text-xs text-bad">{error}</div>
         )}
