@@ -161,7 +161,7 @@ func randomSeqStart() uint32 {
 
 type dupSession struct {
 	id         uint32
-	clientAddr *net.UDPAddr
+	clientAddr atomic.Pointer[net.UDPAddr]
 	conn       *net.UDPConn
 	seq        atomic.Uint32
 	dedup      DedupWindow
@@ -266,7 +266,8 @@ func (s *DupShim) sessionFor(clientAddr *net.UDPAddr, sessionID uint32) (*dupSes
 	}
 	_ = conn.SetReadBuffer(512 * 1024)
 	_ = conn.SetWriteBuffer(512 * 1024)
-	sess := &dupSession{id: sessionID, clientAddr: clientAddr, conn: conn}
+	sess := &dupSession{id: sessionID, conn: conn}
+	sess.clientAddr.Store(clientAddr)
 	if s.entryPlain {
 		sess.id = randomSeqStart()
 	}
@@ -319,7 +320,7 @@ func (s *DupShim) entryLoop() {
 			}
 			continue
 		}
-		sess.clientAddr = clientAddr
+		sess.clientAddr.Store(clientAddr)
 		if !sess.dedup.Accept(framedSeq) {
 			s.dropped.Add(1)
 			continue
@@ -350,7 +351,7 @@ func (s *DupShim) replyLoop(key string, sess *dupSession) {
 			frame := encodeDupFrame(sess.id, sess.seq.Add(1), buf[:n])
 			s.txBytes.Add(int64(n))
 			for i := 0; i < s.factor; i++ {
-				_, _ = s.entryConn.WriteToUDP(frame, sess.clientAddr)
+				_, _ = s.entryConn.WriteToUDP(frame, sess.clientAddr.Load())
 			}
 			continue
 		}
@@ -363,7 +364,7 @@ func (s *DupShim) replyLoop(key string, sess *dupSession) {
 			continue
 		}
 		s.txBytes.Add(int64(len(payload)))
-		_, _ = s.entryConn.WriteToUDP(payload, sess.clientAddr)
+		_, _ = s.entryConn.WriteToUDP(payload, sess.clientAddr.Load())
 	}
 }
 

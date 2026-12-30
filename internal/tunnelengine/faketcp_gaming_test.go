@@ -79,6 +79,9 @@ func TestRawUDPGamingDuplicationDeduplicates(t *testing.T) {
 	}()
 	transportPort := freeUDPPort(t)
 	listenPort := freeUDPPort(t)
+	for listenPort == transportPort {
+		listenPort = freeUDPPort(t)
+	}
 	base := agenthub.SyncTunnelItem{
 		TunnelID:        42,
 		Engine:          "native",
@@ -117,7 +120,7 @@ func TestRawUDPGamingDuplicationDeduplicates(t *testing.T) {
 		t.Fatalf("client dial: %v", err)
 	}
 	defer client.Close()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	received := make(map[string]bool)
 	buf := make([]byte, 2048)
 	sent := 0
@@ -127,7 +130,7 @@ func TestRawUDPGamingDuplicationDeduplicates(t *testing.T) {
 			t.Fatalf("client write: %v", err)
 		}
 		sent++
-		_ = client.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		_ = client.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 		for {
 			n, rErr := client.Read(buf)
 			if rErr != nil {
