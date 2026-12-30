@@ -15,7 +15,8 @@ import time
 from datetime import datetime
 from typing import Any, Optional, List, Dict, Tuple
 
-from database import now_tehran
+from database import TEHRAN_TZ, now_tehran
+from text_utils import parse_tehran_datetime
 from transaction_pdf_generator import (
     build_transactions_filename,
     generate_transactions_pdf_bytes,
@@ -137,13 +138,12 @@ def _parse_order_date(order: Dict[str, Any]) -> Optional[datetime]:
         val = order.get(key)
         if not val:
             continue
-        try:
-            return datetime.fromisoformat(str(val).replace(' ', 'T').split('.')[0])
-        except Exception:
-            try:
-                return datetime.strptime(str(val), "%Y-%m-%d %H:%M:%S")
-            except Exception:
-                continue
+        parsed = parse_tehran_datetime(val)
+        if parsed is None:
+            continue
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=TEHRAN_TZ)
+        return parsed
     return None
 
 
@@ -233,7 +233,10 @@ def get_user_transactions(user_id: int) -> List[Dict[str, Any]]:
                 "date": order_date,
             })
 
-    transactions.sort(key=lambda t: t["date"] or datetime.min, reverse=True)
+    transactions.sort(
+        key=lambda t: t["date"] or datetime.min.replace(tzinfo=TEHRAN_TZ),
+        reverse=True,
+    )
     return transactions
 
 
