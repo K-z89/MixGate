@@ -51,9 +51,9 @@ func (s *Store) CreateInbound(ctx context.Context, inb *models.Inbound) (int64, 
 	}
 	trafficReset := NormalizeInboundTrafficReset(inb.TrafficReset)
 	id, err := s.insertID(ctx, `
-		INSERT INTO inbounds (node_id, tag, remark, protocol, engine, listen_port, sub_order, settings_enc, accept_proxy_protocol, total_bytes, used_bytes, expiry_time, traffic_reset, last_reset_at, enabled)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, inb.NodeID, inb.Tag, inb.Remark, inb.Protocol, inb.Engine, inb.ListenPort, inb.SubOrder, encSettings, boolToInt(inb.AcceptProxyProtocol), inb.TotalBytes, inb.UsedBytes, inb.ExpiryTime, trafficReset, inb.LastResetAt, boolToInt(inb.Enabled))
+		INSERT INTO inbounds (node_id, tag, remark, protocol, engine, listen_port, sub_order, settings_enc, accept_proxy_protocol, total_bytes, used_bytes, expiry_time, traffic_reset, last_reset_at, enabled, traffic_coefficient)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, inb.NodeID, inb.Tag, inb.Remark, inb.Protocol, inb.Engine, inb.ListenPort, inb.SubOrder, encSettings, boolToInt(inb.AcceptProxyProtocol), inb.TotalBytes, inb.UsedBytes, inb.ExpiryTime, trafficReset, inb.LastResetAt, boolToInt(inb.Enabled), NormalizeTrafficCoefficient(inb.TrafficCoefficient))
 	if err != nil {
 		return 0, fmt.Errorf("insert inbound: %w", err)
 	}
@@ -99,9 +99,9 @@ func (s *Store) UpdateInbound(ctx context.Context, inb *models.Inbound) error {
 	trafficReset := NormalizeInboundTrafficReset(inb.TrafficReset)
 	res, err := s.exec(ctx, `
 		UPDATE inbounds
-		SET tag = ?, remark = ?, protocol = ?, engine = ?, listen_port = ?, sub_order = ?, settings_enc = ?, accept_proxy_protocol = ?, total_bytes = ?, expiry_time = ?, traffic_reset = ?, enabled = ?
+		SET tag = ?, remark = ?, protocol = ?, engine = ?, listen_port = ?, sub_order = ?, settings_enc = ?, accept_proxy_protocol = ?, total_bytes = ?, expiry_time = ?, traffic_reset = ?, enabled = ?, traffic_coefficient = ?
 		WHERE id = ?
-	`, inb.Tag, inb.Remark, inb.Protocol, inb.Engine, inb.ListenPort, inb.SubOrder, encSettings, boolToInt(inb.AcceptProxyProtocol), inb.TotalBytes, inb.ExpiryTime, trafficReset, boolToInt(inb.Enabled), inb.ID)
+	`, inb.Tag, inb.Remark, inb.Protocol, inb.Engine, inb.ListenPort, inb.SubOrder, encSettings, boolToInt(inb.AcceptProxyProtocol), inb.TotalBytes, inb.ExpiryTime, trafficReset, boolToInt(inb.Enabled), NormalizeTrafficCoefficient(inb.TrafficCoefficient), inb.ID)
 	if err != nil {
 		return fmt.Errorf("update inbound: %w", err)
 	}
@@ -167,6 +167,21 @@ func (s *Store) MaybeResetDueInbounds(ctx context.Context, now time.Time) ([]int
 }
 
 func (s *Store) DeleteInbound(ctx context.Context, id int64) error {
+	rows, qErr := s.query(ctx, `
+		SELECT DISTINCT tunnel_id FROM tunnel_inbounds WHERE inbound_id = ?
+		UNION
+		SELECT id FROM tunnels WHERE inbound_id = ?
+	`, id, id)
+	affectedTunnels := make([]int64, 0)
+	if qErr == nil {
+		for rows.Next() {
+			var tunnelID int64
+			if err := rows.Scan(&tunnelID); err == nil {
+				affectedTunnels = append(affectedTunnels, tunnelID)
+			}
+		}
+		_ = rows.Close()
+	}
 	res, err := s.exec(ctx, "DELETE FROM inbounds WHERE id = ?", id)
 	if err != nil {
 		return fmt.Errorf("delete inbound: %w", err)
@@ -178,6 +193,10 @@ func (s *Store) DeleteInbound(ctx context.Context, id int64) error {
 	if affected == 0 {
 		return ErrNotFound
 	}
+	for _, tunnelID := range affectedTunnels {
+		_ = s.ResyncTunnelLegacyLink(ctx, tunnelID)
+	}
+	s.InvalidateCoefficientCache()
 	return nil
 }
 
@@ -185,7 +204,7 @@ const inboundSelectQuery = `
 	SELECT
 		i.id, i.node_id, n.name, n.host, i.tag, i.remark, i.protocol, i.engine,
 		i.listen_port, i.sub_order, i.settings_enc, i.accept_proxy_protocol,
-		i.total_bytes, i.used_bytes, i.expiry_time, i.traffic_reset, i.last_reset_at,
+		i.total_bytes, i.used_bytes, i.expiry_time, i.traffic_reset, i.last_reset_at, i.traffic_coefficient,
 		i.enabled, i.created_at,
 		(SELECT COUNT(DISTINCT c.id) FROM clients c LEFT JOIN client_inbounds ci ON ci.client_id = c.id WHERE (c.inbound_id = i.id OR ci.inbound_id = i.id) AND c.deleted_at IS NULL) AS client_count
 	FROM inbounds i
@@ -201,7 +220,7 @@ func (s *Store) scanInbound(scanner rowScanner) (*models.Inbound, error) {
 		&inb.ID, &inb.NodeID, &inb.NodeName, &inb.NodeHost,
 		&inb.Tag, &inb.Remark, &inb.Protocol, &inb.Engine,
 		&inb.ListenPort, &inb.SubOrder, &inb.SettingsEnc, &acceptProxyInt,
-		&inb.TotalBytes, &inb.UsedBytes, &inb.ExpiryTime, &inb.TrafficReset, &inb.LastResetAt,
+		&inb.TotalBytes, &inb.UsedBytes, &inb.ExpiryTime, &inb.TrafficReset, &inb.LastResetAt, &inb.TrafficCoefficient,
 		&enabledInt, &createdRaw, &inb.ClientCount,
 	)
 	if err != nil {
@@ -210,6 +229,8 @@ func (s *Store) scanInbound(scanner rowScanner) (*models.Inbound, error) {
 		}
 		return nil, fmt.Errorf("scan inbound: %w", err)
 	}
+	inb.TrafficCoefficient = NormalizeTrafficCoefficient(inb.TrafficCoefficient)
+	inb.EffectiveCoefficient = inb.TrafficCoefficient
 	inb.AcceptProxyProtocol = acceptProxyInt == 1
 	inb.Enabled = enabledInt == 1
 	inb.CreatedAt = parseSQLiteTime(createdRaw)

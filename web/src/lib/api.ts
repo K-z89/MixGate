@@ -58,6 +58,7 @@ import type {
   TOTPSetupResponse,
   TorBulkCreateResponse,
   TunnelEngine,
+  TunnelInboundInput,
   TunnelItem,
   TunnelMode,
   TunnelPreset,
@@ -468,6 +469,7 @@ export const api = {
     total_bytes?: number;
     expiry_time?: number;
     traffic_reset?: string;
+    traffic_coefficient?: number;
     enabled: boolean;
   }) =>
     request<{ inbound: Inbound }>('/api/inbounds', {
@@ -488,6 +490,7 @@ export const api = {
       total_bytes?: number;
       expiry_time?: number;
       traffic_reset?: string;
+      traffic_coefficient?: number;
       enabled?: boolean;
     },
   ) =>
@@ -989,6 +992,7 @@ export const api = {
     iran_node_id: number;
     foreign_node_id: number;
     inbound_id?: number | null;
+    inbounds?: TunnelInboundInput[];
     engine?: TunnelEngine;
     mode: TunnelMode;
     protocol?: TunnelProtocol;
@@ -1032,6 +1036,7 @@ export const api = {
       iran_node_id?: number;
       foreign_node_id?: number;
       inbound_id?: number | null;
+      inbounds?: TunnelInboundInput[];
       engine?: TunnelEngine;
       mode?: TunnelMode;
       protocol?: TunnelProtocol;

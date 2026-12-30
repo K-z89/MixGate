@@ -31,6 +31,7 @@ import type {
   EnrollTokenResponse,
   NodeServer,
   TunnelEngine,
+  TunnelInboundLink,
   TunnelItem,
   TunnelMode,
   TunnelPreset,
@@ -129,6 +130,31 @@ function engineDisplayName(engine: string): string {
   }
 }
 
+interface TunnelLinkDraft {
+  inbound_id: number;
+  domain: string;
+  listen_port: string;
+  target_port: string;
+}
+
+function linkedInboundsOf(tun: TunnelItem): TunnelInboundLink[] {
+  if (tun.inbounds && tun.inbounds.length > 0) {
+    return tun.inbounds;
+  }
+  if (tun.inbound_id) {
+    return [
+      {
+        inbound_id: tun.inbound_id,
+        inbound_tag: tun.inbound_tag,
+        inbound_protocol: tun.inbound_protocol,
+        listen_port: tun.listen_port,
+        target_port: tun.target_port,
+      },
+    ];
+  }
+  return [];
+}
+
 function requiredPortsForTunnel(tun: TunnelItem): string[] {
   const out: string[] = [];
   if (tun.engine === 'udp2raw') {
@@ -169,7 +195,8 @@ export function TunnelsPage() {
   const [tunMode, setTunMode] = useState<TunnelMode>('tcpmux');
   const [tunIranId, setTunIranId] = useState('');
   const [tunForeignId, setTunForeignId] = useState('');
-  const [tunInboundId, setTunInboundId] = useState('');
+  const [tunLinks, setTunLinks] = useState<TunnelLinkDraft[]>([]);
+  const [tunInboundSearch, setTunInboundSearch] = useState('');
   const [tunPreset, setTunPreset] = useState<TunnelPreset>('balanced');
   const [tunCarryTcp, setTunCarryTcp] = useState(true);
   const [tunCarryUdp, setTunCarryUdp] = useState(false);
@@ -269,19 +296,44 @@ export function TunnelsPage() {
 
   const saveTunnelMutation = useMutation({
     mutationFn: async () => {
+      const seenListenPorts = new Set<number>();
+      for (const link of tunLinks) {
+        const listenPort = Number(link.listen_port);
+        const targetPort = Number(link.target_port);
+        if (
+          !Number.isInteger(listenPort) ||
+          listenPort < 1 ||
+          listenPort > 65535 ||
+          !Number.isInteger(targetPort) ||
+          targetPort < 1 ||
+          targetPort > 65535
+        ) {
+          throw new Error(t.tunnels.linkPortInvalid);
+        }
+        if (seenListenPorts.has(listenPort)) {
+          throw new Error(t.tunnels.duplicateLinkPort);
+        }
+        seenListenPorts.add(listenPort);
+      }
       const limitBytes = Math.max(0, Math.round((Number(tunLimitGB) || 0) * 1024 * 1024 * 1024));
       const payload = {
         name: tunName.trim(),
         iran_node_id: Number(tunIranId),
         foreign_node_id: Number(tunForeignId),
-        inbound_id: tunInboundId ? Number(tunInboundId) : null,
+        inbound_id: tunLinks.length > 0 ? tunLinks[0].inbound_id : null,
+        inbounds: tunLinks.map((link) => ({
+          inbound_id: link.inbound_id,
+          domain: link.domain.trim(),
+          listen_port: Number(link.listen_port),
+          target_port: Number(link.target_port),
+        })),
         engine: tunEngine,
         mode: tunMode,
         carry_tcp: tunCarryTcp,
         carry_udp: tunCarryUdp,
         preset: tunPreset,
-        listen_port: Number(tunListenPort) || 0,
-        target_port: Number(tunTargetPort) || 0,
+        listen_port: tunLinks.length > 0 ? Number(tunLinks[0].listen_port) || 0 : Number(tunListenPort) || 0,
+        target_port: tunLinks.length > 0 ? Number(tunLinks[0].target_port) || 0 : Number(tunTargetPort) || 0,
         transport_port: Number(tunTransportPort) || 0,
         mtu: Number(tunMtu) || 1280,
         heartbeat_sec: Number(tunHeartbeat) || 20,
@@ -308,6 +360,7 @@ export function TunnelsPage() {
     onSuccess: (res) => {
       queryClient.invalidateQueries({ queryKey: ['tunnels'] });
       queryClient.invalidateQueries({ queryKey: ['hosts'] });
+      queryClient.invalidateQueries({ queryKey: ['inbounds'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
       setTunnelModalOpen(false);
       setTunError('');
@@ -318,7 +371,7 @@ export function TunnelsPage() {
         text: syncPending ? t.tunnels.tunnelSavedSyncPending : t.tunnels.tunnelSavedSynced,
       });
     },
-    onError: (err) => setTunError(err instanceof ApiError ? err.message : 'Failed to save tunnel'),
+    onError: (err) => setTunError(err instanceof Error ? err.message : 'Failed to save tunnel'),
   });
 
   const toggleTunnelMutation = useMutation({
@@ -326,6 +379,7 @@ export function TunnelsPage() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['tunnels'] });
       queryClient.invalidateQueries({ queryKey: ['hosts'] });
+      queryClient.invalidateQueries({ queryKey: ['inbounds'] });
     },
   });
 
@@ -334,6 +388,7 @@ export function TunnelsPage() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['tunnels'] });
       queryClient.invalidateQueries({ queryKey: ['hosts'] });
+      queryClient.invalidateQueries({ queryKey: ['inbounds'] });
     },
   });
 
@@ -370,7 +425,8 @@ export function TunnelsPage() {
     setTunMode('tcpmux');
     setTunIranId(mixelRelays[0] ? String(mixelRelays[0].id) : '');
     setTunForeignId(vpnNodes[0] ? String(vpnNodes[0].id) : '');
-    setTunInboundId('');
+    setTunLinks([]);
+    setTunInboundSearch('');
     setTunPreset('balanced');
     setTunCarryTcp(true);
     setTunCarryUdp(false);
@@ -405,7 +461,15 @@ export function TunnelsPage() {
     setTunMode(tun.mode);
     setTunIranId(String(tun.iran_node_id));
     setTunForeignId(String(tun.foreign_node_id));
-    setTunInboundId(tun.inbound_id ? String(tun.inbound_id) : '');
+    setTunLinks(
+      linkedInboundsOf(tun).map((link) => ({
+        inbound_id: link.inbound_id,
+        domain: link.domain || '',
+        listen_port: String(link.listen_port || tun.listen_port || randomPort()),
+        target_port: String(link.target_port || tun.target_port || 443),
+      })),
+    );
+    setTunInboundSearch('');
     setTunPreset((tun.config?.preset as TunnelPreset) || 'balanced');
     setTunCarryTcp(tun.config?.carry_tcp ?? tun.protocol !== 'udp');
     setTunCarryUdp(tun.config?.carry_udp ?? tun.protocol !== 'tcp');
@@ -523,13 +587,71 @@ export function TunnelsPage() {
     description: n.status === 'online' ? t.online : t.offline,
   }));
 
-  const inboundOptions: SelectOption[] = [
-    { value: '', label: t.tunnels.manualTargetPort },
-    ...availableInbounds.map((i) => ({
-      value: String(i.id),
-      label: `${i.tag} · ${i.protocol.toUpperCase()} :${i.listen_port}`,
-    })),
-  ];
+  const filteredAvailableInbounds = useMemo(() => {
+    const query = tunInboundSearch.trim().toLowerCase();
+    if (!query) return availableInbounds;
+    return availableInbounds.filter(
+      (i) =>
+        i.tag.toLowerCase().includes(query) ||
+        (i.remark || '').toLowerCase().includes(query) ||
+        i.protocol.toLowerCase().includes(query) ||
+        String(i.listen_port).includes(query),
+    );
+  }, [availableInbounds, tunInboundSearch]);
+
+  const inboundLabel = (inboundId: number): string => {
+    const found = availableInbounds.find((i) => i.id === inboundId);
+    if (found) {
+      return `${found.remark || found.tag} · ${found.protocol.toUpperCase()}`;
+    }
+    const stored = editingTunnel ? linkedInboundsOf(editingTunnel).find((l) => l.inbound_id === inboundId) : undefined;
+    if (stored?.inbound_tag) {
+      return stored.inbound_protocol
+        ? `${stored.inbound_tag} · ${stored.inbound_protocol.toUpperCase()}`
+        : stored.inbound_tag;
+    }
+    return `#${inboundId}`;
+  };
+
+  const toggleInboundLink = (inboundId: number) => {
+    const existing = tunLinks.find((l) => l.inbound_id === inboundId);
+    if (existing) {
+      setTunLinks(tunLinks.filter((l) => l.inbound_id !== inboundId));
+      return;
+    }
+    const found = availableInbounds.find((i) => i.id === inboundId);
+    if (!found) return;
+    const usedPorts = new Set(tunLinks.map((l) => Number(l.listen_port)));
+    let listenPort = tunLinks.length === 0 ? Number(tunListenPort) || randomPort() : randomPort();
+    while (usedPorts.has(listenPort)) {
+      listenPort = randomPort();
+    }
+    setTunLinks([
+      ...tunLinks,
+      {
+        inbound_id: inboundId,
+        domain: '',
+        listen_port: String(listenPort),
+        target_port: String(found.listen_port),
+      },
+    ]);
+    if (tunLinks.length === 0) {
+      setTunTargetPort(String(found.listen_port));
+    }
+    if (isUdpInboundProtocol(found.protocol)) {
+      setTunCarryUdp(true);
+    } else if (tunEngine !== 'udp2raw') {
+      setTunCarryTcp(true);
+    }
+    if (tunEngine !== 'udp2raw' && tunLinks.length === 0) {
+      setTunCarryTcp(true);
+      setTunCarryUdp(isUdpInboundProtocol(found.protocol));
+    }
+  };
+
+  const updateInboundLink = (inboundId: number, patch: Partial<TunnelLinkDraft>) => {
+    setTunLinks(tunLinks.map((l) => (l.inbound_id === inboundId ? { ...l, ...patch } : l)));
+  };
 
   const transportOptions: SelectOption[] = ENGINE_TRANSPORTS[tunEngine].map((m) => ({
     value: m.value,
@@ -785,6 +907,40 @@ export function TunnelsPage() {
                         </div>
                       </div>
                     </div>
+
+                    {linkedInboundsOf(tun).length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-medium text-inkMuted">
+                          {t.tunnels.linkedInboundsCount.replace(
+                            '{count}',
+                            String(linkedInboundsOf(tun).length),
+                          )}
+                        </span>
+                        {linkedInboundsOf(tun).map((link) => (
+                          <span
+                            key={link.inbound_id}
+                            dir="ltr"
+                            className="mg-sharp inline-flex max-w-full items-center gap-1.5 bg-subtle px-2 py-1 font-mono text-[11px] text-inkSecondary"
+                          >
+                            <span className="truncate font-semibold text-ink">
+                              {link.inbound_tag || `#${link.inbound_id}`}
+                            </span>
+                            {link.inbound_protocol && (
+                              <span className="shrink-0 text-inkMuted">
+                                {link.inbound_protocol.toUpperCase()}
+                              </span>
+                            )}
+                            <span className="truncate">
+                              {link.domain || tun.iran_node_host || tun.iran_node_name || ''}
+                              {link.listen_port ? `:${link.listen_port}` : ''}
+                            </span>
+                            {link.target_port ? (
+                              <span className="shrink-0 text-inkMuted">-&gt; :{link.target_port}</span>
+                            ) : null}
+                          </span>
+                        ))}
+                      </div>
+                    )}
 
                     {limitBytes > 0 && (
                       <div>
@@ -1249,7 +1405,8 @@ export function TunnelsPage() {
                 value={tunForeignId}
                 onChange={(v) => {
                   setTunForeignId(v);
-                  setTunInboundId('');
+                  setTunLinks([]);
+                  setTunInboundSearch('');
                 }}
                 options={foreignOptions}
                 placeholder={t.tunnels.selectForeignNode}
@@ -1257,26 +1414,136 @@ export function TunnelsPage() {
             </div>
           </div>
 
-          <div>
-            <label className="mb-1 block text-xs font-medium text-inkSecondary">
-              {t.tunnels.linkedInboundOpt}
-            </label>
-            <Select
-              value={tunInboundId}
-              onChange={(v) => {
-                setTunInboundId(v);
-                const found = availableInbounds.find((i) => String(i.id) === v);
-                if (found) {
-                  setTunTargetPort(String(found.listen_port));
-                  setTunCarryUdp(isUdpInboundProtocol(found.protocol));
-                  setTunCarryTcp(tunEngine !== 'udp2raw');
-                }
-              }}
-              options={inboundOptions}
-            />
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="block text-xs font-medium text-inkSecondary">
+                {t.tunnels.linkedInboundOpt}
+              </label>
+              {tunLinks.length > 0 && (
+                <Badge tone="sky">
+                  {t.tunnels.linkedInboundsCount.replace('{count}', String(tunLinks.length))}
+                </Badge>
+              )}
+            </div>
+            <p className="text-[11px] leading-relaxed text-inkMuted">{t.tunnels.linkedInboundsHint}</p>
+            {availableInbounds.length > 8 && (
+              <Input
+                value={tunInboundSearch}
+                onChange={(e) => setTunInboundSearch(e.target.value)}
+                placeholder={t.tunnels.searchInbounds}
+              />
+            )}
+            <div className="mg-sharp max-h-44 space-y-1 overflow-y-auto bg-inset p-1.5">
+              {availableInbounds.length === 0 && (
+                <div className="px-2 py-3 text-center text-xs text-inkMuted">
+                  {inboundsQuery.isLoading ? t.loading : t.tunnels.noInboundsOnNode}
+                </div>
+              )}
+              {availableInbounds.length > 0 && filteredAvailableInbounds.length === 0 && (
+                <div className="px-2 py-3 text-center text-xs text-inkMuted">
+                  {t.tunnels.noInboundSearchMatch}
+                </div>
+              )}
+              {filteredAvailableInbounds.map((inb) => {
+                const active = tunLinks.some((l) => l.inbound_id === inb.id);
+                return (
+                  <button
+                    key={inb.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => toggleInboundLink(inb.id)}
+                    className={cn(
+                      'flex w-full items-center gap-2 rounded-[4px] border px-2.5 py-1.5 text-start text-xs transition-colors',
+                      active
+                        ? 'border-accent/45 bg-accent/12 text-ink'
+                        : 'border-transparent text-inkSecondary hover:border-hairlineHover hover:text-ink',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'flex h-4 w-4 shrink-0 items-center justify-center rounded-[3px] border',
+                        active
+                          ? 'border-accent bg-accent text-accentFg'
+                          : 'border-[var(--border-sharp)] bg-surface text-transparent',
+                      )}
+                    >
+                      <Check size={11} />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate font-medium">{inb.remark || inb.tag}</span>
+                    <span dir="ltr" className="shrink-0 font-mono text-[11px] text-inkMuted">
+                      {inb.protocol.toUpperCase()} :{inb.listen_port}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+            {tunLinks.map((link) => (
+              <div key={link.inbound_id} className="mg-sharp space-y-2 bg-inset p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 truncate text-xs font-semibold text-ink">
+                    {inboundLabel(link.inbound_id)}
+                  </span>
+                  <Tooltip content={t.tunnels.removeLink}>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      type="button"
+                      className="h-7 w-7 shrink-0 p-0 hover:bg-bad/10 hover:text-bad"
+                      aria-label={t.tunnels.removeLink}
+                      onClick={() => toggleInboundLink(link.inbound_id)}
+                    >
+                      <X size={14} />
+                    </Button>
+                  </Tooltip>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <div className="sm:col-span-1">
+                    <label className="mb-1 block text-[11px] text-inkMuted">{t.tunnels.linkDomain}</label>
+                    <Input
+                      dir="ltr"
+                      className="font-mono"
+                      value={link.domain}
+                      onChange={(e) => updateInboundLink(link.inbound_id, { domain: e.target.value })}
+                      placeholder={t.tunnels.linkDomainPlaceholder}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-inkMuted">{t.tunnels.linkListenPort}</label>
+                    <div className="flex gap-1.5">
+                      <Input
+                        type="number"
+                        dir="ltr"
+                        value={link.listen_port}
+                        onChange={(e) => updateInboundLink(link.inbound_id, { listen_port: e.target.value })}
+                      />
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        type="button"
+                        onClick={() =>
+                          updateInboundLink(link.inbound_id, { listen_port: String(randomPort()) })
+                        }
+                      >
+                        <DiceFive size={15} />
+                      </Button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-inkMuted">{t.tunnels.linkTargetPort}</label>
+                    <Input
+                      type="number"
+                      dir="ltr"
+                      value={link.target_port}
+                      onChange={(e) => updateInboundLink(link.inbound_id, { target_port: e.target.value })}
+                    />
+                  </div>
+                </div>
+              </div>
+            ))}
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className={cn('grid gap-3', tunLinks.length > 0 ? 'sm:grid-cols-1' : 'sm:grid-cols-3')}>
+            {tunLinks.length === 0 && (
             <div>
               <label className="mb-1 block text-xs font-medium text-inkSecondary">
                 {t.tunnels.iranListenPort}
@@ -1298,6 +1565,8 @@ export function TunnelsPage() {
                 </Button>
               </div>
             </div>
+            )}
+            {tunLinks.length === 0 && (
             <div>
               <label className="mb-1 block text-xs font-medium text-inkSecondary">
                 {t.tunnels.kharejTargetPort}
@@ -1309,6 +1578,7 @@ export function TunnelsPage() {
                 onChange={(e) => setTunTargetPort(e.target.value)}
               />
             </div>
+            )}
             <div>
               <label className="mb-1 block text-xs font-medium text-inkSecondary">
                 {t.tunnels.carrierPortAuto}
@@ -1364,6 +1634,20 @@ export function TunnelsPage() {
                       {t.tunnels.gamingStabilityDesc.split('{factor}').join(tunGamingDupFactor)}
                     </span>
                   </div>
+                  <div className="mg-sharp flex items-start gap-2 border-warn/35 bg-warn/10 px-3 py-2 text-xs leading-relaxed text-warn">
+                    <Warning size={15} className="mt-0.5 shrink-0" />
+                    <span>
+                      {t.tunnels.gamingCoefficientWarning.split('{factor}').join(tunGamingDupFactor)}
+                      {tunLinks.length > 0 && (
+                        <span className="mt-1 block">
+                          {t.tunnels.gamingCoefficientLinks.replace(
+                            '{names}',
+                            tunLinks.map((l) => inboundLabel(l.inbound_id)).join(', '),
+                          )}
+                        </span>
+                      )}
+                    </span>
+                  </div>
                   <div>
                     <label className="mb-1 block text-xs text-inkMuted">
                       {t.tunnels.gamingDupFactor}
@@ -1403,7 +1687,7 @@ export function TunnelsPage() {
                     ]}
                   />
                 </div>
-                {tunInboundId && (
+                {tunLinks.length > 0 && (
                   <div className="flex items-end pb-1">
                     <Switch
                       checked={tunSyncInboundProxy}

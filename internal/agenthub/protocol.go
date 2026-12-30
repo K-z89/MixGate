@@ -256,58 +256,99 @@ type HeartbeatPayload struct {
 	TorError          string                      `json:"tor_error,omitempty"`
 }
 
+type SyncTunnelForward struct {
+	InboundID           int64  `json:"inbound_id"`
+	InboundTag          string `json:"inbound_tag,omitempty"`
+	InboundProtocol     string `json:"inbound_protocol,omitempty"`
+	Domain              string `json:"domain,omitempty"`
+	ListenPort          int    `json:"listen_port"`
+	TargetHost          string `json:"target_host,omitempty"`
+	TargetPort          int    `json:"target_port"`
+	AcceptProxyProtocol bool   `json:"accept_proxy_protocol,omitempty"`
+}
+
 type SyncTunnelItem struct {
-	TunnelID                  int64  `json:"tunnel_id"`
-	Name                      string `json:"name"`
-	Role                      string `json:"role"`
-	Engine                    string `json:"engine"`
-	Mode                      string `json:"mode"`
-	Protocol                  string `json:"protocol"`
-	CarryTCP                  bool   `json:"carry_tcp"`
-	CarryUDP                  bool   `json:"carry_udp"`
-	Preset                    string `json:"preset,omitempty"`
-	ListenPort                int    `json:"listen_port"`
-	TargetHost                string `json:"target_host,omitempty"`
-	TargetPort                int    `json:"target_port"`
-	TransportPort             int    `json:"transport_port"`
-	PeerHost                  string `json:"peer_host"`
-	MTU                       int    `json:"mtu"`
-	KeepaliveSec              int    `json:"keepalive_sec"`
-	HeartbeatSec              int    `json:"heartbeat_sec,omitempty"`
-	PSK                       string `json:"psk"`
-	MuxConns                  int    `json:"mux_conns"`
-	ConnectionPool            int    `json:"connection_pool,omitempty"`
-	ChannelSize               int    `json:"channel_size,omitempty"`
-	NoDelay                   bool   `json:"nodelay"`
-	ObfsTLS                   bool   `json:"obfs_tls"`
-	WSPath                    string `json:"ws_path,omitempty"`
-	TrafficLimitBytes         int64  `json:"traffic_limit_bytes,omitempty"`
-	FallbackMode              string `json:"fallback_mode,omitempty"`
-	NoisePrivateKey           string `json:"noise_private_key,omitempty"`
-	NoisePublicKey            string `json:"noise_public_key,omitempty"`
-	TLSCertPath               string `json:"tls_cert_path,omitempty"`
-	TLSKeyPath                string `json:"tls_key_path,omitempty"`
-	TLSCertPEM                string `json:"tls_cert_pem,omitempty"`
-	TLSKeyPEM                 string `json:"tls_key_pem,omitempty"`
-	TLSCertFingerprint        string `json:"tls_cert_fingerprint,omitempty"`
-	PeerFingerprint           string `json:"peer_fingerprint,omitempty"`
-	SNI                       string `json:"sni,omitempty"`
-	AggressivePool            bool   `json:"aggressive_pool,omitempty"`
-	MuxVersion                int    `json:"mux_version,omitempty"`
-	MuxFrameSize              int    `json:"mux_framesize,omitempty"`
-	MuxReceiveBuffer          int    `json:"mux_recievebuffer,omitempty"`
-	MuxStreamBuffer           int    `json:"mux_streambuffer,omitempty"`
-	MSS                       int    `json:"mss,omitempty"`
-	SoRcvBuf                  int    `json:"so_rcvbuf,omitempty"`
-	SoSndBuf                  int    `json:"so_sndbuf,omitempty"`
-	DialTimeout               int    `json:"dial_timeout,omitempty"`
-	RetryInterval             int    `json:"retry_interval,omitempty"`
-	SendProxyProtocol         bool   `json:"send_proxy_protocol,omitempty"`
-	ProxyProtocolVersion      int    `json:"proxy_protocol_version,omitempty"`
-	TargetAcceptProxyProtocol bool   `json:"target_accept_proxy_protocol,omitempty"`
-	GamingStability           bool   `json:"gaming_stability,omitempty"`
-	GamingDupFactor           int    `json:"gaming_dup_factor,omitempty"`
-	Enabled                   bool   `json:"enabled"`
+	TunnelID                  int64               `json:"tunnel_id"`
+	Name                      string              `json:"name"`
+	Role                      string              `json:"role"`
+	Engine                    string              `json:"engine"`
+	Mode                      string              `json:"mode"`
+	Protocol                  string              `json:"protocol"`
+	CarryTCP                  bool                `json:"carry_tcp"`
+	CarryUDP                  bool                `json:"carry_udp"`
+	Preset                    string              `json:"preset,omitempty"`
+	ListenPort                int                 `json:"listen_port"`
+	TargetHost                string              `json:"target_host,omitempty"`
+	TargetPort                int                 `json:"target_port"`
+	TransportPort             int                 `json:"transport_port"`
+	PeerHost                  string              `json:"peer_host"`
+	MTU                       int                 `json:"mtu"`
+	KeepaliveSec              int                 `json:"keepalive_sec"`
+	HeartbeatSec              int                 `json:"heartbeat_sec,omitempty"`
+	PSK                       string              `json:"psk"`
+	MuxConns                  int                 `json:"mux_conns"`
+	ConnectionPool            int                 `json:"connection_pool,omitempty"`
+	ChannelSize               int                 `json:"channel_size,omitempty"`
+	NoDelay                   bool                `json:"nodelay"`
+	ObfsTLS                   bool                `json:"obfs_tls"`
+	WSPath                    string              `json:"ws_path,omitempty"`
+	TrafficLimitBytes         int64               `json:"traffic_limit_bytes,omitempty"`
+	FallbackMode              string              `json:"fallback_mode,omitempty"`
+	NoisePrivateKey           string              `json:"noise_private_key,omitempty"`
+	NoisePublicKey            string              `json:"noise_public_key,omitempty"`
+	TLSCertPath               string              `json:"tls_cert_path,omitempty"`
+	TLSKeyPath                string              `json:"tls_key_path,omitempty"`
+	TLSCertPEM                string              `json:"tls_cert_pem,omitempty"`
+	TLSKeyPEM                 string              `json:"tls_key_pem,omitempty"`
+	TLSCertFingerprint        string              `json:"tls_cert_fingerprint,omitempty"`
+	PeerFingerprint           string              `json:"peer_fingerprint,omitempty"`
+	SNI                       string              `json:"sni,omitempty"`
+	AggressivePool            bool                `json:"aggressive_pool,omitempty"`
+	MuxVersion                int                 `json:"mux_version,omitempty"`
+	MuxFrameSize              int                 `json:"mux_framesize,omitempty"`
+	MuxReceiveBuffer          int                 `json:"mux_recievebuffer,omitempty"`
+	MuxStreamBuffer           int                 `json:"mux_streambuffer,omitempty"`
+	MSS                       int                 `json:"mss,omitempty"`
+	SoRcvBuf                  int                 `json:"so_rcvbuf,omitempty"`
+	SoSndBuf                  int                 `json:"so_sndbuf,omitempty"`
+	DialTimeout               int                 `json:"dial_timeout,omitempty"`
+	RetryInterval             int                 `json:"retry_interval,omitempty"`
+	SendProxyProtocol         bool                `json:"send_proxy_protocol,omitempty"`
+	ProxyProtocolVersion      int                 `json:"proxy_protocol_version,omitempty"`
+	TargetAcceptProxyProtocol bool                `json:"target_accept_proxy_protocol,omitempty"`
+	GamingStability           bool                `json:"gaming_stability,omitempty"`
+	GamingDupFactor           int                 `json:"gaming_dup_factor,omitempty"`
+	Forwards                  []SyncTunnelForward `json:"forwards,omitempty"`
+	Enabled                   bool                `json:"enabled"`
+}
+
+func (item SyncTunnelItem) EffectiveForwards() []SyncTunnelForward {
+	if len(item.Forwards) > 0 {
+		out := make([]SyncTunnelForward, len(item.Forwards))
+		copy(out, item.Forwards)
+		for i := range out {
+			if out[i].ListenPort <= 0 {
+				out[i].ListenPort = item.ListenPort
+			}
+			if out[i].TargetPort <= 0 {
+				out[i].TargetPort = item.TargetPort
+			}
+			if out[i].TargetHost == "" {
+				out[i].TargetHost = item.TargetHost
+			}
+		}
+		return out
+	}
+	return []SyncTunnelForward{{
+		ListenPort:          item.ListenPort,
+		TargetHost:          item.TargetHost,
+		TargetPort:          item.TargetPort,
+		AcceptProxyProtocol: item.TargetAcceptProxyProtocol,
+	}}
+}
+
+func (item SyncTunnelItem) IsMultiForward() bool {
+	return len(item.EffectiveForwards()) > 1
 }
 
 type SyncTunnelsPayload struct {
@@ -317,18 +358,27 @@ type SyncTunnelsPayload struct {
 	Tunnels       []SyncTunnelItem `json:"tunnels"`
 }
 
+type TunnelLinkTelemetry struct {
+	InboundID  int64  `json:"inbound_id"`
+	ListenPort int    `json:"listen_port"`
+	TargetPort int    `json:"target_port"`
+	Status     string `json:"status"`
+	LastError  string `json:"last_error,omitempty"`
+}
+
 type TunnelTelemetryItem struct {
-	TunnelID    int64   `json:"tunnel_id"`
-	Role        string  `json:"role,omitempty"`
-	Status      string  `json:"status"`
-	LatencyMs   float64 `json:"latency_ms"`
-	JitterMs    float64 `json:"jitter_ms,omitempty"`
-	PacketLoss  float64 `json:"packet_loss"`
-	RxBytes     int64   `json:"rx_bytes"`
-	TxBytes     int64   `json:"tx_bytes"`
-	ActiveConns int     `json:"active_conns,omitempty"`
-	LastError   string  `json:"last_error,omitempty"`
-	Diagnostic  string  `json:"diagnostic,omitempty"`
+	TunnelID    int64                 `json:"tunnel_id"`
+	Role        string                `json:"role,omitempty"`
+	Status      string                `json:"status"`
+	LatencyMs   float64               `json:"latency_ms"`
+	JitterMs    float64               `json:"jitter_ms,omitempty"`
+	PacketLoss  float64               `json:"packet_loss"`
+	RxBytes     int64                 `json:"rx_bytes"`
+	TxBytes     int64                 `json:"tx_bytes"`
+	ActiveConns int                   `json:"active_conns,omitempty"`
+	LastError   string                `json:"last_error,omitempty"`
+	Diagnostic  string                `json:"diagnostic,omitempty"`
+	Links       []TunnelLinkTelemetry `json:"links,omitempty"`
 }
 
 type TestTunnelRequestPayload struct {

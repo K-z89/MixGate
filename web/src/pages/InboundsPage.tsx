@@ -235,6 +235,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
   const [totalFlowGB, setTotalFlowGB] = useState('0');
   const [expiryDate, setExpiryDate] = useState('');
   const [trafficReset, setTrafficReset] = useState('never');
+  const [trafficCoefficient, setTrafficCoefficient] = useState('1');
   const [enabled, setEnabled] = useState(true);
 
   const [wgIface, setWgIface] = useState('wg0');
@@ -744,6 +745,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
     setTotalFlowGB('0');
     setExpiryDate('');
     setTrafficReset('never');
+    setTrafficCoefficient('1');
     setEnabled(true);
     setNetwork('raw');
     setSecurity('reality');
@@ -793,6 +795,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
     setListenPort(String(inb.listen_port));
     setSubOrder(String(inb.sub_order ?? 0));
     setTrafficReset(inb.traffic_reset || 'never');
+    setTrafficCoefficient(String(inb.traffic_coefficient ?? 1));
     setEnabled(inb.enabled);
 
     let p: Record<string, any> = {};
@@ -1162,6 +1165,12 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       setActiveTab('security');
       return;
     }
+    const coefficientNum = Number(trafficCoefficient);
+    if (!editingRemote && !nodeId.startsWith('panel:') && (!Number.isFinite(coefficientNum) || coefficientNum <= 0)) {
+      setFormError(t.inbounds.coefficientInvalid);
+      setActiveTab('basic');
+      return;
+    }
     const settings = buildSettingsObject();
     const gbNum = Number(totalFlowGB);
     const totalBytesVal = Number.isFinite(gbNum) && gbNum > 0 ? Math.round(gbNum * 1024 * 1024 * 1024) : 0;
@@ -1200,6 +1209,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
           total_bytes: totalBytesVal,
           expiry_time: expiryUnix,
           traffic_reset: trafficReset,
+          traffic_coefficient: coefficientNum,
           enabled,
         },
       });
@@ -1253,6 +1263,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
         total_bytes: totalBytesVal,
         expiry_time: expiryUnix,
         traffic_reset: trafficReset,
+        traffic_coefficient: coefficientNum,
         enabled,
       });
     }
@@ -1263,6 +1274,53 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
     if (engine === 'xray') return <Badge tone="neutral">{t.inbounds.engineXray}</Badge>;
     if (engine === 'mtproto') return <Badge tone="amber">{t.inbounds.engineMTProto}</Badge>;
     return <Badge tone="neutral">{t.inbounds.engineClassicVPN}</Badge>;
+  };
+
+  const formatCoefficient = (value: number): string =>
+    String(Number(value.toFixed(3)));
+
+  const coefficientSourceLabel = (inb: Inbound): string => {
+    const source = (inb.coefficient_source || '').trim();
+    if (!source) return '';
+    const gaming = source.match(/^gaming_x([0-9]+(?:\.[0-9]+)?):(.+)$/);
+    if (gaming) {
+      return t.inbounds.coefficientGamingSource
+        .replace('{name}', gaming[2])
+        .replace('{factor}', gaming[1]);
+    }
+    return t.inbounds.coefficientSource.replace('{source}', source);
+  };
+
+  const renderCoefficientBadge = (inb: Inbound) => {
+    const base = inb.traffic_coefficient ?? 1;
+    const effective = inb.effective_coefficient ?? base;
+    const sourceLabel = coefficientSourceLabel(inb);
+    if (base === 1 && effective === 1 && !sourceLabel) {
+      return null;
+    }
+    const gamingDriven = effective !== base || sourceLabel !== '';
+    const tooltip = [
+      t.inbounds.coefficientBase.replace('{value}', formatCoefficient(base)),
+      t.inbounds.coefficientEffective.replace('{value}', formatCoefficient(effective)),
+      sourceLabel,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    return (
+      <Tooltip content={tooltip}>
+        <Badge tone={gamingDriven ? 'amber' : 'neutral'} className="max-w-full font-mono">
+          <span dir="ltr" className="shrink-0">
+            x{formatCoefficient(effective)}
+          </span>
+          {effective !== base && (
+            <span dir="ltr" className="shrink-0 opacity-75">
+              ({t.inbounds.coefficientBase.replace('{value}', formatCoefficient(base))})
+            </span>
+          )}
+          {sourceLabel && <span className="max-w-[140px] truncate">{sourceLabel}</span>}
+        </Badge>
+      </Tooltip>
+    );
   };
 
   const is3xUISupportedProtocol = (p: InboundProtocol) =>
@@ -1721,6 +1779,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
                         {inb.protocol.toUpperCase()}
                       </Badge>
                       {engineBadge(inb.engine)}
+                      {renderCoefficientBadge(inb)}
                     </div>
                   </td>
                   <td className="px-4">
@@ -1874,6 +1933,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
               <div className="flex flex-wrap items-center gap-1.5">
                 <Badge tone="neutral" className="font-mono">{inb.protocol.toUpperCase()}</Badge>
                 {engineBadge(inb.engine)}
+                {renderCoefficientBadge(inb)}
                 <span dir="ltr" className="mg-sharp px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-inkSecondary">
                   ↑ {formatBytes(inb.tx_rate ?? 0)}/s · <span className="text-ok">↓ {formatBytes(inb.rx_rate ?? 0)}/s</span>
                 </span>
@@ -2193,6 +2253,63 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
                     onChange={(e) => setTotalFlowGB(e.target.value)}
                   />
                 </div>
+                {!editingRemote && !nodeId.startsWith('panel:') && (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                      {t.inbounds.trafficCoefficient}
+                    </label>
+                    <UnitInput
+                      unit="x"
+                      type="text"
+                      inputMode="decimal"
+                      dir="ltr"
+                      className="font-mono"
+                      value={trafficCoefficient}
+                      onChange={(e) => setTrafficCoefficient(e.target.value)}
+                      placeholder="1"
+                    />
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {['0.5', '1', '2', '3'].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          dir="ltr"
+                          onClick={() => setTrafficCoefficient(preset)}
+                          className={cn(
+                            'mg-sharp px-2 py-0.5 font-mono text-[11px] font-medium transition-colors',
+                            trafficCoefficient === preset
+                              ? 'border-accent bg-accent/12 text-ink'
+                              : 'bg-subtle text-inkMuted hover:border-hairlineHover hover:text-ink',
+                          )}
+                        >
+                          x{preset}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="mt-1 text-[10px] leading-relaxed text-inkMuted">
+                      {t.inbounds.trafficCoefficientHint}
+                    </div>
+                    {editing &&
+                      ((editing.effective_coefficient ?? editing.traffic_coefficient ?? 1) !==
+                        (editing.traffic_coefficient ?? 1) ||
+                        coefficientSourceLabel(editing) !== '') && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          {renderCoefficientBadge(editing)}
+                          <span className="text-[11px] text-inkMuted">
+                            {t.inbounds.coefficientEffective.replace(
+                              '{value}',
+                              formatCoefficient(
+                                editing.effective_coefficient ?? editing.traffic_coefficient ?? 1,
+                              ),
+                            )}
+                            {coefficientSourceLabel(editing)
+                              ? ` · ${coefficientSourceLabel(editing)}`
+                              : ''}
+                          </span>
+                        </div>
+                      )}
+                  </div>
+                )}
                 <div>
                   <label className="mb-1 block text-xs font-medium text-inkSecondary">
                     {t.inbounds.expiryDate}

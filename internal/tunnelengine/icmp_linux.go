@@ -4,6 +4,7 @@ package tunnelengine
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -23,7 +24,23 @@ const (
 	icmpFrameReg        byte = 0x31
 	icmpFrameData       byte = 0x32
 	icmpFrameProbe      byte = 0x33
+	icmpFrameDataV2     byte = 0x34
 )
+
+type icmpIranSession struct {
+	id         uint32
+	linkIdx    int
+	listenConn *net.UDPConn
+	clientAddr *net.UDPAddr
+	lastActive atomic.Int64
+}
+
+type icmpForeignSession struct {
+	id         uint32
+	linkIdx    int
+	conn       *net.UDPConn
+	lastActive atomic.Int64
+}
 
 type icmpRunner struct {
 	cfg    agenthub.SyncTunnelItem
@@ -33,10 +50,16 @@ type icmpRunner struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	rawConn    net.PacketConn
-	listenConn *net.UDPConn
-	icmpID     uint16
-	seq        atomic.Uint32
+	rawConn     net.PacketConn
+	listenConn  *net.UDPConn
+	listenConns []*net.UDPConn
+	icmpID      uint16
+	seq         atomic.Uint32
+
+	sessMu          sync.Mutex
+	iranSessions    map[string]*icmpIranSession
+	iranByID        map[uint32]*icmpIranSession
+	foreignSessions map[uint32]*icmpForeignSession
 
 	peerMu       sync.RWMutex
 	peerIP       net.Addr
@@ -56,14 +79,17 @@ func startICMPTunnel(parent context.Context, cfg agenthub.SyncTunnelItem, stats 
 	}
 	ctx, cancel := context.WithCancel(parent)
 	r := &icmpRunner{
-		cfg:          cfg,
-		preset:       ResolvePreset(cfg),
-		stats:        stats,
-		ctx:          ctx,
-		cancel:       cancel,
-		rawConn:      rawConn,
-		icmpID:       uint16((cfg.TunnelID & 0x7FFF) | 0x4D00),
-		probeWaiters: make(map[uint64]chan int64),
+		cfg:             cfg,
+		preset:          ResolvePreset(cfg),
+		stats:           stats,
+		ctx:             ctx,
+		cancel:          cancel,
+		rawConn:         rawConn,
+		icmpID:          uint16((cfg.TunnelID & 0x7FFF) | 0x4D00),
+		probeWaiters:    make(map[uint64]chan int64),
+		iranSessions:    make(map[string]*icmpIranSession),
+		iranByID:        make(map[uint32]*icmpIranSession),
+		foreignSessions: make(map[uint32]*icmpForeignSession),
 	}
 
 	if cfg.Role == "iran" {
@@ -88,6 +114,14 @@ func (r *icmpRunner) Stop() {
 	if r.listenConn != nil {
 		_ = r.listenConn.Close()
 	}
+	for _, conn := range r.listenConns {
+		_ = conn.Close()
+	}
+	r.sessMu.Lock()
+	for _, sess := range r.foreignSessions {
+		_ = sess.conn.Close()
+	}
+	r.sessMu.Unlock()
 	r.stats.activeConns.Store(0)
 	r.wg.Wait()
 }
@@ -118,16 +152,58 @@ func buildICMPPacket(msgType byte, id, seq uint16, payload []byte) []byte {
 	return pkt
 }
 
+func randomICMPSessionID(existing map[uint32]*icmpIranSession) uint32 {
+	for {
+		var b [4]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return uint32(time.Now().UnixNano())
+		}
+		id := binary.BigEndian.Uint32(b[:])
+		if id != 0 {
+			if _, taken := existing[id]; !taken {
+				return id
+			}
+		}
+	}
+}
+
 func (r *icmpRunner) startIran() error {
-	uAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", r.cfg.ListenPort))
-	if err != nil {
-		return err
+	forwards := r.cfg.EffectiveForwards()
+	listenByIdx := make(map[int]*net.UDPConn, len(forwards))
+	var listenErrs []string
+	for idx, fwd := range forwards {
+		uAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", fwd.ListenPort))
+		if err != nil {
+			r.stats.SetLinkError(fwd.InboundID, err.Error())
+			listenErrs = append(listenErrs, err.Error())
+			continue
+		}
+		uConn, err := net.ListenUDP("udp", uAddr)
+		if err != nil {
+			msg := fmt.Sprintf("icmp udp listen :%d: %v", fwd.ListenPort, err)
+			r.stats.SetLinkError(fwd.InboundID, msg)
+			listenErrs = append(listenErrs, msg)
+			continue
+		}
+		listenByIdx[idx] = uConn
+		r.listenConns = append(r.listenConns, uConn)
+		if r.listenConn == nil {
+			r.listenConn = uConn
+		}
+		if len(forwards) > 1 {
+			r.stats.SetLinkError(fwd.InboundID, "")
+		}
 	}
-	uConn, err := net.ListenUDP("udp", uAddr)
-	if err != nil {
-		return fmt.Errorf("icmp udp listen :%d: %w", r.cfg.ListenPort, err)
+	if len(listenByIdx) == 0 {
+		if len(listenErrs) > 0 {
+			return errors.New(listenErrs[0])
+		}
+		return errors.New("icmp udp listen failed")
 	}
-	r.listenConn = uConn
+	if len(listenErrs) > 0 {
+		r.stats.setError("partial forward failure: " + listenErrs[0])
+	}
+	uConn := r.listenConn
 
 	var lastClientMu sync.RWMutex
 	var lastClient *net.UDPAddr
@@ -135,7 +211,7 @@ func (r *icmpRunner) startIran() error {
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		buf := make([]byte, 2048)
+		buf := make([]byte, 4096)
 		for {
 			n, from, rErr := r.rawConn.ReadFrom(buf)
 			if rErr != nil {
@@ -185,42 +261,81 @@ func (r *icmpRunner) startIran() error {
 					r.stats.txBytes.Add(int64(len(data)))
 					_, _ = uConn.WriteToUDP(data, cli)
 				}
+			case icmpFrameDataV2:
+				if len(payload) < 10 {
+					continue
+				}
+				linkIdx := int(binary.BigEndian.Uint16(payload[4:6]))
+				sessionID := binary.BigEndian.Uint32(payload[6:10])
+				data := payload[10:]
+				r.sessMu.Lock()
+				sess := r.iranByID[sessionID]
+				r.sessMu.Unlock()
+				if sess != nil && sess.linkIdx == linkIdx && len(data) > 0 {
+					sess.lastActive.Store(time.Now().UnixNano())
+					r.stats.txBytes.Add(int64(len(data)))
+					_, _ = sess.listenConn.WriteToUDP(data, sess.clientAddr)
+				}
 			}
 		}
 	}()
 
-	r.wg.Add(1)
-	go func() {
-		defer r.wg.Done()
-		buf := make([]byte, 1500)
-		for {
-			n, clientAddr, rErr := uConn.ReadFromUDP(buf)
-			if rErr != nil {
-				if r.ctx.Err() != nil {
-					return
+	for idx, conn := range listenByIdx {
+		r.wg.Add(1)
+		go func(linkIdx int, listen *net.UDPConn) {
+			defer r.wg.Done()
+			buf := make([]byte, 2048)
+			for {
+				n, clientAddr, rErr := listen.ReadFromUDP(buf)
+				if rErr != nil {
+					if r.ctx.Err() != nil {
+						return
+					}
+					continue
 				}
-				continue
+				lastClientMu.Lock()
+				lastClient = clientAddr
+				lastClientMu.Unlock()
+				r.peerMu.RLock()
+				peer := r.peerIP
+				r.peerMu.RUnlock()
+				if peer == nil {
+					continue
+				}
+				var frame []byte
+				if r.cfg.IsMultiForward() {
+					key := fmt.Sprintf("%d|%s", linkIdx, clientAddr.String())
+					r.sessMu.Lock()
+					sess, ok := r.iranSessions[key]
+					if !ok {
+						sess = &icmpIranSession{id: randomICMPSessionID(r.iranByID), linkIdx: linkIdx, listenConn: listen, clientAddr: clientAddr}
+						r.iranSessions[key] = sess
+						r.iranByID[sess.id] = sess
+					}
+					r.sessMu.Unlock()
+					sess.lastActive.Store(time.Now().UnixNano())
+					frame = make([]byte, 10+n)
+					frame[0] = authMagic0
+					frame[1] = authMagic1
+					frame[2] = authVer
+					frame[3] = icmpFrameDataV2
+					binary.BigEndian.PutUint16(frame[4:6], uint16(linkIdx))
+					binary.BigEndian.PutUint32(frame[6:10], sess.id)
+					copy(frame[10:], buf[:n])
+				} else {
+					frame = make([]byte, 4+n)
+					frame[0] = authMagic0
+					frame[1] = authMagic1
+					frame[2] = authVer
+					frame[3] = icmpFrameData
+					copy(frame[4:], buf[:n])
+				}
+				r.stats.rxBytes.Add(int64(n))
+				pkt := buildICMPPacket(icmpTypeEchoReply, r.icmpID, uint16(r.seq.Add(1)), frame)
+				_, _ = r.rawConn.WriteTo(pkt, peer)
 			}
-			lastClientMu.Lock()
-			lastClient = clientAddr
-			lastClientMu.Unlock()
-			r.peerMu.RLock()
-			peer := r.peerIP
-			r.peerMu.RUnlock()
-			if peer == nil {
-				continue
-			}
-			frame := make([]byte, 4+n)
-			frame[0] = authMagic0
-			frame[1] = authMagic1
-			frame[2] = authVer
-			frame[3] = icmpFrameData
-			copy(frame[4:], buf[:n])
-			r.stats.rxBytes.Add(int64(n))
-			pkt := buildICMPPacket(icmpTypeEchoReply, r.icmpID, uint16(r.seq.Add(1)), frame)
-			_, _ = r.rawConn.WriteTo(pkt, peer)
-		}
-	}()
+		}(idx, conn)
+	}
 	return nil
 }
 
@@ -291,6 +406,72 @@ func (r *icmpRunner) startForeign() error {
 					pkt := buildICMPPacket(icmpTypeEchoRequest, r.icmpID, uint16(r.seq.Add(1)), resp)
 					_, _ = r.rawConn.WriteTo(pkt, ipAddr)
 				}
+			case icmpFrameDataV2:
+				if len(payload) < 10 {
+					continue
+				}
+				linkIdx := int(binary.BigEndian.Uint16(payload[4:6]))
+				sessionID := binary.BigEndian.Uint32(payload[6:10])
+				data := payload[10:]
+				forwards := r.cfg.EffectiveForwards()
+				if linkIdx < 0 || linkIdx >= len(forwards) {
+					continue
+				}
+				r.sessMu.Lock()
+				sess, ok := r.foreignSessions[sessionID]
+				r.sessMu.Unlock()
+				if ok && sess.linkIdx != linkIdx {
+					continue
+				}
+				if !ok {
+					fwd := forwards[linkIdx]
+					host := fwd.TargetHost
+					if host == "" || host == "0.0.0.0" || host == "::" {
+						host = resolveTargetHost(r.cfg)
+					}
+					targetAddr, tErr := net.ResolveUDPAddr("udp", net.JoinHostPort(host, fmt.Sprintf("%d", fwd.TargetPort)))
+					if tErr != nil {
+						continue
+					}
+					conn, dErr := net.DialUDP("udp", nil, targetAddr)
+					if dErr != nil {
+						r.stats.SetLinkError(fwd.InboundID, dErr.Error())
+						continue
+					}
+					sess = &icmpForeignSession{id: sessionID, linkIdx: linkIdx, conn: conn}
+					r.sessMu.Lock()
+					r.foreignSessions[sessionID] = sess
+					r.sessMu.Unlock()
+					r.wg.Add(1)
+					go func(fs *icmpForeignSession) {
+						defer r.wg.Done()
+						rb := make([]byte, 2048)
+						for {
+							rn, rErr := fs.conn.Read(rb)
+							if rErr != nil {
+								if r.ctx.Err() != nil {
+									return
+								}
+								continue
+							}
+							fs.lastActive.Store(time.Now().UnixNano())
+							frame := make([]byte, 10+rn)
+							frame[0] = authMagic0
+							frame[1] = authMagic1
+							frame[2] = authVer
+							frame[3] = icmpFrameDataV2
+							binary.BigEndian.PutUint16(frame[4:6], uint16(fs.linkIdx))
+							binary.BigEndian.PutUint32(frame[6:10], fs.id)
+							copy(frame[10:], rb[:rn])
+							r.stats.txBytes.Add(int64(rn))
+							pkt := buildICMPPacket(icmpTypeEchoRequest, r.icmpID, uint16(r.seq.Add(1)), frame)
+							_, _ = r.rawConn.WriteTo(pkt, ipAddr)
+						}
+					}(sess)
+				}
+				sess.lastActive.Store(time.Now().UnixNano())
+				r.stats.rxBytes.Add(int64(len(data)))
+				_, _ = sess.conn.Write(data)
 			case icmpFrameData:
 				data := payload[4:]
 				r.stats.rxBytes.Add(int64(len(data)))

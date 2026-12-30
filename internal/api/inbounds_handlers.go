@@ -42,6 +42,7 @@ type inboundPayload struct {
 	TotalBytes          *int64          `json:"total_bytes"`
 	ExpiryTime          *int64          `json:"expiry_time"`
 	TrafficReset        *string         `json:"traffic_reset"`
+	TrafficCoefficient  *float64        `json:"traffic_coefficient"`
 	Enabled             *bool           `json:"enabled"`
 }
 
@@ -114,6 +115,7 @@ func (s *Server) handleListInbounds(w http.ResponseWriter, r *http.Request) {
 		list = filterInboundsForReseller(admin, list)
 	}
 	_ = s.store.PopulateInboundClientStats(r.Context(), list, time.Now().UTC())
+	_ = s.store.PopulateInboundCoefficients(r.Context(), list)
 	if s.hub != nil {
 		s.hub.EnrichInboundsWithLiveMetrics(list)
 	}
@@ -151,6 +153,10 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ListenPort < 1 || req.ListenPort > 65535 {
 		writeError(w, http.StatusBadRequest, "listen_port must be between 1 and 65535")
+		return
+	}
+	if req.TrafficCoefficient != nil && !database.ValidTrafficCoefficient(*req.TrafficCoefficient) {
+		writeError(w, http.StatusBadRequest, "traffic_coefficient must be greater than 0 and at most 10")
 		return
 	}
 
@@ -218,6 +224,10 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	if req.SubOrder != nil {
 		subOrder = *req.SubOrder
 	}
+	trafficCoefficient := 1.0
+	if req.TrafficCoefficient != nil {
+		trafficCoefficient = *req.TrafficCoefficient
+	}
 
 	inb := &models.Inbound{
 		NodeID:              req.NodeID,
@@ -232,6 +242,7 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		TotalBytes:          totalBytes,
 		ExpiryTime:          expiryTime,
 		TrafficReset:        trafficReset,
+		TrafficCoefficient:  trafficCoefficient,
 		Enabled:             enabled,
 	}
 	id, err := s.store.CreateInbound(r.Context(), inb)
@@ -248,6 +259,7 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), created.NodeID)
 	}
+	_ = s.store.PopulateInboundCoefficient(r.Context(), created)
 	if admin.Role != models.RoleSuperAdmin {
 		redactInboundSecrets(created)
 	}
@@ -355,6 +367,13 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled
 	}
+	if req.TrafficCoefficient != nil {
+		if !database.ValidTrafficCoefficient(*req.TrafficCoefficient) {
+			writeError(w, http.StatusBadRequest, "traffic_coefficient must be greater than 0 and at most 10")
+			return
+		}
+		existing.TrafficCoefficient = *req.TrafficCoefficient
+	}
 
 	if err := s.store.UpdateInbound(r.Context(), existing); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update inbound")
@@ -374,6 +393,7 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 			s.pushTunnelSync(r.Context(), affectedTunnelNodes...)
 		}
 	}
+	_ = s.store.PopulateInboundCoefficient(r.Context(), updated)
 	if admin.Role != models.RoleSuperAdmin {
 		redactInboundSecrets(updated)
 	}
@@ -420,6 +440,7 @@ func (s *Server) handleResetInboundTraffic(w http.ResponseWriter, r *http.Reques
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), updated.NodeID)
 	}
+	_ = s.store.PopulateInboundCoefficient(r.Context(), updated)
 	if admin.Role != models.RoleSuperAdmin {
 		redactInboundSecrets(updated)
 	}
@@ -453,11 +474,20 @@ func (s *Server) cascadeInboundUpdate(ctx context.Context, oldInb, updated *mode
 		for i := range tunnels {
 			t := tunnels[i]
 			changed := false
-			if oldInb.ListenPort != updated.ListenPort && t.TargetPort == oldInb.ListenPort {
-				t.TargetPort = updated.ListenPort
-				changed = true
+			if oldInb.ListenPort != updated.ListenPort {
+				_ = s.store.UpdateTunnelLinkTargetPort(ctx, t.ID, updated.ID, oldInb.ListenPort, updated.ListenPort)
+				for i := range t.Inbounds {
+					if t.Inbounds[i].InboundID == updated.ID && t.Inbounds[i].TargetPort == oldInb.ListenPort {
+						t.Inbounds[i].TargetPort = updated.ListenPort
+						changed = true
+					}
+				}
+				if t.TargetPort == oldInb.ListenPort && len(t.Inbounds) > 0 && t.Inbounds[0].InboundID == updated.ID {
+					t.TargetPort = updated.ListenPort
+					changed = true
+				}
 			}
-			if oldCarryUDP != newCarryUDP {
+			if oldCarryUDP != newCarryUDP && len(t.Inbounds) <= 1 {
 				t.Config.CarryUDP = newCarryUDP
 				if t.Config.CarryTCP && t.Config.CarryUDP {
 					t.Protocol = "both"
@@ -759,12 +789,16 @@ func (s *Server) handleDeleteInbound(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "inbound is outside your allowed scope")
 		return
 	}
+	affectedTunnels, _ := s.store.ListTunnelsByInbound(r.Context(), id)
 	if err := s.store.DeleteInbound(r.Context(), id); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to delete inbound")
 		return
 	}
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), existing.NodeID)
+	}
+	for _, tun := range affectedTunnels {
+		s.pushTunnelSync(r.Context(), tun.IranNodeID, tun.ForeignNodeID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
 }
@@ -893,6 +927,7 @@ func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
 		TotalBytes:          src.TotalBytes,
 		ExpiryTime:          src.ExpiryTime,
 		TrafficReset:        src.TrafficReset,
+		TrafficCoefficient:  src.TrafficCoefficient,
 		Enabled:             src.Enabled,
 	}
 	newID, err := s.store.CreateInbound(r.Context(), cloneObj)
@@ -908,6 +943,7 @@ func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), created.NodeID)
 	}
+	_ = s.store.PopulateInboundCoefficient(r.Context(), created)
 	redactInboundSecrets(created)
 	writeJSON(w, http.StatusCreated, map[string]any{"inbound": created})
 }

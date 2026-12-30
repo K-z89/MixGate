@@ -55,6 +55,150 @@ func unmarshalStoredTunnelConfig(raw string, dst *models.TunnelConfig) error {
 	return nil
 }
 
+func normalizeTunnelLinks(tun *models.Tunnel) []models.TunnelInboundLink {
+	if tun == nil {
+		return nil
+	}
+	raw := tun.Inbounds
+	if raw == nil && tun.InboundID != nil && *tun.InboundID > 0 {
+		raw = []models.TunnelInboundLink{{InboundID: *tun.InboundID, ListenPort: tun.ListenPort, TargetPort: tun.TargetPort}}
+	}
+	seen := make(map[int64]bool, len(raw))
+	out := make([]models.TunnelInboundLink, 0, len(raw))
+	for _, link := range raw {
+		if link.InboundID <= 0 || seen[link.InboundID] {
+			continue
+		}
+		seen[link.InboundID] = true
+		link.Domain = strings.TrimSpace(link.Domain)
+		out = append(out, link)
+	}
+	return out
+}
+
+func applyFirstLinkToTunnel(tun *models.Tunnel, links []models.TunnelInboundLink) {
+	if len(links) == 0 {
+		tun.InboundID = nil
+		tun.InboundTag = ""
+		tun.InboundProtocol = ""
+		return
+	}
+	first := links[0]
+	id := first.InboundID
+	tun.InboundID = &id
+	if first.InboundTag != "" {
+		tun.InboundTag = first.InboundTag
+	}
+	if first.InboundProtocol != "" {
+		tun.InboundProtocol = first.InboundProtocol
+	}
+	if first.ListenPort > 0 {
+		tun.ListenPort = first.ListenPort
+	}
+	if first.TargetPort > 0 {
+		tun.TargetPort = first.TargetPort
+	}
+}
+
+func (s *Store) replaceTunnelLinks(ctx context.Context, tunnelID int64, links []models.TunnelInboundLink) error {
+	if _, err := s.exec(ctx, "DELETE FROM tunnel_inbounds WHERE tunnel_id = ?", tunnelID); err != nil {
+		return fmt.Errorf("clear tunnel inbound links: %w", err)
+	}
+	for i, link := range links {
+		if _, err := s.exec(ctx, `
+			INSERT INTO tunnel_inbounds (tunnel_id, inbound_id, domain, listen_port, target_port, sort_order)
+			VALUES (?, ?, ?, ?, ?, ?)
+		`, tunnelID, link.InboundID, link.Domain, link.ListenPort, link.TargetPort, i); err != nil {
+			return fmt.Errorf("insert tunnel inbound link: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) loadTunnelLinks(ctx context.Context) (map[int64][]models.TunnelInboundLink, error) {
+	rows, err := s.query(ctx, `
+		SELECT ti.tunnel_id, ti.inbound_id, COALESCE(i.tag, ''), COALESCE(i.protocol, ''), ti.domain, ti.listen_port, ti.target_port
+		FROM tunnel_inbounds ti
+		LEFT JOIN inbounds i ON i.id = ti.inbound_id
+		ORDER BY ti.tunnel_id ASC, ti.sort_order ASC, ti.inbound_id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("load tunnel inbound links: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[int64][]models.TunnelInboundLink)
+	for rows.Next() {
+		var tunnelID int64
+		var link models.TunnelInboundLink
+		if err := rows.Scan(&tunnelID, &link.InboundID, &link.InboundTag, &link.InboundProtocol, &link.Domain, &link.ListenPort, &link.TargetPort); err != nil {
+			return nil, fmt.Errorf("scan tunnel inbound link: %w", err)
+		}
+		out[tunnelID] = append(out[tunnelID], link)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) populateTunnelLinks(ctx context.Context, tunnels []models.Tunnel) error {
+	if len(tunnels) == 0 {
+		return nil
+	}
+	byTunnel, err := s.loadTunnelLinks(ctx)
+	if err != nil {
+		return err
+	}
+	for i := range tunnels {
+		links := byTunnel[tunnels[i].ID]
+		if len(links) == 0 && tunnels[i].InboundID != nil && *tunnels[i].InboundID > 0 {
+			links = []models.TunnelInboundLink{{
+				InboundID:       *tunnels[i].InboundID,
+				InboundTag:      tunnels[i].InboundTag,
+				InboundProtocol: tunnels[i].InboundProtocol,
+				ListenPort:      tunnels[i].ListenPort,
+				TargetPort:      tunnels[i].TargetPort,
+			}}
+		}
+		if links == nil {
+			links = []models.TunnelInboundLink{}
+		}
+		tunnels[i].Inbounds = links
+		applyFirstLinkToTunnel(&tunnels[i], links)
+	}
+	return nil
+}
+
+func (s *Store) ListTunnelInboundLinks(ctx context.Context, tunnelID int64) ([]models.TunnelInboundLink, error) {
+	tun, err := s.GetTunnelByID(ctx, tunnelID)
+	if err != nil {
+		return nil, err
+	}
+	return tun.Inbounds, nil
+}
+
+func (s *Store) UpdateTunnelLinkTargetPort(ctx context.Context, tunnelID, inboundID int64, oldPort, newPort int) error {
+	_, err := s.exec(ctx, `
+		UPDATE tunnel_inbounds SET target_port = ?
+		WHERE tunnel_id = ? AND inbound_id = ? AND target_port = ?
+	`, newPort, tunnelID, inboundID, oldPort)
+	return err
+}
+
+func (s *Store) ResyncTunnelLegacyLink(ctx context.Context, tunnelID int64) error {
+	linksByTunnel, err := s.loadTunnelLinks(ctx)
+	if err != nil {
+		return err
+	}
+	links := linksByTunnel[tunnelID]
+	if len(links) == 0 {
+		_, err = s.exec(ctx, "UPDATE tunnels SET inbound_id = NULL WHERE id = ?", tunnelID)
+		return err
+	}
+	first := links[0]
+	_, err = s.exec(ctx, `
+		UPDATE tunnels SET inbound_id = ?, listen_port = ?, target_port = ? WHERE id = ?
+	`, first.InboundID, first.ListenPort, first.TargetPort, tunnelID)
+	return err
+}
+
 func (s *Store) CreateTunnel(ctx context.Context, tun *models.Tunnel) (*models.Tunnel, error) {
 	pskEnc := ""
 	if tun.PSK != "" {
@@ -91,6 +235,8 @@ func (s *Store) CreateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 		tun.Status = "pending"
 	}
 
+	links := normalizeTunnelLinks(tun)
+	applyFirstLinkToTunnel(tun, links)
 	var inboundID any
 	if tun.InboundID != nil && *tun.InboundID > 0 {
 		inboundID = *tun.InboundID
@@ -119,12 +265,25 @@ func (s *Store) CreateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 	if err != nil {
 		return nil, fmt.Errorf("insert tunnel: %w", err)
 	}
+	if err := s.replaceTunnelLinks(ctx, id, links); err != nil {
+		_, _ = s.exec(ctx, "DELETE FROM tunnels WHERE id = ?", id)
+		return nil, err
+	}
+	s.InvalidateCoefficientCache()
 	return s.GetTunnelByID(ctx, id)
 }
 
 func (s *Store) GetTunnelByID(ctx context.Context, id int64) (*models.Tunnel, error) {
 	row := s.queryRow(ctx, tunnelSelectQuery+" WHERE t.id = ?", id)
-	return s.scanTunnel(row)
+	tun, err := s.scanTunnel(row)
+	if err != nil {
+		return nil, err
+	}
+	list := []models.Tunnel{*tun}
+	if err := s.populateTunnelLinks(ctx, list); err != nil {
+		return nil, err
+	}
+	return &list[0], nil
 }
 
 func (s *Store) ListTunnels(ctx context.Context, nodeID int64) ([]models.Tunnel, error) {
@@ -150,11 +309,17 @@ func (s *Store) ListTunnels(ctx context.Context, nodeID int64) ([]models.Tunnel,
 		}
 		out = append(out, *item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.populateTunnelLinks(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Store) ListTunnelsByInbound(ctx context.Context, inboundID int64) ([]models.Tunnel, error) {
-	rows, err := s.query(ctx, tunnelSelectQuery+" WHERE t.inbound_id = ? ORDER BY t.created_at ASC, t.id ASC", inboundID)
+	rows, err := s.query(ctx, tunnelSelectQuery+" WHERE t.inbound_id = ? OR EXISTS (SELECT 1 FROM tunnel_inbounds ti WHERE ti.tunnel_id = t.id AND ti.inbound_id = ?) ORDER BY t.created_at ASC, t.id ASC", inboundID, inboundID)
 	if err != nil {
 		return nil, fmt.Errorf("list tunnels by inbound: %w", err)
 	}
@@ -168,7 +333,13 @@ func (s *Store) ListTunnelsByInbound(ctx context.Context, inboundID int64) ([]mo
 		}
 		out = append(out, *item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.populateTunnelLinks(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Store) UpdateTunnel(ctx context.Context, tun *models.Tunnel) (*models.Tunnel, error) {
@@ -195,6 +366,8 @@ func (s *Store) UpdateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 		engine = "native"
 	}
 
+	links := normalizeTunnelLinks(tun)
+	applyFirstLinkToTunnel(tun, links)
 	var inboundID any
 	if tun.InboundID != nil && *tun.InboundID > 0 {
 		inboundID = *tun.InboundID
@@ -230,6 +403,10 @@ func (s *Store) UpdateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 	if affected == 0 {
 		return nil, ErrNotFound
 	}
+	if err := s.replaceTunnelLinks(ctx, tun.ID, links); err != nil {
+		return nil, err
+	}
+	s.InvalidateCoefficientCache()
 	return s.GetTunnelByID(ctx, tun.ID)
 }
 
@@ -250,6 +427,7 @@ func (s *Store) SetTunnelEnabled(ctx context.Context, id int64, enabled bool) er
 	if affected == 0 {
 		return ErrNotFound
 	}
+	s.InvalidateCoefficientCache()
 	return nil
 }
 
@@ -338,6 +516,7 @@ func (s *Store) DeleteTunnel(ctx context.Context, id int64) error {
 	if affected == 0 {
 		return ErrNotFound
 	}
+	s.InvalidateCoefficientCache()
 	return nil
 }
 
@@ -358,6 +537,19 @@ func (s *Store) HasTunnelPortConflict(ctx context.Context, nodeID int64, port in
 		return false, err
 	}
 	if count > 0 {
+		return true, nil
+	}
+
+	var linkCount int
+	err = s.queryRow(ctx, `
+		SELECT COUNT(1) FROM tunnel_inbounds ti
+		JOIN tunnels t ON t.id = ti.tunnel_id
+		WHERE t.id != ? AND t.iran_node_id = ? AND ti.listen_port = ?
+	`, excludeTunnelID, nodeID, port).Scan(&linkCount)
+	if err != nil {
+		return false, err
+	}
+	if linkCount > 0 {
 		return true, nil
 	}
 
@@ -405,6 +597,22 @@ func (s *Store) UsedPortsOnNode(ctx context.Context, nodeID int64) (map[int]bool
 		}
 	}
 	_ = rows2.Close()
+
+	rows3, err := s.query(ctx, `
+		SELECT ti.listen_port FROM tunnel_inbounds ti
+		JOIN tunnels t ON t.id = ti.tunnel_id
+		WHERE t.iran_node_id = ?
+	`, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	for rows3.Next() {
+		var p int
+		if err := rows3.Scan(&p); err == nil && p > 0 {
+			used[p] = true
+		}
+	}
+	_ = rows3.Close()
 	return used, nil
 }
 

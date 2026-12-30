@@ -828,13 +828,17 @@ func (s *Store) ApplyClientTelemetryDetailed(
 	if deltaTx < 0 {
 		deltaTx = 0
 	}
-	deltaBytes = deltaRx + deltaTx
+	rawDeltaBytes := deltaRx + deltaTx
+	effCoeff, _ := s.EffectiveCoefficientForInbound(ctx, c.InboundID)
+	scaledRx := scaleBytesByCoefficient(deltaRx, effCoeff)
+	scaledTx := scaleBytesByCoefficient(deltaTx, effCoeff)
+	deltaBytes = scaledRx + scaledTx
 	newUsed := c.TrafficUsedBytes + deltaBytes
 
 	now := time.Now().UTC()
 	firstConn := c.FirstConnectedAt
 	expiry := c.ExpiryTime
-	if c.OnHold && firstConn == nil && (deltaBytes > 0 || (handshake != nil && !handshake.IsZero()) || online) {
+	if c.OnHold && firstConn == nil && (rawDeltaBytes > 0 || (handshake != nil && !handshake.IsZero()) || online) {
 		t := now
 		firstConn = &t
 		if c.OnHoldDurationSec > 0 {
@@ -867,7 +871,7 @@ func (s *Store) ApplyClientTelemetryDetailed(
 	} else if c.LastHandshake != nil {
 		handshakeVal = c.LastHandshake.UTC().Format(time.RFC3339)
 	}
-	if online || deltaBytes > 0 {
+	if online || rawDeltaBytes > 0 {
 		lastOnlineVal = now.Format(time.RFC3339)
 	} else if c.LastOnlineAt != nil {
 		lastOnlineVal = c.LastOnlineAt.UTC().Format(time.RFC3339)
@@ -887,7 +891,7 @@ func (s *Store) ApplyClientTelemetryDetailed(
 			expiry_time = ?,
 			enabled = ?
 		WHERE id = ?
-	`, deltaBytes, deltaTx, deltaRx, rxBytes, txBytes, boolToInt(online), lastOnlineVal, handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
+	`, deltaBytes, scaledTx, scaledRx, rxBytes, txBytes, boolToInt(online), lastOnlineVal, handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
 	if err != nil {
 		return 0, false, "", clientName, err
 	}

@@ -30,6 +30,8 @@ const (
 	udpLinkResp          byte = 0x28
 	udpKeepaliveToKharej byte = 0x29
 	udpKeepaliveToIran   byte = 0x2a
+	udpDataV2ToKharej    byte = 0x2b
+	udpDataV2ToIran      byte = 0x2c
 )
 
 const (
@@ -51,6 +53,7 @@ type rawUDPReverseRunner struct {
 
 	carrierConn *net.UDPConn
 	listenConn  *net.UDPConn
+	listenConns []*net.UDPConn
 
 	peerMu       sync.RWMutex
 	peerAddr     *net.UDPAddr
@@ -73,6 +76,8 @@ type rawUDPReverseRunner struct {
 
 type rawUDPClientEntry struct {
 	addr       *net.UDPAddr
+	listenConn *net.UDPConn
+	linkIdx    int
 	lastActive atomic.Int64
 }
 
@@ -84,6 +89,7 @@ type rawUDPLinkReply struct {
 
 type rawUDPForeignSess struct {
 	conn       *net.UDPConn
+	targetPort int
 	lastActive atomic.Int64
 }
 
@@ -173,8 +179,10 @@ func (r *rawUDPReverseRunner) reapExpiredIranSessions(now time.Time) int {
 	for sid, entry := range r.idToClient {
 		if udpSessionExpired(entry.lastActive.Load(), now, udpSessionMaxIdle) {
 			if entry.addr != nil {
-				if mapped, ok := r.addrToID[entry.addr.String()]; ok && mapped == sid {
-					delete(r.addrToID, entry.addr.String())
+				for _, key := range []string{fmt.Sprintf("%d|%s", entry.linkIdx, entry.addr.String()), entry.addr.String()} {
+					if mapped, ok := r.addrToID[key]; ok && mapped == sid {
+						delete(r.addrToID, key)
+					}
 				}
 			}
 			delete(r.idToClient, sid)
@@ -322,17 +330,44 @@ func (r *rawUDPReverseRunner) startIran() error {
 	r.carrierConn = carrier
 	r.addCloser(carrier)
 
-	lAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", r.cfg.ListenPort))
-	if err != nil {
-		return err
+	forwards := r.cfg.EffectiveForwards()
+	listenByIdx := make(map[int]*net.UDPConn, len(forwards))
+	var listenErrs []string
+	for idx, fwd := range forwards {
+		lAddr, rErr := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", fwd.ListenPort))
+		if rErr != nil {
+			r.stats.SetLinkError(fwd.InboundID, rErr.Error())
+			listenErrs = append(listenErrs, rErr.Error())
+			continue
+		}
+		conn, lErr := net.ListenUDP("udp", lAddr)
+		if lErr != nil {
+			msg := fmt.Sprintf("udp forward listen :%d: %v", fwd.ListenPort, lErr)
+			r.stats.SetLinkError(fwd.InboundID, msg)
+			listenErrs = append(listenErrs, msg)
+			continue
+		}
+		tuneUDPSocket(conn, r.preset.SockBufBytes)
+		listenByIdx[idx] = conn
+		r.listenConns = append(r.listenConns, conn)
+		r.addCloser(conn)
+		if r.listenConn == nil {
+			r.listenConn = conn
+		}
+		if len(forwards) > 1 {
+			r.stats.SetLinkError(fwd.InboundID, "")
+		}
 	}
-	listen, err := net.ListenUDP("udp", lAddr)
-	if err != nil {
-		return fmt.Errorf("udp forward listen :%d: %w", r.cfg.ListenPort, err)
+	if len(listenByIdx) == 0 {
+		if len(listenErrs) > 0 {
+			return errors.New(listenErrs[0])
+		}
+		return errors.New("udp forward listen failed")
 	}
-	tuneUDPSocket(listen, r.preset.SockBufBytes)
-	r.listenConn = listen
-	r.addCloser(listen)
+	if len(listenErrs) > 0 {
+		r.stats.setError("partial forward failure: " + listenErrs[0])
+	}
+	listen := r.listenConn
 
 	r.wg.Add(1)
 	go func() {
@@ -367,14 +402,14 @@ func (r *rawUDPReverseRunner) startIran() error {
 				} else {
 					r.stats.setError("authentication token mismatch")
 				}
-			case udpDataToIran:
+			case udpDataToIran, udpDataV2ToIran:
 				if !r.isAuthenticatedPeer(from) {
 					continue
 				}
 				if r.frameDedup != nil && !r.frameDedup.Accept(sha256.Sum256(buf[:n]), time.Now()) {
 					continue
 				}
-				sid, payload, ok := decodeUDPDataFrame(r.cfg.PSK, buf[:n], udpDataToIran)
+				sid, payload, ok := decodeUDPDataFrame(r.cfg.PSK, buf[:n], buf[3])
 				if !ok {
 					continue
 				}
@@ -385,7 +420,11 @@ func (r *rawUDPReverseRunner) startIran() error {
 				if entry != nil {
 					touchUDPClientEntry(entry, time.Now())
 					r.stats.txBytes.Add(int64(len(payload)))
-					_, _ = listen.WriteToUDP(payload, entry.addr)
+					replyConn := entry.listenConn
+					if replyConn == nil {
+						replyConn = listen
+					}
+					_, _ = replyConn.WriteToUDP(payload, entry.addr)
 				}
 			case udpProbeResp:
 				if !r.isAuthenticatedPeer(from) {
@@ -441,59 +480,73 @@ func (r *rawUDPReverseRunner) startIran() error {
 		}
 	}()
 
-	r.wg.Add(1)
-	go func() {
-		defer r.wg.Done()
-		buf := make([]byte, maxDatagramSize)
-		for {
-			n, clientAddr, rErr := listen.ReadFromUDP(buf)
-			if rErr != nil {
-				if r.ctx.Err() != nil {
-					return
-				}
-				continue
-			}
-			if r.isTrafficLimitReached() {
-				r.stats.setError("traffic limit reached")
-				continue
-			}
-			peer := r.getPeerAddr()
-			if peer == nil {
-				r.stats.activeConns.Store(0)
-				r.stats.setError(fmt.Sprintf("listening on UDP :%d, waiting for kharej UDP registration on :%d", r.cfg.ListenPort, r.cfg.TransportPort))
-				continue
-			}
-			key := clientAddr.String()
-			r.sessMu.RLock()
-			sid, ok := r.addrToID[key]
-			entry := r.idToClient[sid]
-			r.sessMu.RUnlock()
-			if !ok || entry == nil {
-				r.sessMu.Lock()
-				if existingSID, exists := r.addrToID[key]; exists && r.idToClient[existingSID] != nil {
-					sid = existingSID
-					entry = r.idToClient[existingSID]
-				} else {
-					newSID, idErr := randomUDPSessionID(r.idToClient)
-					if idErr != nil {
-						r.sessMu.Unlock()
-						continue
-					}
-					sid = newSID
-					entry = &rawUDPClientEntry{addr: clientAddr}
-					r.addrToID[key] = sid
-					r.idToClient[sid] = entry
-				}
-				r.sessMu.Unlock()
-			}
-			touchUDPClientEntry(entry, time.Now())
-			r.stats.rxBytes.Add(int64(n))
-			frame := encodeUDPDataFrame(r.cfg.PSK, udpDataToKharej, sid, buf[:n])
-			for i := 0; i < r.dupFactor; i++ {
-				_, _ = carrier.WriteToUDP(frame, peer)
-			}
+	for idx, fwd := range forwards {
+		conn, ok := listenByIdx[idx]
+		if !ok {
+			continue
 		}
-	}()
+		r.wg.Add(1)
+		go func(linkIdx int, fwd agenthub.SyncTunnelForward, listen *net.UDPConn) {
+			defer r.wg.Done()
+			buf := make([]byte, maxDatagramSize)
+			for {
+				n, clientAddr, rErr := listen.ReadFromUDP(buf)
+				if rErr != nil {
+					if r.ctx.Err() != nil {
+						return
+					}
+					continue
+				}
+				if r.isTrafficLimitReached() {
+					r.stats.setError("traffic limit reached")
+					continue
+				}
+				peer := r.getPeerAddr()
+				if peer == nil {
+					r.stats.activeConns.Store(0)
+					r.stats.setError(fmt.Sprintf("listening on UDP :%d, waiting for kharej UDP registration on :%d", fwd.ListenPort, r.cfg.TransportPort))
+					continue
+				}
+				key := fmt.Sprintf("%d|%s", linkIdx, clientAddr.String())
+				r.sessMu.RLock()
+				sid, ok := r.addrToID[key]
+				entry := r.idToClient[sid]
+				r.sessMu.RUnlock()
+				if !ok || entry == nil {
+					r.sessMu.Lock()
+					if existingSID, exists := r.addrToID[key]; exists && r.idToClient[existingSID] != nil {
+						sid = existingSID
+						entry = r.idToClient[existingSID]
+					} else {
+						newSID, idErr := randomUDPSessionID(r.idToClient)
+						if idErr != nil {
+							r.sessMu.Unlock()
+							continue
+						}
+						sid = newSID
+						entry = &rawUDPClientEntry{addr: clientAddr, listenConn: listen, linkIdx: linkIdx}
+						r.addrToID[key] = sid
+						r.idToClient[sid] = entry
+					}
+					r.sessMu.Unlock()
+				}
+				touchUDPClientEntry(entry, time.Now())
+				r.stats.rxBytes.Add(int64(n))
+				var frame []byte
+				if r.cfg.IsMultiForward() {
+					payload := make([]byte, 2+n)
+					binary.BigEndian.PutUint16(payload[:2], uint16(fwd.TargetPort))
+					copy(payload[2:], buf[:n])
+					frame = encodeUDPDataFrame(r.cfg.PSK, udpDataV2ToKharej, sid, payload)
+				} else {
+					frame = encodeUDPDataFrame(r.cfg.PSK, udpDataToKharej, sid, buf[:n])
+				}
+				for i := 0; i < r.dupFactor; i++ {
+					_, _ = carrier.WriteToUDP(frame, peer)
+				}
+			}
+		}(idx, fwd, conn)
+	}
 
 	r.wg.Add(1)
 	go func() {
@@ -608,25 +661,58 @@ func (r *rawUDPReverseRunner) startForeign() error {
 					r.stats.setError("")
 					r.stats.activeConns.Store(1)
 				}
-			case udpDataToKharej:
+			case udpDataToKharej, udpDataV2ToKharej:
 				if r.frameDedup != nil && !r.frameDedup.Accept(sha256.Sum256(buf[:n]), time.Now()) {
 					continue
 				}
-				sid, payload, ok := decodeUDPDataFrame(r.cfg.PSK, buf[:n], udpDataToKharej)
+				msgType := buf[3]
+				sid, payload, ok := decodeUDPDataFrame(r.cfg.PSK, buf[:n], msgType)
 				if !ok {
 					continue
+				}
+				targetPort := r.cfg.TargetPort
+				targetAddr := localUDPAddr
+				targetLabel := localTarget
+				if msgType == udpDataV2ToKharej {
+					if len(payload) < 2 {
+						continue
+					}
+					targetPort = int(binary.BigEndian.Uint16(payload[:2]))
+					payload = payload[2:]
+					allowed := false
+					for _, fwd := range r.cfg.EffectiveForwards() {
+						if fwd.TargetPort == targetPort {
+							allowed = true
+							host := fwd.TargetHost
+							if host == "" || host == "0.0.0.0" || host == "::" {
+								host = resolveTargetHost(r.cfg)
+							}
+							targetLabel = net.JoinHostPort(host, fmt.Sprintf("%d", targetPort))
+							if resolved, rErr := net.ResolveUDPAddr("udp", targetLabel); rErr == nil {
+								targetAddr = resolved
+							}
+							break
+						}
+					}
+					if !allowed {
+						r.stats.setError(fmt.Sprintf("rejected udp tunnel frame for unconfigured target port %d", targetPort))
+						continue
+					}
 				}
 				fMu.RLock()
 				sess, ok := foreignSessions[sid]
 				fMu.RUnlock()
+				if ok && sess.targetPort != 0 && sess.targetPort != targetPort {
+					continue
+				}
 				if !ok {
-					lc, dErr := net.DialUDP("udp", nil, localUDPAddr)
+					lc, dErr := net.DialUDP("udp", nil, targetAddr)
 					if dErr != nil {
-						r.stats.setError("dial local udp " + localTarget + ": " + dErr.Error())
+						r.stats.setError("dial local udp " + targetLabel + ": " + dErr.Error())
 						continue
 					}
 					tuneUDPSocket(lc, r.preset.SockBufBytes)
-					sess = &rawUDPForeignSess{conn: lc}
+					sess = &rawUDPForeignSess{conn: lc, targetPort: targetPort}
 					touchUDPForeignSess(sess, time.Now())
 					fMu.Lock()
 					foreignSessions[sid] = sess
@@ -657,7 +743,11 @@ func (r *rawUDPReverseRunner) startForeign() error {
 							}
 							touchUDPForeignSess(fs, time.Now())
 							r.stats.txBytes.Add(int64(rn))
-							frame := encodeUDPDataFrame(r.cfg.PSK, udpDataToIran, sessionID, rb[:rn])
+							replyType := byte(udpDataToIran)
+							if r.cfg.IsMultiForward() {
+								replyType = udpDataV2ToIran
+							}
+							frame := encodeUDPDataFrame(r.cfg.PSK, replyType, sessionID, rb[:rn])
 							for i := 0; i < r.dupFactor; i++ {
 								_, _ = conn.Write(frame)
 							}
@@ -681,7 +771,24 @@ func (r *rawUDPReverseRunner) startForeign() error {
 				}
 			case udpLinkReq:
 				if probeID, sentNano, ok := decodeDirectProbe(r.cfg.PSK, buf[:n], udpLinkReq); ok {
-					open, errMsg := checkLocalTargetPort(localTarget, false, true, false, 2)
+					open := true
+					errMsg := ""
+					for _, fwd := range r.cfg.EffectiveForwards() {
+						host := fwd.TargetHost
+						if host == "" || host == "0.0.0.0" || host == "::" {
+							host = resolveTargetHost(r.cfg)
+						}
+						fwdTarget := net.JoinHostPort(host, fmt.Sprintf("%d", fwd.TargetPort))
+						fwdOpen, fwdErr := checkLocalTargetPort(fwdTarget, false, true, false, 2)
+						if !fwdOpen {
+							open = false
+							if errMsg != "" {
+								errMsg += "; "
+							}
+							errMsg += fmt.Sprintf("inbound %d :%d: %s", fwd.InboundID, fwd.ListenPort, fwdErr)
+						}
+					}
+					_ = localTarget
 					eb := []byte(errMsg)
 					if len(eb) > 512 {
 						eb = eb[:512]

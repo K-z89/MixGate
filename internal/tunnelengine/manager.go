@@ -69,6 +69,9 @@ type tunnelRuntimeStats struct {
 	txBytes     atomic.Int64
 	activeConns atomic.Int64
 
+	linkMu  sync.RWMutex
+	linkErr map[int64]string
+
 	mu          sync.RWMutex
 	status      string
 	latencyMs   float64
@@ -95,6 +98,29 @@ func (s *tunnelRuntimeStats) SetRxTx(rx, tx int64) {
 
 func (s *tunnelRuntimeStats) SetActiveConns(n int64) {
 	s.activeConns.Store(n)
+}
+
+func (s *tunnelRuntimeStats) SetLinkError(inboundID int64, msg string) {
+	s.linkMu.Lock()
+	if s.linkErr == nil {
+		s.linkErr = make(map[int64]string)
+	}
+	if msg == "" {
+		delete(s.linkErr, inboundID)
+	} else {
+		s.linkErr[inboundID] = msg
+	}
+	s.linkMu.Unlock()
+}
+
+func (s *tunnelRuntimeStats) linkErrors() map[int64]string {
+	s.linkMu.RLock()
+	defer s.linkMu.RUnlock()
+	out := make(map[int64]string, len(s.linkErr))
+	for k, v := range s.linkErr {
+		out[k] = v
+	}
+	return out
 }
 
 func (s *tunnelRuntimeStats) SetError(msg string) {
@@ -127,7 +153,25 @@ func (s *tunnelRuntimeStats) snapshot(cfg agenthub.SyncTunnelItem) TunnelStatus 
 	if diag == "" && cfg.Role == "iran" && conns > 0 {
 		diag = fmt.Sprintf("listening on :%d, %d active pool conn(s)", cfg.ListenPort, conns)
 	}
+	linkErrs := s.linkErrors()
+	forwards := cfg.EffectiveForwards()
+	links := make([]agenthub.TunnelLinkTelemetry, 0, len(forwards))
+	for _, fwd := range forwards {
+		linkStatus := s.status
+		linkErr := linkErrs[fwd.InboundID]
+		if linkErr != "" {
+			linkStatus = "down"
+		}
+		links = append(links, agenthub.TunnelLinkTelemetry{
+			InboundID:  fwd.InboundID,
+			ListenPort: fwd.ListenPort,
+			TargetPort: fwd.TargetPort,
+			Status:     linkStatus,
+			LastError:  linkErr,
+		})
+	}
 	return TunnelStatus{
+		Links:         links,
 		TunnelID:      cfg.TunnelID,
 		Name:          cfg.Name,
 		Role:          cfg.Role,
@@ -153,27 +197,28 @@ func (s *tunnelRuntimeStats) snapshot(cfg agenthub.SyncTunnelItem) TunnelStatus 
 }
 
 type TunnelStatus struct {
-	TunnelID      int64     `json:"tunnel_id"`
-	Name          string    `json:"name"`
-	Role          string    `json:"role"`
-	Engine        string    `json:"engine"`
-	Mode          string    `json:"mode"`
-	Protocol      string    `json:"protocol"`
-	ListenPort    int       `json:"listen_port"`
-	TargetPort    int       `json:"target_port"`
-	TransportPort int       `json:"transport_port"`
-	PeerHost      string    `json:"peer_host"`
-	MTU           int       `json:"mtu"`
-	Status        string    `json:"status"`
-	LatencyMs     float64   `json:"latency_ms"`
-	JitterMs      float64   `json:"jitter_ms"`
-	PacketLoss    float64   `json:"packet_loss"`
-	RxBytes       int64     `json:"rx_bytes"`
-	TxBytes       int64     `json:"tx_bytes"`
-	ActiveConns   int       `json:"active_conns"`
-	LastError     string    `json:"last_error,omitempty"`
-	Diagnostic    string    `json:"diagnostic,omitempty"`
-	LastChecked   time.Time `json:"last_checked,omitempty"`
+	Links         []agenthub.TunnelLinkTelemetry `json:"links,omitempty"`
+	TunnelID      int64                          `json:"tunnel_id"`
+	Name          string                         `json:"name"`
+	Role          string                         `json:"role"`
+	Engine        string                         `json:"engine"`
+	Mode          string                         `json:"mode"`
+	Protocol      string                         `json:"protocol"`
+	ListenPort    int                            `json:"listen_port"`
+	TargetPort    int                            `json:"target_port"`
+	TransportPort int                            `json:"transport_port"`
+	PeerHost      string                         `json:"peer_host"`
+	MTU           int                            `json:"mtu"`
+	Status        string                         `json:"status"`
+	LatencyMs     float64                        `json:"latency_ms"`
+	JitterMs      float64                        `json:"jitter_ms"`
+	PacketLoss    float64                        `json:"packet_loss"`
+	RxBytes       int64                          `json:"rx_bytes"`
+	TxBytes       int64                          `json:"tx_bytes"`
+	ActiveConns   int                            `json:"active_conns"`
+	LastError     string                         `json:"last_error,omitempty"`
+	Diagnostic    string                         `json:"diagnostic,omitempty"`
+	LastChecked   time.Time                      `json:"last_checked,omitempty"`
 }
 
 type managedTunnel struct {
@@ -678,8 +723,12 @@ func (m *Manager) retryDueFailedTunnels() {
 }
 
 func (m *Manager) validateTunnelPorts(cfg agenthub.SyncTunnelItem) error {
-	if cfg.Role == "iran" && m.isPortReserved(cfg.ListenPort) {
-		return fmt.Errorf("listen port %d conflicts with reserved agent control port", cfg.ListenPort)
+	if cfg.Role == "iran" {
+		for _, fwd := range cfg.EffectiveForwards() {
+			if m.isPortReserved(fwd.ListenPort) {
+				return fmt.Errorf("listen port %d conflicts with reserved agent control port", fwd.ListenPort)
+			}
+		}
 	}
 	if cfg.TransportPort > 0 && m.isPortReserved(cfg.TransportPort) {
 		return fmt.Errorf("transport port %d conflicts with reserved agent control port", cfg.TransportPort)
@@ -788,23 +837,41 @@ func (m *Manager) CollectTelemetry() []agenthub.TunnelTelemetryItem {
 	out := make([]agenthub.TunnelTelemetryItem, 0, len(m.active)+len(m.failed))
 	for _, mt := range m.active {
 		snap := mt.stats.snapshot(mt.cfg)
+		status := snap.Status
+		lastErr := snap.LastError
+		if len(snap.Links) > 1 {
+			down := 0
+			for _, link := range snap.Links {
+				if link.Status == "down" {
+					down++
+					if lastErr == "" && link.LastError != "" {
+						lastErr = link.LastError
+					}
+				}
+			}
+			if down > 0 && down < len(snap.Links) && status == "up" {
+				status = "degraded"
+			}
+		}
 		out = append(out, agenthub.TunnelTelemetryItem{
+			Links:       snap.Links,
 			TunnelID:    snap.TunnelID,
 			Role:        mt.cfg.Role,
-			Status:      snap.Status,
+			Status:      status,
 			LatencyMs:   snap.LatencyMs,
 			JitterMs:    snap.JitterMs,
 			PacketLoss:  snap.PacketLoss,
 			RxBytes:     snap.RxBytes,
 			TxBytes:     snap.TxBytes,
 			ActiveConns: snap.ActiveConns,
-			LastError:   snap.LastError,
+			LastError:   lastErr,
 			Diagnostic:  snap.Diagnostic,
 		})
 	}
 	for _, mt := range m.failed {
 		snap := mt.stats.snapshot(mt.cfg)
 		out = append(out, agenthub.TunnelTelemetryItem{
+			Links:      snap.Links,
 			TunnelID:   snap.TunnelID,
 			Role:       mt.cfg.Role,
 			Status:     "down",

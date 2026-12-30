@@ -33,6 +33,9 @@ type Store struct {
 	dsn        string
 	quotaMu    sync.Mutex
 	adminLocks map[int64]*sync.Mutex
+	coeffMu    sync.Mutex
+	coeffCache map[int64]gamingFactorSource
+	coeffAt    time.Time
 }
 
 func (s *Store) LockAdminQuota(adminID int64) func() {

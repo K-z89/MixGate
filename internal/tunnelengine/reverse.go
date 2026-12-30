@@ -28,11 +28,14 @@ const (
 	cmdAuthReq byte = 0xA1
 	cmdAuthAck byte = 0xA2
 
-	streamKeepalive byte = 0x00
-	streamTCP       byte = 0x01
-	streamUDP       byte = 0x02
-	streamProbe     byte = 0x03
-	streamLinkTest  byte = 0x04
+	streamKeepalive  byte = 0x00
+	streamTCP        byte = 0x01
+	streamUDP        byte = 0x02
+	streamProbe      byte = 0x03
+	streamLinkTest   byte = 0x04
+	streamTCPV2      byte = 0x15
+	streamUDPV2      byte = 0x16
+	streamLinkTestV2 byte = 0x17
 
 	maxDatagramSize = 65507
 )
@@ -405,15 +408,38 @@ func (r *reverseRunner) startIranServer() error {
 		}
 	}
 
-	if r.carryTCP {
-		if err := r.startIranTCPListener(); err != nil {
-			return err
+	started := 0
+	var startErrs []string
+	for _, fwd := range r.cfg.EffectiveForwards() {
+		linkStarted := false
+		if r.carryTCP {
+			if err := r.startIranTCPListenerFor(fwd); err != nil {
+				r.stats.SetLinkError(fwd.InboundID, err.Error())
+				startErrs = append(startErrs, err.Error())
+			} else {
+				linkStarted = true
+			}
+		}
+		if r.carryUDP {
+			if err := r.startIranUDPListenerFor(fwd); err != nil {
+				r.stats.SetLinkError(fwd.InboundID, err.Error())
+				startErrs = append(startErrs, err.Error())
+			} else {
+				linkStarted = true
+			}
+		}
+		if linkStarted {
+			started++
+			if len(r.cfg.EffectiveForwards()) > 1 {
+				r.stats.SetLinkError(fwd.InboundID, "")
+			}
 		}
 	}
-	if r.carryUDP {
-		if err := r.startIranUDPListener(); err != nil {
-			return err
-		}
+	if started == 0 && len(startErrs) > 0 {
+		return errors.New(startErrs[0])
+	}
+	if len(startErrs) > 0 {
+		r.stats.setError("partial forward failure: " + startErrs[0])
 	}
 	return nil
 }
@@ -497,13 +523,44 @@ func (r *reverseRunner) acceptIranCarrier(conn net.Conn, mode string, useMux boo
 	}
 }
 
+func streamCmdForTarget(cfg agenthub.SyncTunnelItem, cmd byte, targetPort int) (byte, bool) {
+	if !cfg.IsMultiForward() && (targetPort <= 0 || targetPort == cfg.TargetPort) {
+		return cmd, false
+	}
+	switch cmd {
+	case streamTCP:
+		return streamTCPV2, true
+	case streamUDP:
+		return streamUDPV2, true
+	case streamLinkTest:
+		return streamLinkTestV2, true
+	default:
+		return cmd, false
+	}
+}
+
+func writeStreamCommand(stream net.Conn, cfg agenthub.SyncTunnelItem, cmd byte, targetPort int) error {
+	effCmd, v2 := streamCmdForTarget(cfg, cmd, targetPort)
+	if !v2 {
+		return writeAll(stream, []byte{effCmd})
+	}
+	var hdr [3]byte
+	hdr[0] = effCmd
+	binary.BigEndian.PutUint16(hdr[1:3], uint16(targetPort))
+	return writeAll(stream, hdr[:])
+}
+
 func (r *reverseRunner) acquireIranStream(ctx context.Context, cmd byte) (net.Conn, error) {
+	return r.acquireIranStreamFor(ctx, cmd, r.cfg.TargetPort)
+}
+
+func (r *reverseRunner) acquireIranStreamFor(ctx context.Context, cmd byte, targetPort int) (net.Conn, error) {
 	if sess := r.pickSMUXSession(); sess != nil {
 		st, err := sess.OpenStream()
 		if err != nil {
 			return nil, err
 		}
-		if err := writeAll(st, []byte{cmd}); err != nil {
+		if err := writeStreamCommand(st, r.cfg, cmd, targetPort); err != nil {
 			_ = st.Close()
 			return nil, err
 		}
@@ -524,7 +581,7 @@ func (r *reverseRunner) acquireIranStream(ctx context.Context, cmd byte) (net.Co
 				continue
 			}
 			_ = c.SetWriteDeadline(time.Now().Add(4 * time.Second))
-			err := writeAll(c, []byte{cmd})
+			err := writeStreamCommand(c, r.cfg, cmd, targetPort)
 			_ = c.SetWriteDeadline(time.Time{})
 			if err != nil {
 				_ = c.Close()
@@ -559,9 +616,13 @@ func (r *reverseRunner) pickSMUXSession() *smux.Session {
 }
 
 func (r *reverseRunner) startIranTCPListener() error {
-	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", r.cfg.ListenPort))
+	return r.startIranTCPListenerFor(r.cfg.EffectiveForwards()[0])
+}
+
+func (r *reverseRunner) startIranTCPListenerFor(fwd agenthub.SyncTunnelForward) error {
+	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", fwd.ListenPort))
 	if err != nil {
-		return fmt.Errorf("%s tcp listen :%d: %w", r.mode, r.cfg.ListenPort, err)
+		return fmt.Errorf("%s tcp listen :%d: %w", r.mode, fwd.ListenPort, err)
 	}
 	r.addCloser(ln)
 
@@ -586,7 +647,7 @@ func (r *reverseRunner) startIranTCPListener() error {
 			go func(uc net.Conn) {
 				defer r.wg.Done()
 				defer uc.Close()
-				stream, sErr := r.acquireIranStream(r.ctx, streamTCP)
+				stream, sErr := r.acquireIranStreamFor(r.ctx, streamTCP, fwd.TargetPort)
 				if sErr != nil {
 					r.stats.setError(sErr.Error())
 					return
@@ -639,13 +700,17 @@ func bridgeTCPWithStats(ctx context.Context, userConn, stream net.Conn, stats *t
 }
 
 func (r *reverseRunner) startIranUDPListener() error {
-	addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", r.cfg.ListenPort))
+	return r.startIranUDPListenerFor(r.cfg.EffectiveForwards()[0])
+}
+
+func (r *reverseRunner) startIranUDPListenerFor(fwd agenthub.SyncTunnelForward) error {
+	addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", fwd.ListenPort))
 	if err != nil {
 		return err
 	}
 	uConn, err := net.ListenUDP("udp", addr)
 	if err != nil {
-		return fmt.Errorf("%s udp listen :%d: %w", r.mode, r.cfg.ListenPort, err)
+		return fmt.Errorf("%s udp listen :%d: %w", r.mode, fwd.ListenPort, err)
 	}
 	tuneUDPSocket(uConn, r.preset.SockBufBytes)
 	r.addCloser(uConn)
@@ -704,7 +769,7 @@ func (r *reverseRunner) startIranUDPListener() error {
 			sessMu.RUnlock()
 
 			if !ok {
-				st, aErr := r.acquireIranStream(r.ctx, streamUDP)
+				st, aErr := r.acquireIranStreamFor(r.ctx, streamUDP, fwd.TargetPort)
 				if aErr != nil {
 					r.stats.setError(aErr.Error())
 					continue
@@ -1004,7 +1069,43 @@ func handleForeignStreamCommon(ctx context.Context, cfg agenthub.SyncTunnelItem,
 
 func dispatchForeignCommandCommon(ctx context.Context, cfg agenthub.SyncTunnelItem, preset PresetParams, carryTCP, carryUDP bool, stats *tunnelRuntimeStats, stream net.Conn, cmd byte) {
 	defer stream.Close()
-	targetAddr := net.JoinHostPort(resolveTargetHost(cfg), fmt.Sprintf("%d", cfg.TargetPort))
+	targetPort := cfg.TargetPort
+	targetHost := resolveTargetHost(cfg)
+	acceptProxy := cfg.TargetAcceptProxyProtocol || cfg.SendProxyProtocol
+	if cmd == streamTCPV2 || cmd == streamUDPV2 || cmd == streamLinkTestV2 {
+		var hdr [2]byte
+		_ = stream.SetReadDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.ReadFull(stream, hdr[:]); err != nil {
+			return
+		}
+		_ = stream.SetReadDeadline(time.Time{})
+		targetPort = int(binary.BigEndian.Uint16(hdr[:]))
+		allowed := false
+		for _, fwd := range cfg.EffectiveForwards() {
+			if fwd.TargetPort == targetPort {
+				allowed = true
+				targetHost = fwd.TargetHost
+				if targetHost == "" || targetHost == "0.0.0.0" || targetHost == "::" {
+					targetHost = resolveTargetHost(cfg)
+				}
+				acceptProxy = fwd.AcceptProxyProtocol || cfg.SendProxyProtocol
+				break
+			}
+		}
+		if !allowed {
+			stats.setError(fmt.Sprintf("rejected tunnel stream for unconfigured target port %d", targetPort))
+			return
+		}
+		switch cmd {
+		case streamTCPV2:
+			cmd = streamTCP
+		case streamUDPV2:
+			cmd = streamUDP
+		case streamLinkTestV2:
+			cmd = streamLinkTest
+		}
+	}
+	targetAddr := net.JoinHostPort(targetHost, fmt.Sprintf("%d", targetPort))
 
 	switch cmd {
 	case streamTCP:
@@ -1089,7 +1190,7 @@ func dispatchForeignCommandCommon(ctx context.Context, cfg agenthub.SyncTunnelIt
 		if _, err := io.ReadFull(stream, pkt[:]); err != nil {
 			return
 		}
-		open, errMsg := checkLocalTargetPort(targetAddr, carryTCP, carryUDP, cfg.TargetAcceptProxyProtocol || cfg.SendProxyProtocol, cfg.ProxyProtocolVersion)
+		open, errMsg := checkLocalTargetPort(targetAddr, carryTCP, carryUDP, acceptProxy, cfg.ProxyProtocolVersion)
 		errBytes := []byte(errMsg)
 		if len(errBytes) > 512 {
 			errBytes = errBytes[:512]
@@ -1226,16 +1327,59 @@ func (r *reverseRunner) TestLink(ctx context.Context, timeout time.Duration) Lin
 	if timeout <= 0 {
 		timeout = 4 * time.Second
 	}
-	stream, err := r.acquireIranStream(ctx, streamLinkTest)
-	if err != nil {
-		return LinkTestResult{
-			Reachable:  false,
-			PacketLoss: 100,
-			Error:      err.Error(),
+	forwards := r.cfg.EffectiveForwards()
+	if len(forwards) <= 1 {
+		stream, err := r.acquireIranStream(ctx, streamLinkTest)
+		if err != nil {
+			return LinkTestResult{Reachable: false, PacketLoss: 100, Error: err.Error()}
+		}
+		defer stream.Close()
+		return runLinkTestOverStream(stream, r.mode, r.cfg.TargetPort, timeout)
+	}
+	var agg LinkTestResult
+	openCount := 0
+	var errs []string
+	for _, fwd := range forwards {
+		stream, err := r.acquireIranStreamFor(ctx, streamLinkTest, fwd.TargetPort)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("inbound %d :%d: %v", fwd.InboundID, fwd.ListenPort, err))
+			r.stats.SetLinkError(fwd.InboundID, err.Error())
+			continue
+		}
+		res := runLinkTestOverStream(stream, r.mode, fwd.TargetPort, timeout)
+		_ = stream.Close()
+		if res.Reachable {
+			agg.Reachable = true
+			agg.LatencyMs = res.LatencyMs
+		}
+		if res.TargetPortOpen {
+			openCount++
+			r.stats.SetLinkError(fwd.InboundID, "")
+		} else {
+			msg := res.Error
+			if msg == "" {
+				msg = fmt.Sprintf("target port %d is not open on Kharej", fwd.TargetPort)
+			}
+			errs = append(errs, fmt.Sprintf("inbound %d :%d: %s", fwd.InboundID, fwd.ListenPort, msg))
+			r.stats.SetLinkError(fwd.InboundID, msg)
 		}
 	}
-	defer stream.Close()
-	return runLinkTestOverStream(stream, r.mode, r.cfg.TargetPort, timeout)
+	agg.TargetPortOpen = openCount == len(forwards)
+	if !agg.Reachable {
+		agg.PacketLoss = 100
+	} else if openCount < len(forwards) {
+		agg.PacketLoss = float64(len(forwards)-openCount) / float64(len(forwards)) * 100
+	}
+	if len(errs) > 0 {
+		agg.Error = errs[0]
+		if len(errs) > 1 {
+			for _, e := range errs[1:] {
+				agg.Error += "; " + e
+			}
+		}
+	}
+	agg.Detail = fmt.Sprintf("Tunnel carrier %s active; %d/%d forwards open", r.mode, openCount, len(forwards))
+	return agg
 }
 
 func computeRTTAndJitter(samples []float64) (float64, float64) {
