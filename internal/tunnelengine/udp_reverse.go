@@ -3,6 +3,7 @@ package tunnelengine
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"mixgate/internal/agenthub"
+	"mixgate/internal/tunnelengine/external"
 )
 
 const (
@@ -57,6 +59,9 @@ type rawUDPReverseRunner struct {
 	sessMu     sync.RWMutex
 	idToClient map[uint32]*rawUDPClientEntry
 	addrToID   map[string]uint32
+
+	dupFactor  int
+	frameDedup *external.FrameDedup
 
 	regMu        sync.Mutex
 	regNonce     [16]byte
@@ -237,7 +242,14 @@ func startRawUDPReverseTunnel(parent context.Context, cfg agenthub.SyncTunnelIte
 	}
 	preset := ResolvePreset(cfg)
 	ctx, cancel := context.WithCancel(parent)
+	dupFactor := external.NormalizeDupFactor(cfg.GamingStability, cfg.GamingDupFactor)
+	var frameDedup *external.FrameDedup
+	if dupFactor > 1 {
+		frameDedup = external.NewFrameDedup(500*time.Millisecond, 8192)
+	}
 	r := &rawUDPReverseRunner{
+		dupFactor:    dupFactor,
+		frameDedup:   frameDedup,
 		cfg:          cfg,
 		preset:       preset,
 		stats:        stats,
@@ -359,6 +371,9 @@ func (r *rawUDPReverseRunner) startIran() error {
 				if !r.isAuthenticatedPeer(from) {
 					continue
 				}
+				if r.frameDedup != nil && !r.frameDedup.Accept(sha256.Sum256(buf[:n]), time.Now()) {
+					continue
+				}
 				sid, payload, ok := decodeUDPDataFrame(r.cfg.PSK, buf[:n], udpDataToIran)
 				if !ok {
 					continue
@@ -473,7 +488,10 @@ func (r *rawUDPReverseRunner) startIran() error {
 			}
 			touchUDPClientEntry(entry, time.Now())
 			r.stats.rxBytes.Add(int64(n))
-			_, _ = carrier.WriteToUDP(encodeUDPDataFrame(r.cfg.PSK, udpDataToKharej, sid, buf[:n]), peer)
+			frame := encodeUDPDataFrame(r.cfg.PSK, udpDataToKharej, sid, buf[:n])
+			for i := 0; i < r.dupFactor; i++ {
+				_, _ = carrier.WriteToUDP(frame, peer)
+			}
 		}
 	}()
 
@@ -591,6 +609,9 @@ func (r *rawUDPReverseRunner) startForeign() error {
 					r.stats.activeConns.Store(1)
 				}
 			case udpDataToKharej:
+				if r.frameDedup != nil && !r.frameDedup.Accept(sha256.Sum256(buf[:n]), time.Now()) {
+					continue
+				}
 				sid, payload, ok := decodeUDPDataFrame(r.cfg.PSK, buf[:n], udpDataToKharej)
 				if !ok {
 					continue
@@ -636,7 +657,10 @@ func (r *rawUDPReverseRunner) startForeign() error {
 							}
 							touchUDPForeignSess(fs, time.Now())
 							r.stats.txBytes.Add(int64(rn))
-							_, _ = conn.Write(encodeUDPDataFrame(r.cfg.PSK, udpDataToIran, sessionID, rb[:rn]))
+							frame := encodeUDPDataFrame(r.cfg.PSK, udpDataToIran, sessionID, rb[:rn])
+							for i := 0; i < r.dupFactor; i++ {
+								_, _ = conn.Write(frame)
+							}
 						}
 					}(sid, sess)
 				}

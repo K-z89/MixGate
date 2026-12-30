@@ -541,7 +541,7 @@ CREATE TABLE IF NOT EXISTS tunnels (
     iran_node_id BIGINT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     foreign_node_id BIGINT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     inbound_id BIGINT NULL REFERENCES inbounds(id) ON DELETE SET NULL,
-    engine TEXT NOT NULL DEFAULT 'native' CHECK (engine IN ('native', 'backhaul', 'rathole', 'gost')),
+    engine TEXT NOT NULL DEFAULT 'native' CHECK (engine IN ('native', 'backhaul', 'rathole', 'gost', 'udp2raw')),
     mode TEXT NOT NULL CHECK (mode IN (
         'tcp', 'tcpmux', 'ws', 'wss', 'wsmux', 'wssmux', 'stealth',
         'udp', 'udp_kcp', 'udp_quic', 'icmp', 'direct',

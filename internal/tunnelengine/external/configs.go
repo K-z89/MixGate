@@ -150,7 +150,7 @@ func GenerateBackhaulTOML(cfg agenthub.SyncTunnelItem, webPort int, certPath, ke
 	transport := normalizeBackhaulTransport(cfg.Mode)
 	chanSize := cfg.ChannelSize
 	if chanSize <= 0 {
-		chanSize = 2048
+		chanSize = 256
 	}
 	heartbeat := cfg.HeartbeatSec
 	if heartbeat <= 0 {
@@ -170,15 +170,15 @@ func GenerateBackhaulTOML(cfg agenthub.SyncTunnelItem, webPort int, certPath, ke
 	}
 	muxFrame := cfg.MuxFrameSize
 	if muxFrame <= 0 {
-		muxFrame = 32768
+		muxFrame = 16384
 	}
 	muxRecv := cfg.MuxReceiveBuffer
 	if muxRecv <= 0 {
-		muxRecv = 4194304
+		muxRecv = 1048576
 	}
 	muxStream := cfg.MuxStreamBuffer
 	if muxStream <= 0 {
-		muxStream = 2097152
+		muxStream = 524288
 	}
 	mss := cfg.MSS
 	if mss <= 0 {
@@ -186,11 +186,11 @@ func GenerateBackhaulTOML(cfg agenthub.SyncTunnelItem, webPort int, certPath, ke
 	}
 	soRcv := cfg.SoRcvBuf
 	if soRcv <= 0 {
-		soRcv = 4194304
+		soRcv = 524288
 	}
 	soSnd := cfg.SoSndBuf
 	if soSnd <= 0 {
-		soSnd = 4194304
+		soSnd = 524288
 	}
 	connPool := cfg.ConnectionPool
 	if connPool <= 0 {
@@ -215,7 +215,7 @@ func GenerateBackhaulTOML(cfg agenthub.SyncTunnelItem, webPort int, certPath, ke
 		b.WriteString(fmt.Sprintf("transport = %s\n", quoteTOML(transport)))
 		b.WriteString(fmt.Sprintf("accept_udp = %v\n", cfg.CarryUDP))
 		b.WriteString(fmt.Sprintf("token = %s\n", quoteTOML(cfg.PSK)))
-		b.WriteString(fmt.Sprintf("nodelay = %v\n", cfg.NoDelay))
+		b.WriteString(fmt.Sprintf("nodelay = %v\n", backhaulNoDelay(cfg)))
 		b.WriteString(fmt.Sprintf("channel_size = %d\n", chanSize))
 		b.WriteString(fmt.Sprintf("heartbeat = %d\n", heartbeat))
 		b.WriteString(fmt.Sprintf("keepalive_period = %d\n", keepalive))
@@ -258,7 +258,7 @@ func GenerateBackhaulTOML(cfg agenthub.SyncTunnelItem, webPort int, certPath, ke
 	b.WriteString(fmt.Sprintf("aggressive_pool = %v\n", cfg.AggressivePool))
 	b.WriteString(fmt.Sprintf("keepalive_period = %d\n", keepalive))
 	b.WriteString(fmt.Sprintf("dial_timeout = %d\n", dialTimeout))
-	b.WriteString(fmt.Sprintf("nodelay = %v\n", cfg.NoDelay))
+	b.WriteString(fmt.Sprintf("nodelay = %v\n", backhaulNoDelay(cfg)))
 	b.WriteString(fmt.Sprintf("retry_interval = %d\n", retryInt))
 	b.WriteString(fmt.Sprintf("mux_version = %d\n", muxVer))
 	b.WriteString(fmt.Sprintf("mux_framesize = %d\n", muxFrame))
@@ -551,4 +551,76 @@ func GenerateGOSTYAML(cfg agenthub.SyncTunnelItem, metricsPort int) (string, err
 	}
 
 	return b.String(), nil
+}
+
+func backhaulNoDelay(cfg agenthub.SyncTunnelItem) bool {
+	if cfg.NoDelay {
+		return true
+	}
+	return !strings.EqualFold(strings.TrimSpace(cfg.Preset), "throughput")
+}
+
+func GenerateUDP2RawConf(cfg agenthub.SyncTunnelItem, localPort, remotePort int) (string, error) {
+	if strings.TrimSpace(cfg.PSK) == "" {
+		return "", fmt.Errorf("udp2raw FakeTCP requires a tunnel PSK; refusing unauthenticated forwarding")
+	}
+	if strings.ContainsAny(cfg.PSK, " \t\r\n") {
+		return "", fmt.Errorf("udp2raw FakeTCP PSK must not contain whitespace")
+	}
+	if cfg.TransportPort <= 0 || cfg.TransportPort > 65535 {
+		return "", fmt.Errorf("udp2raw FakeTCP requires a valid transport_port")
+	}
+	mtuWarn := cfg.MTU
+	if mtuWarn < 576 || mtuWarn > 1400 {
+		mtuWarn = 1280
+	}
+	var b strings.Builder
+	if cfg.Role == "iran" {
+		peer := cleanHost(cfg.PeerHost)
+		if peer == "" {
+			return "", fmt.Errorf("udp2raw FakeTCP client on Iran relay requires peer_host (kharej server IP/domain)")
+		}
+		if localPort <= 0 || localPort > 65535 {
+			return "", fmt.Errorf("udp2raw FakeTCP requires a valid listen_port")
+		}
+		b.WriteString("-c\n")
+		b.WriteString(fmt.Sprintf("-l 0.0.0.0:%d\n", localPort))
+		b.WriteString(fmt.Sprintf("-r %s\n", net.JoinHostPort(peer, fmt.Sprintf("%d", cfg.TransportPort))))
+	} else {
+		if remotePort <= 0 || remotePort > 65535 {
+			return "", fmt.Errorf("udp2raw FakeTCP requires a valid target_port")
+		}
+		b.WriteString("-s\n")
+		b.WriteString(fmt.Sprintf("-l 0.0.0.0:%d\n", cfg.TransportPort))
+		b.WriteString(fmt.Sprintf("-r %s\n", net.JoinHostPort(targetHostOrLoopback(cfg), fmt.Sprintf("%d", remotePort))))
+	}
+	b.WriteString(fmt.Sprintf("-k %s\n", cfg.PSK))
+	b.WriteString("--raw-mode faketcp\n")
+	b.WriteString("--cipher-mode aes128cbc\n")
+	b.WriteString("--auth-mode hmac_sha1\n")
+	b.WriteString("-a\n")
+	b.WriteString("--keep-rule\n")
+	b.WriteString("--wait-lock\n")
+	b.WriteString("--retry-on-error\n")
+	b.WriteString("--sock-buf 512\n")
+	b.WriteString(fmt.Sprintf("--mtu-warn %d\n", mtuWarn))
+	b.WriteString("--log-level 4\n")
+	b.WriteString("--disable-color\n")
+	return b.String(), nil
+}
+
+func ClassifyUDP2RawError(line string) string {
+	lower := strings.ToLower(line)
+	switch {
+	case strings.Contains(lower, "operation not permitted") || strings.Contains(lower, "permission denied") || strings.Contains(lower, "cap_net_raw") || strings.Contains(lower, "raw socket"):
+		return "udp2raw FakeTCP needs root or CAP_NET_RAW plus CAP_NET_ADMIN (for the iptables RST-drop rule); run the agent as root or grant both capabilities to the agent service, then restart the tunnel"
+	case strings.Contains(lower, "iptables"):
+		return "udp2raw FakeTCP could not add its iptables RST-drop rule; install iptables (apt install iptables / dnf install iptables) and ensure CAP_NET_ADMIN, then restart the tunnel: " + line
+	case strings.Contains(lower, "address already in use") || strings.Contains(lower, "bind"):
+		return "udp2raw FakeTCP port is already in use on this server; free the listen/transport port or change it in the tunnel settings: " + line
+	case strings.Contains(lower, "no route to host") || strings.Contains(lower, "network is unreachable"):
+		return "udp2raw FakeTCP cannot reach the peer; check the kharej server IP and that its firewall allows inbound TCP on the transport port: " + line
+	default:
+		return line
+	}
 }

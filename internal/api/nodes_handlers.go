@@ -184,8 +184,8 @@ func (s *Server) handleInstallNodeEngine(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	eng := strings.ToLower(strings.TrimSpace(req.Engine))
-	if eng != "backhaul" && eng != "rathole" && eng != "gost" {
-		writeError(w, http.StatusBadRequest, "engine must be backhaul, rathole, or gost")
+	if eng != "backhaul" && eng != "rathole" && eng != "gost" && eng != "udp2raw" {
+		writeError(w, http.StatusBadRequest, "engine must be backhaul, rathole, gost, or udp2raw")
 		return
 	}
 	if err := validateEngineVersion(req.Version); err != nil {

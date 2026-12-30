@@ -115,6 +115,10 @@ var (
 	reOutboundsV110Insert = regexp.MustCompile(`(?i)^INSERT\s+INTO\s+outbounds_v110\b`)
 	reOutboundsDrop       = regexp.MustCompile(`(?i)^DROP\s+TABLE\s+(IF\s+EXISTS\s+)?outbounds\s*$`)
 	reOutboundsV110Rename = regexp.MustCompile(`(?i)^ALTER\s+TABLE\s+outbounds_v110\s+RENAME\s+TO\s+outbounds\s*$`)
+	reTunnelsV5Create     = regexp.MustCompile(`(?i)^CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?tunnels_v5\b`)
+	reTunnelsV5Insert     = regexp.MustCompile(`(?i)^INSERT\s+INTO\s+tunnels_v5\b`)
+	reTunnelsDrop         = regexp.MustCompile(`(?i)^DROP\s+TABLE\s+(IF\s+EXISTS\s+)?tunnels\s*$`)
+	reTunnelsV5Rename     = regexp.MustCompile(`(?i)^ALTER\s+TABLE\s+tunnels_v5\s+RENAME\s+TO\s+tunnels\s*$`)
 )
 
 const postgresOutboundProtocolCheckStmt = `DO $mixgate$
@@ -133,10 +137,27 @@ BEGIN
 END
 $mixgate$`
 
+const postgresTunnelEngineCheckStmt = `DO $mixgate$
+DECLARE
+    c record;
+BEGIN
+    FOR c IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'tunnels'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%engine%IN%'
+    LOOP
+        EXECUTE 'ALTER TABLE tunnels DROP CONSTRAINT ' || quote_ident(c.conname);
+    END LOOP;
+    ALTER TABLE tunnels ADD CONSTRAINT tunnels_engine_check CHECK (engine IN ('native', 'backhaul', 'rathole', 'gost', 'udp2raw'));
+END
+$mixgate$`
+
 func TranslateDDLToPostgres(raw string) []string {
 	rawStmts := SplitSQLStatements(raw)
 	out := make([]string, 0, len(rawStmts))
 	protocolCheckEmitted := false
+	tunnelEngineCheckEmitted := false
 	for _, stmt := range rawStmts {
 		s := strings.TrimSpace(stmt)
 		if s == "" || rePragmaStmt.MatchString(s) {
@@ -146,6 +167,13 @@ func TranslateDDLToPostgres(raw string) []string {
 			if !protocolCheckEmitted {
 				out = append(out, postgresOutboundProtocolCheckStmt)
 				protocolCheckEmitted = true
+			}
+			continue
+		}
+		if reTunnelsV5Create.MatchString(s) || reTunnelsV5Insert.MatchString(s) || reTunnelsDrop.MatchString(s) || reTunnelsV5Rename.MatchString(s) {
+			if !tunnelEngineCheckEmitted {
+				out = append(out, postgresTunnelEngineCheckStmt)
+				tunnelEngineCheckEmitted = true
 			}
 			continue
 		}

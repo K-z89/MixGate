@@ -4,7 +4,7 @@ MixGate manages both ends of relay-to-exit tunnels from **Tunnels** (`/tunnels`)
 
 ## Engines
 
-Each tunnel uses one of four engines:
+Each tunnel uses one of five engines:
 
 | Engine | Binary | Source | Notes |
 | :--- | :--- | :--- | :--- |
@@ -12,6 +12,7 @@ Each tunnel uses one of four engines:
 | `backhaul` | `backhaul` | `github.com/Musixal/Backhaul` | Generates `[server]` / `[client]` TOML, loopback stats endpoint, auto self-signed PEM for `wss`/`wssmux` |
 | `rathole` | `rathole` | `github.com/rathole-org/rathole` | Rust binary; supports `tcp`, `noise` (auto Curve25519 keypair), `tls`, `ws`; separate TCP/UDP service blocks |
 | `gost` | `gost` (v3) | `github.com/go-gost/gost` | Generates YAML relay config (`relay+*` + `rtcp`/`rudp`), PSK auth, loopback Prometheus `/metrics` scraping |
+| `udp2raw` | `udp2raw` | `github.com/wangyu-/udp2raw` | FakeTCP carrier for UDP inbounds (WireGuard gaming) when UDP is blocked; pinned release, GitHub-digest-verified install |
 
 External binaries are downloaded in Go from official GitHub Releases into `/usr/local/lib/mixgate/engines/<engine>` (`0755`) and supervised directly via `exec.CommandContext` with crash restart backoff.
 
@@ -60,6 +61,21 @@ Supported modes: `relay+tcp`, `relay+tls`, `relay+ws`, `relay+wss`, `relay+mwss`
 
 The relay runs a `relay` service with `metadata.bind: true`, while the exit node runs `rtcp` and/or `rudp` listeners chained through that relay. A local loopback `metrics` listener exposes byte counters scraped by the agent.
 
+### udp2raw FakeTCP (`udp2raw`, mode `faketcp`)
+
+Use this when UDP between the relay and the exit node is blocked or throttled but TCP passes, and the inbound is UDP-based (WireGuard, AmneziaWG, Hysteria2). It carries UDP only. Unlike the reverse engines, the relay (`mixel`) runs the udp2raw client and dials the exit node (`node_mix`), which runs the udp2raw server: open `transport_port` as **TCP** on the exit node firewall, and `listen_port` as UDP on the relay for clients. The WireGuard client endpoint stays `relay_ip:listen_port`.
+
+Requirements and tuning:
+
+- Both agents need Linux with root or `CAP_NET_RAW` + `CAP_NET_ADMIN`, plus `iptables` for udp2raw's RST-drop rule (added and kept automatically with `-a --keep-rule`). The agent reports an actionable error when any of these is missing instead of crash-looping.
+- The tunnel PSK is written to a `0600` `--conf-file`, never to argv. Cipher/auth are fixed to `aes128cbc` + `hmac_sha1`.
+- Keep the WireGuard interface MTU at **1280** (tunnel MTU default; the API rejects tunnel MTU above 1400) and `PersistentKeepalive = 25` so NAT mappings for the fake-TCP flow stay warm without queueing delay.
+- The binary is pinned to udp2raw `20261129.0`. Direct installs verify the SHA-256 digest published by the GitHub release API and fail closed when no digest is available; master-relay installs verify the digest on the master before caching and the artifact hash header on the agent.
+
+### Gaming stability (packet duplication, default off)
+
+On `udp2raw` FakeTCP and native raw UDP (`udp`) tunnels, the optional gaming-stability toggle sends every UDP packet 2x or 3x and drops duplicates at the far end by sequence number (FakeTCP shim) or identical-frame hash (raw UDP). Forwarding is immediate: there is no retransmission wait, reorder buffer, or added queueing delay, so jitter does not grow; the cost is roughly 2x/3x bandwidth on that tunnel. It helps against random packet loss, not against a saturated link, where the extra copies make congestion worse. It is off by default and persisted per tunnel.
+
 ## Carry TCP and Carry UDP
 
 Match `carry_tcp` and `carry_udp` to the inbound protocol you are forwarding:
@@ -91,3 +107,4 @@ Each tunnel card in the UI displays the exact required relay ports.
 - **`authentication token mismatch`:** Re-save the tunnel in the UI to trigger an immediate PSK resync to both sides.
 - **Target port unreachable in Test Link:** The carrier between relay and exit is up, but nothing is listening on `127.0.0.1:<target_port>` on the exit node. Confirm the linked inbound is enabled and running on `node_mix`.
 - **ICMP capability error:** `icmp` mode requires Linux with `CAP_NET_RAW` (root). Ensure `mixel` and `node_mix` run under their default systemd services.
+- **udp2raw FakeTCP capability/iptables error:** both servers need root or `CAP_NET_RAW` + `CAP_NET_ADMIN` and the `iptables` package. Also confirm `transport_port` is open as TCP on the exit node (not the relay) and that the WireGuard client MTU is 1280 if handshakes pass but large packets stall.

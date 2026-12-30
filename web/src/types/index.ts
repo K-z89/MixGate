@@ -767,6 +767,26 @@ export interface OutboundImportResponse {
   count: number;
 }
 
+export interface TorBulkResultItem {
+  exit_country: string;
+  status: 'created' | 'skipped' | 'error';
+  outbound_id?: number;
+  tag?: string;
+  socks_port?: number;
+  error?: string;
+}
+
+export interface TorBulkCreateResponse {
+  created: Outbound[];
+  results: TorBulkResultItem[];
+  skipped: TorBulkResultItem[];
+  errors: TorBulkResultItem[];
+  count: number;
+  created_count: number;
+  skipped_count: number;
+  error_count: number;
+}
+
 export type WARPMode = 'all' | 'domains_only';
 export type WhitelistMode = 'direct_bypass' | 'strict_allow_only';
 
@@ -795,7 +815,7 @@ export interface RoutingRule {
   updated_at: string;
 }
 
-export type TunnelEngine = 'native' | 'backhaul' | 'rathole' | 'gost';
+export type TunnelEngine = 'native' | 'backhaul' | 'rathole' | 'gost' | 'udp2raw';
 export type TunnelMode =
   | 'tcpmux'
   | 'tcp'
@@ -847,6 +867,8 @@ export interface TunnelConfig {
   noise_public_key?: string;
   sni?: string;
   aggressive_pool?: boolean;
+  gaming_stability?: boolean;
+  gaming_dup_factor?: number;
 }
 
 export interface TunnelTestResponse {

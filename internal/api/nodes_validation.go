@@ -12,7 +12,7 @@ var (
 	nodeNamePattern    = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$`)
 	hostnamePattern    = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 	agentVersionRegexp = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`)
-	engineVersionRegex = regexp.MustCompile(`^(latest|v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?)$`)
+	engineVersionRegex = regexp.MustCompile(`^(latest|v?[0-9]+\.[0-9]+(\.[0-9]+)?([.-][A-Za-z0-9.-]+)?)$`)
 )
 
 func validateNodeName(name string) error {

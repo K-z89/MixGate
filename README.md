@@ -10,7 +10,7 @@ MixGate manages Linux kernel WireGuard, AmneziaWG, Xray-core, and MTProto proxie
 
 - **Multi-node management:** Connect any number of exit servers (`node_mix`) and relay servers (`mixel`) over mTLS. Agents sync over typed RPC without remote shell execution.
 - **VPN protocols:** Native Linux kernel WireGuard & AmneziaWG (`wgctrl` + `netlink`), Xray-core (VLESS, VMess, Trojan, Shadowsocks, Hysteria2, Reality), MTProto Fake-TLS (`mtg/v2`), and OpenVPN / L2TP / IKEv2.
-- **Multi-engine tunneling:** Manage relay-to-exit tunnels using either the built-in Go engine (TCP, TCP-Mux, WebSocket/WSS, KCP, QUIC, ICMP, direct forward) or managed official binaries for [Backhaul](https://github.com/Musixal/Backhaul), [Rathole](https://github.com/rathole-org/rathole), and [GOST v3](https://github.com/go-gost/gost).
+- **Multi-engine tunneling:** Manage relay-to-exit tunnels using either the built-in Go engine (TCP, TCP-Mux, WebSocket/WSS, KCP, QUIC, ICMP, direct forward) or managed official binaries for [Backhaul](https://github.com/Musixal/Backhaul), [Rathole](https://github.com/rathole-org/rathole), [GOST v3](https://github.com/go-gost/gost), and [udp2raw](https://github.com/wangyu-/udp2raw) FakeTCP for WireGuard gaming when UDP is blocked.
 - **Clients & subscriptions:** Attach multiple inbounds across different servers to a single client with shared traffic/expiry limits, groups, bulk editing, and a built-in subscription server with QR codes.
 - **Routing & federation:** Reusable outbounds (WARP, WireGuard, VLESS, VMess), per-inbound routing rules, and remote `3x-ui` / MixGate panel linking.
 - **Panel migration:** Import existing inbounds and users from `3x-ui`, `Marzban`, `PasarGuard`, or `Hiddify`.

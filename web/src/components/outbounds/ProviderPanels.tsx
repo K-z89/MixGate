@@ -27,6 +27,7 @@ import {
   providerDisplayName,
 } from './providerMeta';
 import { TorCountrySelect } from './TorCountrySelect';
+import { TOR_COUNTRIES } from './torCountries';
 
 interface ProviderPanelsProps {
   nodeOptions: SelectOption[];
@@ -734,13 +735,37 @@ export function CommercialVpnPanel({ nodeOptions, defaultNodeId }: ProviderPanel
 }
 
 export function TorOutboundPanel({ nodeOptions, defaultNodeId }: ProviderPanelsProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const confirm = useConfirm();
   const queryClient = useQueryClient();
   const [nodeId, setNodeId] = useState(defaultNodeId);
   const [tag, setTag] = useState('tor');
   const [exitCountry, setExitCountry] = useState('');
   const [error, setError] = useState('');
   const [created, setCreated] = useState(false);
+  const [selectedCountries, setSelectedCountries] = useState<string[]>([]);
+  const [bulkSearch, setBulkSearch] = useState('');
+  const [bulkError, setBulkError] = useState('');
+  const [bulkResult, setBulkResult] = useState<{
+    created: number;
+    skipped: string[];
+    errors: string[];
+  } | null>(null);
+
+  const sortedCountries = useMemo(
+    () =>
+      [...TOR_COUNTRIES].sort((a, b) =>
+        (lang === 'fa' ? a.fa : a.en).localeCompare(lang === 'fa' ? b.fa : b.en, lang),
+      ),
+    [lang],
+  );
+  const filteredCountries = useMemo(() => {
+    const q = bulkSearch.trim().toLowerCase();
+    if (!q) return sortedCountries;
+    return sortedCountries.filter((country) =>
+      [country.code, country.en, country.fa].join(' ').toLowerCase().includes(q),
+    );
+  }, [bulkSearch, sortedCountries]);
 
   const createMutation = useMutation({
     mutationFn: () =>
@@ -761,6 +786,44 @@ export function TorOutboundPanel({ nodeOptions, defaultNodeId }: ProviderPanelsP
       setError(errorText(err, t.outbounds.nodeRequired));
     },
   });
+
+  const bulkMutation = useMutation({
+    mutationFn: (all: boolean) =>
+      api.createTorOutboundsBulk({
+        node_id: Number(nodeId),
+        tag_prefix: tag.trim() || 'tor',
+        ...(all ? { all: true } : { exit_countries: selectedCountries }),
+        enabled: true,
+      }),
+    onSuccess: (res) => {
+      setBulkResult({
+        created: res.created_count ?? res.count ?? res.created?.length ?? 0,
+        skipped: (res.skipped ?? []).map(
+          (item) =>
+            `${item.exit_country || 'ANY'}: ${
+              item.error === 'duplicate_in_request'
+                ? t.outbounds.torBulkSkippedDuplicate
+                : t.outbounds.torBulkSkippedExisting
+            }${item.tag ? ` (${item.tag})` : ''}`,
+        ),
+        errors: (res.errors ?? []).map(
+          (item) => `${item.exit_country || 'ANY'}: ${item.error || 'failed'}`,
+        ),
+      });
+      setBulkError('');
+      setSelectedCountries([]);
+      queryClient.invalidateQueries({ queryKey: ['outbounds'] });
+    },
+    onError: (err) => {
+      setBulkResult(null);
+      setBulkError(errorText(err, t.outbounds.nodeRequired));
+    },
+  });
+
+  const toggleCountry = (code: string) =>
+    setSelectedCountries((prev) =>
+      prev.includes(code) ? prev.filter((x) => x !== code) : [...prev, code],
+    );
 
   return (
     <div className="space-y-4">
@@ -805,6 +868,165 @@ export function TorOutboundPanel({ nodeOptions, defaultNodeId }: ProviderPanelsP
           <Globe size={14} className={cn(createMutation.isPending && 'animate-pulse')} />
           {createMutation.isPending ? t.outbounds.torCreating : t.outbounds.torCreate}
         </Button>
+      </div>
+
+      <div className="mg-sharp space-y-3 bg-inset p-3.5">
+        <SectionHeader title={t.outbounds.torBulkTitle} desc={t.outbounds.torBulkDesc} />
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <div className="relative min-w-0 flex-1">
+            <MagnifyingGlass
+              size={14}
+              className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-inkMuted"
+            />
+            <Input
+              className="ps-8 text-xs"
+              value={bulkSearch}
+              onChange={(e) => setBulkSearch(e.target.value)}
+              placeholder={t.outbounds.torBulkSearch}
+            />
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() =>
+                setSelectedCountries((prev) => [
+                  ...new Set([...prev, ...filteredCountries.map((country) => country.code)]),
+                ])
+              }
+            >
+              {t.outbounds.torBulkSelectAll}
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => setSelectedCountries([])}>
+              {t.outbounds.torBulkClear}
+            </Button>
+          </div>
+        </div>
+        <div className="mg-sharp max-h-64 space-y-1 overflow-y-auto bg-subtle/50 p-1.5">
+          {filteredCountries.length === 0 ? (
+            <p className="px-2 py-4 text-center text-xs text-inkMuted">
+              {t.outbounds.torBulkNoMatch}
+            </p>
+          ) : (
+            filteredCountries.map((country) => {
+              const checked = selectedCountries.includes(country.code);
+              return (
+                <div
+                  key={country.code}
+                  onClick={() => toggleCountry(country.code)}
+                  className={cn(
+                    'flex cursor-pointer items-center gap-2.5 rounded-[4px] px-2.5 py-2 transition-colors',
+                    checked ? 'bg-accent/10' : 'hover:bg-subtle',
+                  )}
+                >
+                  <Checkbox checked={checked} onChange={() => toggleCountry(country.code)} />
+                  <span className="shrink-0 text-base leading-none">{flagEmoji(country.code)}</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-xs font-medium text-ink">
+                      {lang === 'fa' ? country.fa : country.en}
+                    </span>
+                    <span dir="ltr" className="block truncate text-start font-mono text-[11px] text-inkMuted">
+                      {country.code} · {lang === 'fa' ? country.en : country.fa}
+                    </span>
+                  </span>
+                </div>
+              );
+            })
+          )}
+        </div>
+        {bulkError && (
+          <div className="mg-sharp border-bad/35 bg-bad/10 px-3 py-2 text-xs text-bad">
+            {bulkError}
+          </div>
+        )}
+        {bulkResult && (
+          <div className="space-y-2">
+            <div className="mg-sharp flex items-center gap-1.5 border-ok/35 bg-ok/10 px-3 py-2 text-xs font-medium text-ok">
+              <CheckCircle size={14} />
+              <span>
+                {t.outbounds.torBulkResultSummary
+                  .replace('{created}', String(bulkResult.created))
+                  .replace('{skipped}', String(bulkResult.skipped.length))
+                  .replace('{failed}', String(bulkResult.errors.length))}
+              </span>
+            </div>
+            {bulkResult.skipped.length > 0 && (
+              <div className="mg-sharp border-warn/35 bg-warn/10 px-3 py-2 text-xs text-warn">
+                <ul className="max-h-32 space-y-0.5 overflow-y-auto" dir="ltr">
+                  {bulkResult.skipped.map((line, idx) => (
+                    <li key={idx} className="break-words font-mono text-[11px]">
+                      {line}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {bulkResult.errors.length > 0 && (
+              <div className="mg-sharp border-bad/35 bg-bad/10 px-3 py-2 text-xs text-bad">
+                <div className="mb-1 flex items-center gap-1.5 font-medium">
+                  <WarningCircle size={14} />
+                  <span>
+                    {t.outbounds.batchErrors.replace('{count}', String(bulkResult.errors.length))}
+                  </span>
+                </div>
+                <ul className="max-h-32 space-y-0.5 overflow-y-auto" dir="ltr">
+                  {bulkResult.errors.map((line, idx) => (
+                    <li key={idx} className="break-words font-mono text-[11px]">
+                      {line}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-inkMuted">
+            {t.outbounds.torBulkSelected.replace('{count}', String(selectedCountries.length))}
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              disabled={
+                selectedCountries.length === 0 || !nodeId || bulkMutation.isPending
+              }
+              onClick={() => bulkMutation.mutate(false)}
+            >
+              <DownloadSimple size={14} />
+              {bulkMutation.isPending
+                ? t.outbounds.torBulkCreating
+                : t.outbounds.torAddSelectedLocations.replace(
+                    '{count}',
+                    String(selectedCountries.length),
+                  )}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={!nodeId || bulkMutation.isPending}
+              onClick={async () => {
+                if (
+                  await confirm(
+                    t.outbounds.torBulkConfirmAll.replace(
+                      '{count}',
+                      String(TOR_COUNTRIES.length),
+                    ),
+                  )
+                ) {
+                  bulkMutation.mutate(true);
+                }
+              }}
+            >
+              <Globe size={14} className={cn(bulkMutation.isPending && 'animate-pulse')} />
+              {bulkMutation.isPending
+                ? t.outbounds.torBulkCreating
+                : t.outbounds.torAddAllLocations.replace(
+                    '{count}',
+                    String(TOR_COUNTRIES.length),
+                  )}
+            </Button>
+          </div>
+        </div>
       </div>
     </div>
   );

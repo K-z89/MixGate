@@ -114,9 +114,13 @@ func (r *quicReverseRunner) quicConfig() *quic.Config {
 		hb = 5 * time.Second
 	}
 	return &quic.Config{
-		KeepAlivePeriod:    hb,
-		MaxIdleTimeout:     hb * 4,
-		MaxIncomingStreams: 4096,
+		KeepAlivePeriod:                hb,
+		MaxIdleTimeout:                 hb * 4,
+		MaxIncomingStreams:             4096,
+		InitialStreamReceiveWindow:     256 * 1024,
+		MaxStreamReceiveWindow:         1024 * 1024,
+		InitialConnectionReceiveWindow: 512 * 1024,
+		MaxConnectionReceiveWindow:     2 * 1024 * 1024,
 	}
 }
 

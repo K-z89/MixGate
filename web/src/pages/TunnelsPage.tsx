@@ -86,6 +86,9 @@ const ENGINE_TRANSPORTS: Record<TunnelEngine, { value: TunnelMode; label: string
     { value: 'relay+h2', label: 'Relay + HTTP/2', desc: 'GOST v3 HTTP/2 reverse relay' },
     { value: 'direct', label: 'Direct Forward', desc: 'GOST v3 direct TCP/UDP forwarder' },
   ],
+  udp2raw: [
+    { value: 'faketcp', label: 'FakeTCP (Gaming)', desc: 'WireGuard UDP inside fake TCP when UDP is blocked' },
+  ],
 };
 
 function randomPort(): number {
@@ -104,6 +107,8 @@ function engineBadgeTone(engine: string): 'sky' | 'emerald' | 'amber' | 'indigo'
       return 'emerald';
     case 'gost':
       return 'indigo';
+    case 'udp2raw':
+      return 'amber';
     default:
       return 'sky';
   }
@@ -117,6 +122,8 @@ function engineDisplayName(engine: string): string {
       return 'Rathole';
     case 'gost':
       return 'GOST v3';
+    case 'udp2raw':
+      return 'udp2raw FakeTCP';
     default:
       return 'Native';
   }
@@ -124,6 +131,15 @@ function engineDisplayName(engine: string): string {
 
 function requiredPortsForTunnel(tun: TunnelItem): string[] {
   const out: string[] = [];
+  if (tun.engine === 'udp2raw') {
+    if (tun.listen_port > 0) {
+      out.push(`${tun.listen_port}/UDP (Iran Forward)`);
+    }
+    if (tun.transport_port > 0) {
+      out.push(`${tun.transport_port}/TCP (Kharej FakeTCP)`);
+    }
+    return out;
+  }
   const udpCarrier = ['udp', 'udp_kcp', 'udp_quic', 'relay+kcp', 'relay+quic'].includes(tun.mode);
   if (tun.transport_port > 0 && tun.mode !== 'direct' && tun.mode !== 'icmp') {
     out.push(`${tun.transport_port}/${udpCarrier ? 'UDP' : 'TCP'} (Carrier)`);
@@ -171,6 +187,8 @@ export function TunnelsPage() {
   const [tunNoDelay, setTunNoDelay] = useState(true);
   const [tunWsPath, setTunWsPath] = useState('');
   const [tunAutoHost, setTunAutoHost] = useState(true);
+  const [tunGamingStability, setTunGamingStability] = useState(false);
+  const [tunGamingDupFactor, setTunGamingDupFactor] = useState('2');
   const [tunSendProxyProto, setTunSendProxyProto] = useState(false);
   const [tunProxyProtoVersion, setTunProxyProtoVersion] = useState('2');
   const [tunSyncInboundProxy, setTunSyncInboundProxy] = useState(true);
@@ -275,7 +293,9 @@ export function TunnelsPage() {
         traffic_limit_bytes: limitBytes,
         fallback_mode: tunEngine === 'native' ? tunFallback : '',
         sni: tunSni.trim(),
-        send_proxy_protocol: tunSendProxyProto,
+        gaming_stability: tunGamingStability,
+        gaming_dup_factor: tunGamingStability ? Number(tunGamingDupFactor) || 2 : 0,
+        send_proxy_protocol: tunEngine === 'udp2raw' ? false : tunSendProxyProto,
         proxy_protocol_version: Number(tunProxyProtoVersion) === 1 ? 1 : 2,
         sync_inbound_proxy_protocol: tunSendProxyProto && tunSyncInboundProxy,
         auto_create_host: tunAutoHost,
@@ -368,6 +388,8 @@ export function TunnelsPage() {
     setTunNoDelay(true);
     setTunWsPath('');
     setTunAutoHost(true);
+    setTunGamingStability(false);
+    setTunGamingDupFactor('2');
     setTunSendProxyProto(false);
     setTunProxyProtoVersion('2');
     setTunSyncInboundProxy(true);
@@ -405,6 +427,8 @@ export function TunnelsPage() {
     setTunNoDelay(tun.config?.nodelay ?? true);
     setTunWsPath(tun.config?.ws_path || '');
     setTunAutoHost(Boolean(tun.config?.auto_host_id));
+    setTunGamingStability(Boolean(tun.config?.gaming_stability));
+    setTunGamingDupFactor(tun.config?.gaming_dup_factor === 3 ? '3' : '2');
     setTunSendProxyProto(Boolean(tun.send_proxy_protocol));
     setTunProxyProtoVersion(tun.proxy_protocol_version === 1 ? '1' : '2');
     setTunSyncInboundProxy(true);
@@ -415,10 +439,23 @@ export function TunnelsPage() {
   const handleEngineChange = (nextEng: TunnelEngine) => {
     setTunEngine(nextEng);
     const modes = ENGINE_TRANSPORTS[nextEng];
+    let nextMode = tunMode;
     if (modes.length > 0 && !modes.some((m) => m.value === tunMode)) {
-      setTunMode(modes[0].value);
+      nextMode = modes[0].value;
+      setTunMode(nextMode);
+    }
+    if (nextEng === 'udp2raw') {
+      setTunCarryTcp(false);
+      setTunCarryUdp(true);
+      setTunMtu('1280');
+      setTunSendProxyProto(false);
+    }
+    if (nextEng !== 'udp2raw' && !(nextEng === 'native' && nextMode === 'udp')) {
+      setTunGamingStability(false);
     }
   };
+
+  const gamingEligible = tunEngine === 'udp2raw' || (tunEngine === 'native' && tunMode === 'udp');
 
   const handleTestTunnel = async (id: number) => {
     setTestingId(id);
@@ -443,7 +480,7 @@ export function TunnelsPage() {
     }
   };
 
-  const handleInstallEngine = async (nodeId: number, eng: 'backhaul' | 'rathole' | 'gost') => {
+  const handleInstallEngine = async (nodeId: number, eng: 'backhaul' | 'rathole' | 'gost' | 'udp2raw') => {
     const key = `${nodeId}:${eng}`;
     setInstallingKey(key);
     setFeedback(null);
@@ -562,7 +599,7 @@ export function TunnelsPage() {
       {tab === 'tunnels' && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2">
-            {(['all', 'native', 'backhaul', 'rathole', 'gost'] as const).map((eng) => (
+            {(['all', 'native', 'backhaul', 'rathole', 'gost', 'udp2raw'] as const).map((eng) => (
               <button
                 key={eng}
                 type="button"
@@ -720,6 +757,11 @@ export function TunnelsPage() {
                         <Badge tone="neutral" className="font-mono">
                           {tun.mode.toUpperCase()}
                         </Badge>
+                        {tun.config?.gaming_stability && (
+                          <Badge tone="amber" className="font-mono">
+                            GAMING x{tun.config.gaming_dup_factor === 3 ? 3 : 2}
+                          </Badge>
+                        )}
                         {hasProxyProto && (
                           <Badge tone="emerald" className="font-mono">
                             PROXY v{tun.proxy_protocol_version || 2}
@@ -963,7 +1005,7 @@ export function TunnelsPage() {
 
       {tab === 'engines' && (
         <div className="space-y-4">
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
             {[
               {
                 key: 'native',
@@ -988,6 +1030,12 @@ export function TunnelsPage() {
                 name: 'GOST v3',
                 tone: 'indigo' as const,
                 desc: t.tunnels.gostDesc,
+              },
+              {
+                key: 'udp2raw',
+                name: 'udp2raw FakeTCP',
+                tone: 'amber' as const,
+                desc: t.tunnels.udp2rawDesc,
               },
             ].map((item) => (
               <Card key={item.key} className="p-4 space-y-2">
@@ -1021,6 +1069,7 @@ export function TunnelsPage() {
                     <th className="px-4 py-3 text-start font-medium">Backhaul</th>
                     <th className="px-4 py-3 text-start font-medium">Rathole</th>
                     <th className="px-4 py-3 text-start font-medium">GOST v3</th>
+                    <th className="px-4 py-3 text-start font-medium">udp2raw</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -1085,7 +1134,7 @@ export function TunnelsPage() {
                   })}
                   {allNodes.length === 0 && (
                     <tr>
-                      <td colSpan={5} className="px-5 py-8 text-center text-inkMuted">
+                      <td colSpan={6} className="px-5 py-8 text-center text-inkMuted">
                         {t.noData}
                       </td>
                     </tr>
@@ -1122,8 +1171,8 @@ export function TunnelsPage() {
             <label className="mb-1.5 block text-xs font-medium text-inkSecondary">
               {t.tunnels.selectEngine}
             </label>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {(['native', 'backhaul', 'rathole', 'gost'] as TunnelEngine[]).map((eng) => (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+              {(['native', 'backhaul', 'rathole', 'gost', 'udp2raw'] as TunnelEngine[]).map((eng) => (
                 <button
                   key={eng}
                   type="button"
@@ -1143,7 +1192,9 @@ export function TunnelsPage() {
                         ? 'SMUX v2'
                         : eng === 'rathole'
                           ? 'Rust Noise'
-                          : 'Relay v3'}
+                          : eng === 'udp2raw'
+                            ? 'FakeTCP Gaming'
+                            : 'Relay v3'}
                   </div>
                 </button>
               ))}
@@ -1167,7 +1218,12 @@ export function TunnelsPage() {
               </label>
               <Select
                 value={tunMode}
-                onChange={(v) => setTunMode(v as TunnelMode)}
+                onChange={(v) => {
+                  setTunMode(v as TunnelMode);
+                  if (tunEngine !== 'udp2raw' && !(tunEngine === 'native' && v === 'udp')) {
+                    setTunGamingStability(false);
+                  }
+                }}
                 options={transportOptions}
               />
             </div>
@@ -1213,7 +1269,7 @@ export function TunnelsPage() {
                 if (found) {
                   setTunTargetPort(String(found.listen_port));
                   setTunCarryUdp(isUdpInboundProtocol(found.protocol));
-                  setTunCarryTcp(true);
+                  setTunCarryTcp(tunEngine !== 'udp2raw');
                 }
               }}
               options={inboundOptions}
@@ -1266,16 +1322,25 @@ export function TunnelsPage() {
             </div>
           </div>
 
+          {tunEngine === 'udp2raw' && (
+            <div className="mg-sharp flex items-start gap-2 border-warn/35 bg-warn/10 px-3.5 py-2.5 text-xs leading-relaxed text-warn">
+              <Warning size={15} className="mt-0.5 shrink-0" />
+              <span>{t.tunnels.faketcpHint}</span>
+            </div>
+          )}
+
           <div className="mg-sharp flex flex-wrap items-center gap-5 bg-inset px-4 py-3">
             <Switch
               checked={tunCarryTcp}
               onChange={setTunCarryTcp}
               label="Carry TCP"
+              disabled={tunEngine === 'udp2raw'}
             />
             <Switch
               checked={tunCarryUdp}
               onChange={setTunCarryUdp}
               label="Carry UDP"
+              disabled={tunEngine === 'udp2raw'}
             />
             <Switch
               checked={tunAutoHost}
@@ -1283,6 +1348,39 @@ export function TunnelsPage() {
               label={t.tunnels.autoCreateManagedHost}
             />
           </div>
+
+          {gamingEligible && (
+            <div className="mg-sharp space-y-2.5 bg-inset p-3">
+              <Switch
+                checked={tunGamingStability}
+                onChange={setTunGamingStability}
+                label={t.tunnels.gamingStability}
+              />
+              {tunGamingStability && (
+                <div className="space-y-2.5 pt-1">
+                  <div className="flex items-start gap-2 text-xs leading-relaxed text-warn">
+                    <Warning size={15} className="mt-0.5 shrink-0" />
+                    <span>
+                      {t.tunnels.gamingStabilityDesc.split('{factor}').join(tunGamingDupFactor)}
+                    </span>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-inkMuted">
+                      {t.tunnels.gamingDupFactor}
+                    </label>
+                    <SegmentedControl
+                      value={tunGamingDupFactor}
+                      onChange={setTunGamingDupFactor}
+                      options={[
+                        { value: '2', label: 'x2' },
+                        { value: '3', label: 'x3' },
+                      ]}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="mg-sharp space-y-2.5 bg-inset p-3">
             <Switch
