@@ -28,7 +28,7 @@ import {
   Warning,
   WifiHigh,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { cn, formatBytes } from '../lib/utils';
@@ -383,7 +383,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['inbounds'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const updateMutation = useMutation({
@@ -393,7 +393,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['inbounds'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const deleteMutation = useMutation({
@@ -415,7 +415,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       setModalOpen(false);
       setActionBanner({ type: 'ok', text: t.inbounds.remoteInboundSaved });
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const updateRemoteMutation = useMutation({
@@ -434,7 +434,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       setEditingRemote(null);
       setActionBanner({ type: 'ok', text: t.inbounds.remoteInboundSaved });
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const toggleRemoteMutation = useMutation({
@@ -444,7 +444,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['remote-inbounds', vars.panelId] });
     },
     onError: (err) =>
-      setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : t.operationFailed }),
+      setActionBanner({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) }),
   });
 
   const deleteRemoteMutation = useMutation({
@@ -455,7 +455,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['node-panels'] });
     },
     onError: (err) =>
-      setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : t.operationFailed }),
+      setActionBanner({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) }),
   });
 
   const resetTrafficMutation = useMutation({
@@ -470,7 +470,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       setActionBanner({ type: 'ok', text: t.inbounds.clonedOk });
     },
     onError: (err) =>
-      setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : t.operationFailed }),
+      setActionBanner({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) }),
   });
 
   const bulkMutation = useMutation({
@@ -483,7 +483,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       });
     },
     onError: (err) =>
-      setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : t.operationFailed }),
+      setActionBanner({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) }),
   });
 
   const applyAmneziaPreset = (mode: 'recommended' | 'stealth' | 'random') => {
@@ -610,7 +610,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       }
       return res.results;
     } catch (err) {
-      setFormError(err instanceof ApiError ? err.message : t.operationFailed);
+      setFormError(localizedErrorMessage(err, t.operationFailed));
       return [];
     } finally {
       setProbing(false);
@@ -971,7 +971,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
         setListenPort(String(res.port ?? '20443'));
       }
     } catch (err) {
-      setFormError(err instanceof ApiError ? err.message : t.operationFailed);
+      setFormError(localizedErrorMessage(err, t.operationFailed));
     }
   };
 
@@ -1179,6 +1179,11 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
     }
     const settings = buildSettingsObject();
     const gbNum = Number(totalFlowGB);
+    if (totalFlowGB.trim() !== '' && (!Number.isFinite(gbNum) || gbNum < 0)) {
+      setFormError(t.invalidValue);
+      setActiveTab('basic');
+      return;
+    }
     const totalBytesVal = Number.isFinite(gbNum) && gbNum > 0 ? Math.round(gbNum * 1024 * 1024 * 1024) : 0;
     let expiryUnix = 0;
     if (expiryDate.trim()) {
@@ -1436,7 +1441,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
         setExportedLinks(res.links ?? []);
         setExportModalOpen(true);
       } catch (err) {
-        setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : t.operationFailed });
+        setActionBanner({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) });
       } finally {
         setExportingLinks(false);
       }
@@ -1906,7 +1911,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
               {inbounds.length === 0 && (
                 <tr>
                   <td colSpan={9} className="px-4 py-10 text-center text-xs text-inkMuted">
-                    {t.inbounds.noInbounds}
+                    {inboundsQuery.isLoading ? t.loading : inboundsQuery.isError ? t.loadFailed : t.inbounds.noInbounds}
                   </td>
                 </tr>
               )}
@@ -1998,7 +2003,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
         ))}
         {inbounds.length === 0 && (
           <Card className="col-span-full p-8 text-center text-xs text-inkMuted">
-            {t.inbounds.noInbounds}
+            {inboundsQuery.isLoading ? t.loading : inboundsQuery.isError ? t.loadFailed : t.inbounds.noInbounds}
           </Card>
         )}
       </div>

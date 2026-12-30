@@ -334,7 +334,11 @@ func (h *Handler) handleInbounds(w http.ResponseWriter, r *http.Request, p *prin
 			"coefficient_source":    inb.CoefficientSource,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"inbounds": out})
+	page, meta, ok := paginateList(w, r, out)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, mergePagination(map[string]any{"inbounds": page}, meta))
 }
 
 func (h *Handler) handleGroups(w http.ResponseWriter, r *http.Request, p *principal) {
@@ -361,7 +365,11 @@ func (h *Handler) handleGroups(w http.ResponseWriter, r *http.Request, p *princi
 		}
 		out = append(out, g)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"groups": out})
+	page, meta, ok := paginateList(w, r, out)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, mergePagination(map[string]any{"groups": page}, meta))
 }
 
 func (h *Handler) handleTunnels(w http.ResponseWriter, r *http.Request, p *principal) {
@@ -377,7 +385,11 @@ func (h *Handler) handleTunnels(w http.ResponseWriter, r *http.Request, p *princ
 		}
 		out = append(out, t)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tunnels": out})
+	page, meta, ok := paginateList(w, r, out)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, mergePagination(map[string]any{"tunnels": page}, meta))
 }
 
 func parseID(r *http.Request) (int64, bool) {
@@ -1286,7 +1298,11 @@ func (h *Handler) handleListAdmins(w http.ResponseWriter, r *http.Request, p *pr
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list admins")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"admins": admins})
+	page, meta, ok := paginateList(w, r, admins)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, mergePagination(map[string]any{"admins": page}, meta))
 }
 
 type createAdminBody struct {

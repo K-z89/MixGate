@@ -13,7 +13,7 @@ export function ToastHost() {
     return subscribeCopyToast((event) => {
       const message = event.message || t.copied;
       const now = Date.now();
-      if (event.kind === 'error' && lastRef.current.message === message && now - lastRef.current.at < 15000) {
+      if (event.kind === 'error' && lastRef.current.message === message && now - lastRef.current.at < 4000) {
         return;
       }
       lastRef.current = { message, at: now };

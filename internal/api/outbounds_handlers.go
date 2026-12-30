@@ -302,7 +302,11 @@ func (s *Server) handleListOutbounds(w http.ResponseWriter, r *http.Request) {
 	if admin.Role != models.RoleSuperAdmin {
 		list = filterOutboundsForReseller(admin, list)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"outbounds": redactOutbounds(list)})
+	page, ok := paginateList(w, r, list)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"outbounds": redactOutbounds(page)})
 }
 
 func (s *Server) handleCreateOutbound(w http.ResponseWriter, r *http.Request) {

@@ -452,6 +452,26 @@ EOF
   chmod 0644 "${rules_file}"
 }
 
+ensure_update_prerequisites() {
+  if command -v sudo >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+    return 0
+  fi
+  log_warn "sudo or curl is missing; in-panel updates need both. Attempting to install..."
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo curl ca-certificates || true
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q sudo curl ca-certificates || true
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q sudo curl ca-certificates || true
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache sudo curl ca-certificates || true
+  fi
+  if ! command -v sudo >/dev/null 2>&1; then
+    log_warn "sudo is still missing. Install the sudo package manually, then run: mix refresh-update-helper"
+  fi
+}
+
 install_apply_update_helper() {
   mkdir -p /usr/local/libexec "${DATA_DIR}/tmp"
   chown mixgate:mixgate "${DATA_DIR}/tmp"
@@ -462,17 +482,140 @@ install_apply_update_helper() {
   cat >> "${tmp_helper}" <<'EOF'
 set -euo pipefail
 umask 077
-if [[ $# -ne 1 ]]; then
+TARGET_BIN="/usr/local/bin/mixgate-master"
+CLI_PATH="/usr/local/bin/mix"
+CLI_ALIAS="/usr/local/bin/mixgate"
+HELPER_PATH="/usr/local/libexec/mixgate-apply-update"
+MODE="apply"
+TAG=""
+if [[ "${1:-}" == "--watchdog" ]]; then
+  MODE="watchdog"
+  TAG="${2:-}"
+  if [[ $# -ne 2 ]]; then
+    echo "usage: mixgate-apply-update <release-tag>" >&2
+    exit 1
+  fi
+elif [[ $# -eq 1 ]]; then
+  TAG="$1"
+else
   echo "usage: mixgate-apply-update <release-tag>" >&2
   exit 1
 fi
-TAG="$1"
 if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
   echo "invalid release tag" >&2
   exit 1
 fi
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "must run as root" >&2
+  exit 1
+fi
+resolve_data_dir() {
+  local candidate=""
+  if [[ -f /etc/mixgate/master.env ]]; then
+    candidate="$(grep -E '^MIXGATE_DATA_DIR=' /etc/mixgate/master.env | tail -n 1 | cut -d= -f2- || true)"
+  fi
+  if [[ "${candidate}" =~ ^/[A-Za-z0-9._/-]+$ && "${candidate}" != *".."* ]]; then
+    printf "%s" "${candidate}"
+  else
+    printf "%s" "/var/lib/mixgate"
+  fi
+}
+DATA_DIR="$(resolve_data_dir)"
+current_version() {
+  if [[ -x "${TARGET_BIN}" ]]; then
+    "${TARGET_BIN}" version 2>/dev/null | awk '{print $2}' || true
+  fi
+}
+write_status() {
+  local state="$1"
+  local message="$2"
+  local code="${3:-}"
+  local remediation="${4:-}"
+  local status_file="${DATA_DIR}/update-status.json"
+  local tmp_status=""
+  mkdir -p "${DATA_DIR}" 2>/dev/null || return 0
+  tmp_status="$(mktemp "${DATA_DIR}/.update-status.XXXXXX" 2>/dev/null || true)"
+  if [[ -z "${tmp_status}" ]]; then
+    return 0
+  fi
+  local err_text=""
+  if [[ "${state}" == "failed" || "${state}" == "rolled_back" ]]; then
+    err_text="${message}"
+  fi
+  printf '{"state":"%s","target_version":"%s","current_version":"%s","message":"%s","error":"%s","code":"%s","remediation":"%s","updated_at":"%s"}\n' "${state}" "${TAG}" "$(current_version)" "${message}" "${err_text}" "${code}" "${remediation}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${tmp_status}" || true
+  chmod 0600 "${tmp_status}" 2>/dev/null || true
+  if id -u mixgate >/dev/null 2>&1; then
+    chown mixgate:mixgate "${tmp_status}" 2>/dev/null || true
+  fi
+  mv -f "${tmp_status}" "${status_file}" 2>/dev/null || rm -f "${tmp_status}"
+}
+service_main_pid() {
+  systemctl show -p MainPID --value mixgate.service 2>/dev/null || true
+}
+wait_healthy() {
+  local want_tag="$1"
+  local deadline=$((SECONDS + 90))
+  local stable=0
+  local last_pid=""
+  local pid=""
+  local ver=""
+  while (( SECONDS < deadline )); do
+    if systemctl is-active --quiet mixgate.service 2>/dev/null; then
+      ver="$(current_version)"
+      pid="$(service_main_pid)"
+      if [[ -n "${pid}" && "${pid}" != "0" && ( -z "${want_tag}" || "${ver}" == "${want_tag}" ) ]]; then
+        if [[ "${pid}" == "${last_pid}" ]]; then
+          stable=$((stable + 1))
+        else
+          stable=1
+          last_pid="${pid}"
+        fi
+        if (( stable >= 3 )); then
+          return 0
+        fi
+      else
+        stable=0
+        last_pid=""
+      fi
+    else
+      stable=0
+      last_pid=""
+    fi
+    sleep 2
+  done
+  return 1
+}
+restore_backups() {
+  if [[ -f "${TARGET_BIN}.bak" ]]; then
+    cp -f -- "${TARGET_BIN}.bak" "${TARGET_BIN}.rollback"
+    chown root:root "${TARGET_BIN}.rollback"
+    chmod 0755 "${TARGET_BIN}.rollback"
+    mv -f -- "${TARGET_BIN}.rollback" "${TARGET_BIN}"
+  fi
+  if [[ -f "${CLI_PATH}.bak" ]]; then
+    cp -f -- "${CLI_PATH}.bak" "${CLI_PATH}.rollback"
+    chown root:root "${CLI_PATH}.rollback"
+    chmod 0755 "${CLI_PATH}.rollback"
+    mv -f -- "${CLI_PATH}.rollback" "${CLI_PATH}"
+    ln -sf "${CLI_PATH}" "${CLI_ALIAS}"
+  fi
+}
+if [[ "${MODE}" == "watchdog" ]]; then
+  write_status "restarting" "watchdog restarting mixgate.service on ${TAG}"
+  systemctl restart mixgate.service || true
+  if wait_healthy "${TAG}"; then
+    write_status "succeeded" "panel updated to ${TAG} and is healthy"
+    echo "mixgate update to ${TAG} healthy"
+    exit 0
+  fi
+  echo "mixgate update to ${TAG} failed health check; rolling back" >&2
+  restore_backups
+  systemctl restart mixgate.service || true
+  if wait_healthy ""; then
+    write_status "rolled_back" "panel update to ${TAG} failed its health check and the previous binary was restored" "rolled_back" "mix update ${TAG}"
+  else
+    write_status "failed" "panel update to ${TAG} failed its health check and rollback did not become healthy; check journalctl -u mixgate -n 100" "rolled_back" "mix update ${TAG}"
+  fi
   exit 1
 fi
 case "$(uname -m)" in
@@ -486,39 +629,84 @@ case "$(uname -m)" in
 esac
 ASSET="mixgate-master-linux-${ARCH}"
 BASE_URL="https://github.com/Mrzinex/MixGate/releases/download/${TAG}"
-TARGET_BIN="/usr/local/bin/mixgate-master"
 TMP_DIR="$(mktemp -d /root/.mixgate-apply-update.XXXXXX)"
 chmod 0700 "${TMP_DIR}"
 trap 'rm -rf -- "${TMP_DIR}"' EXIT
-curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 -o "${TMP_DIR}/checksums.txt" "${BASE_URL}/checksums.txt"
-curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 -o "${TMP_DIR}/${ASSET}" "${BASE_URL}/${ASSET}"
-if [[ ! -s "${TMP_DIR}/${ASSET}" || ! -s "${TMP_DIR}/checksums.txt" ]]; then
+write_status "downloading" "privileged helper downloading ${TAG}"
+curl -fsSL --retry 3 --retry-delay 2 --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 -o "${TMP_DIR}/checksums.txt" "${BASE_URL}/checksums.txt"
+curl -fsSL --retry 3 --retry-delay 2 --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 600 -o "${TMP_DIR}/${ASSET}" "${BASE_URL}/${ASSET}"
+curl -fsSL --retry 3 --retry-delay 2 --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 -o "${TMP_DIR}/mix.sh" "${BASE_URL}/mix.sh"
+if [[ ! -s "${TMP_DIR}/${ASSET}" || ! -s "${TMP_DIR}/checksums.txt" || ! -s "${TMP_DIR}/mix.sh" ]]; then
   echo "downloaded release files are empty" >&2
+  write_status "failed" "downloaded release files for ${TAG} are empty" "download_failed" "mix update ${TAG}"
   exit 1
 fi
 ASSET_LINE="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?${ASSET}$" "${TMP_DIR}/checksums.txt" | head -n 1 || true)"
-if [[ -z "${ASSET_LINE}" ]]; then
-  echo "checksum missing for ${ASSET}" >&2
+MIX_LINE="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?mix\.sh$" "${TMP_DIR}/checksums.txt" | head -n 1 || true)"
+if [[ -z "${ASSET_LINE}" || -z "${MIX_LINE}" ]]; then
+  echo "checksum missing for ${ASSET} or mix.sh" >&2
+  write_status "failed" "checksum missing for ${ASSET} or mix.sh in ${TAG}" "checksum_failed" "mix update ${TAG}"
   exit 1
 fi
-(cd "${TMP_DIR}" && printf '%s\n' "${ASSET_LINE}" | sha256sum -c - >/dev/null)
+(cd "${TMP_DIR}" && printf '%s\n%s\n' "${ASSET_LINE}" "${MIX_LINE}" | sha256sum -c - >/dev/null)
 ELF_MAGIC="$(od -An -tx1 -N4 -- "${TMP_DIR}/${ASSET}" | tr -d ' \n\r\t')"
 if [[ "${ELF_MAGIC}" != "7f454c46" ]]; then
   echo "downloaded binary is not a valid ELF executable" >&2
+  write_status "failed" "downloaded binary for ${TAG} is not a valid ELF executable" "verify_failed" "mix update ${TAG}"
   exit 1
 fi
+if ! head -n 1 "${TMP_DIR}/mix.sh" | grep -q '^#!/'; then
+  echo "downloaded mix.sh has no shebang" >&2
+  exit 1
+fi
+bash -n "${TMP_DIR}/mix.sh"
+chmod 0755 "${TMP_DIR}/${ASSET}"
+DOWNLOADED_VERSION="$("${TMP_DIR}/${ASSET}" version 2>/dev/null | awk '{print $2}' || true)"
+if [[ "${DOWNLOADED_VERSION}" != "${TAG}" ]]; then
+  echo "downloaded binary reports ${DOWNLOADED_VERSION:-unknown}, want ${TAG}" >&2
+  write_status "failed" "downloaded binary reports ${DOWNLOADED_VERSION:-unknown} instead of ${TAG}; nothing was changed" "verify_failed" "mix update ${TAG}"
+  exit 1
+fi
+write_status "verifying" "privileged helper verified ${TAG}; installing"
 if [[ -f "${TARGET_BIN}" ]]; then
   cp -f -- "${TARGET_BIN}" "${TARGET_BIN}.bak"
   chown root:root "${TARGET_BIN}.bak"
   chmod 0755 "${TARGET_BIN}.bak"
 fi
+if [[ -f "${CLI_PATH}" ]]; then
+  cp -f -- "${CLI_PATH}" "${CLI_PATH}.bak"
+  chown root:root "${CLI_PATH}.bak"
+  chmod 0755 "${CLI_PATH}.bak"
+fi
 TMP_DEST="/usr/local/bin/.mixgate-master.apply.$$"
-trap 'rm -rf -- "${TMP_DIR}"; rm -f -- "${TMP_DEST}"' EXIT
+CLI_TMP_DEST="/usr/local/bin/.mix.apply.$$"
+trap 'rm -rf -- "${TMP_DIR}"; rm -f -- "${TMP_DEST}" "${CLI_TMP_DEST}"' EXIT
 install -o root -g root -m 0755 -- "${TMP_DIR}/${ASSET}" "${TMP_DEST}"
 mv -f -- "${TMP_DEST}" "${TARGET_BIN}"
+install -o root -g root -m 0755 -- "${TMP_DIR}/mix.sh" "${CLI_TMP_DEST}"
+mv -f -- "${CLI_TMP_DEST}" "${CLI_PATH}"
+ln -sf "${CLI_PATH}" "${CLI_ALIAS}"
 trap 'rm -rf -- "${TMP_DIR}"' EXIT
+if ! "${CLI_PATH}" refresh-update-helper; then
+  echo "refreshing privileged update helper and sudoers failed; rolling back binary and mix CLI" >&2
+  restore_backups
+  write_status "rolled_back" "refreshing the privileged update helper or sudoers failed for ${TAG}; previous binary and mix CLI restored" "rolled_back" "mix update ${TAG}"
+  exit 1
+fi
 if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet mixgate.service 2>/dev/null; then
+  if command -v systemd-run >/dev/null 2>&1; then
+    WATCHDOG_UNIT="mixgate-update-watchdog-$(date +%s)"
+    if systemd-run --unit="${WATCHDOG_UNIT}" --collect --on-active=8s "${HELPER_PATH}" --watchdog "${TAG}" >/dev/null 2>&1; then
+      write_status "restarting" "watchdog will restart mixgate.service on ${TAG} and roll back if unhealthy"
+      echo "MIXGATE_UPDATE_RESTART_SCHEDULED ${TAG}"
+      exit 0
+    fi
+    echo "systemd-run watchdog scheduling failed; falling back to direct restart without health rollback" >&2
+  fi
+  write_status "restarting" "restarting mixgate.service on ${TAG} without watchdog health rollback"
   systemctl --no-block restart mixgate.service
+else
+  write_status "succeeded" "panel binary updated to ${TAG}; mixgate.service was not active so no restart was scheduled"
 fi
 EOF
   chown root:root "${tmp_helper}"
@@ -603,6 +791,10 @@ ConditionPathExists=${BOT_DIR}/main.py
 Type=simple
 User=mixgate
 Group=mixgate
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true
+UMask=0027
 WorkingDirectory=${BOT_DIR}
 EnvironmentFile=${BOT_DIR}/.env
 ExecStart=${BOT_DIR}/.venv/bin/python ${BOT_DIR}/main.py
@@ -701,6 +893,7 @@ write_systemd_unit() {
     ln -sf /etc/nginx/sites-available/mixgate.conf /etc/nginx/sites-enabled/mixgate.conf
   fi
 
+  ensure_update_prerequisites
   install_apply_update_helper
   configure_mixgate_sudoers
   configure_mixgate_polkit
@@ -744,6 +937,9 @@ Group=mixgate
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 PrivateTmp=true
 ProtectHome=true
+UMask=0027
+KillMode=mixed
+TimeoutStopSec=30
 EnvironmentFile=${ENV_FILE}
 EnvironmentFile=-${CONFIG_ENV_FILE}
 ExecStart=${BIN_PATH}

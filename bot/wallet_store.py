@@ -14,6 +14,16 @@ for _i in range(10):
     _DIGIT_MAP[chr(0x0660 + _i)] = str(_i)
 
 
+def _validate_amount(value: Any, label: str = "amount") -> int:
+    if isinstance(value, bool):
+        raise ValueError(label + " must be an integer")
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(label + " must be an integer")
+        return int(value)
+    return int(value)
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -164,7 +174,7 @@ class WalletStore:
     def _seed_balance(self, conn: sqlite3.Connection, user_id: int, seed_balance: int) -> None:
         conn.execute(
             "INSERT OR IGNORE INTO wallet_balances(user_id, balance, updated_at) VALUES (?, ?, ?)",
-            (int(user_id), int(seed_balance or 0), _now_iso()),
+            (int(user_id), max(0, int(seed_balance or 0)), _now_iso()),
         )
 
     def _balance_in_txn(self, conn: sqlite3.Connection, user_id: int) -> int:
@@ -221,7 +231,7 @@ class WalletStore:
             if row is None and seed_balance is not None:
                 self._seed_balance(conn, user_id, seed_balance)
                 conn.commit()
-                return int(seed_balance or 0)
+                return max(0, int(seed_balance or 0))
             conn.commit()
             return int(row["balance"]) if row else None
         finally:
@@ -235,7 +245,7 @@ class WalletStore:
         ref_key: Optional[str] = None,
         seed_balance: int = 0,
     ) -> Tuple[int, bool]:
-        amount = int(amount)
+        amount = _validate_amount(amount, "credit amount")
         if amount < 0:
             raise ValueError("credit amount must not be negative")
         if amount == 0:
@@ -261,7 +271,7 @@ class WalletStore:
         seed_balance: int = 0,
         locked_balance: int = 0,
     ) -> Optional[int]:
-        amount = int(amount)
+        amount = _validate_amount(amount, "debit amount")
         if amount < 0:
             raise ValueError("debit amount must not be negative")
         if amount == 0:
@@ -289,7 +299,7 @@ class WalletStore:
     def debit_up_to(
         self, user_id: int, amount: int, reason: str = "", seed_balance: int = 0
     ) -> int:
-        amount = max(0, int(amount))
+        amount = max(0, _validate_amount(amount, "debit amount"))
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -310,7 +320,7 @@ class WalletStore:
     def set_balance(
         self, user_id: int, balance: int, reason: str = "set_balance"
     ) -> int:
-        target = int(balance)
+        target = _validate_amount(balance, "balance")
         if target < 0:
             raise ValueError("balance must not be negative")
         conn = self._connect()
@@ -360,7 +370,8 @@ class WalletStore:
         order_id: Optional[int] = None,
         seed_balance: int = 0,
     ) -> Tuple[Optional[int], bool]:
-        if int(amount) <= 0:
+        amount = _validate_amount(amount, "referral amount")
+        if amount <= 0:
             raise ValueError("referral amount must be positive")
         if int(referrer_id) == int(buyer_id):
             raise ValueError("referral referrer and buyer must differ")
@@ -580,6 +591,9 @@ class WalletStore:
         seed_balance: int = 0,
         ref_key: Optional[str] = None,
     ) -> Tuple[Optional[int], bool]:
+        amount = _validate_amount(amount, "credit amount")
+        if amount < 0:
+            raise ValueError("credit amount must not be negative")
         token = uuid.uuid4().hex
         conn = self._connect()
         try:
@@ -694,7 +708,7 @@ class WalletStore:
                 except (TypeError, ValueError):
                     continue
                 try:
-                    balance = int(user.get("balance") or 0)
+                    balance = max(0, int(user.get("balance") or 0))
                 except (TypeError, ValueError):
                     balance = 0
                 cur = conn.execute(
@@ -802,7 +816,7 @@ class WalletStore:
                     continue
                 try:
                     uid = int(user.get("id") or uid_raw)
-                    balance = int(user.get("balance") or 0)
+                    balance = max(0, int(user.get("balance") or 0))
                 except (TypeError, ValueError):
                     continue
                 conn.execute(

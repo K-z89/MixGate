@@ -1,7 +1,7 @@
 import React from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, ApiError } from './lib/api';
+import { api, ApiError, localizedErrorMessage } from './lib/api';
 import { getBasePath } from './lib/basePath';
 import { emitErrorToast } from './lib/clipboard';
 import { useI18n } from './i18n/I18nContext';
@@ -54,8 +54,10 @@ export function App() {
     try {
       await api.logout();
     } catch (err) {
-      emitErrorToast(err instanceof ApiError ? err.message : t.operationFailed);
-      return;
+      if (!(err instanceof ApiError && err.status === 401)) {
+        emitErrorToast(localizedErrorMessage(err, t.operationFailed));
+        return;
+      }
     }
     queryClient.clear();
     await queryClient.invalidateQueries({ queryKey: ['me'] });
@@ -83,7 +85,7 @@ export function App() {
         <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-canvas px-4 text-center">
           <p className="text-sm font-medium text-ink">{t.loadFailed}</p>
           <p className="max-w-md text-xs text-inkMuted">
-            {meQuery.error instanceof ApiError ? meQuery.error.message : t.operationFailed}
+            {localizedErrorMessage(meQuery.error, t.operationFailed)}
           </p>
           <button
             type="button"

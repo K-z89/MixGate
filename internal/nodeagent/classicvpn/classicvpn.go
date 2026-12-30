@@ -1117,3 +1117,85 @@ func inboundIDFromService(service string) (int64, bool) {
 	id, err := strconv.ParseInt(strings.TrimPrefix(service, prefix), 10, 64)
 	return id, err == nil && id > 0
 }
+
+func ValidateSettings(protocol string, raw []byte) error {
+	switch protocol {
+	case "l2tp_ipsec":
+		var settings L2TPSettings
+		if err := json.Unmarshal(raw, &settings); err != nil {
+			return fmt.Errorf("invalid l2tp_ipsec settings: %w", err)
+		}
+		if err := ValidatePreSharedKey(settings.PSK); err != nil {
+			return err
+		}
+		if _, err := parseSubnet(settings.SubnetCIDR, "10.77.0.0/24"); err != nil {
+			return err
+		}
+		if _, err := parseDNS(settings.DNS, "1.1.1.1, 8.8.8.8"); err != nil {
+			return err
+		}
+		_, err := validateMTU(settings.MTU)
+		return err
+	case "ikev2":
+		var settings IKEv2Settings
+		if err := json.Unmarshal(raw, &settings); err != nil {
+			return fmt.Errorf("invalid ikev2 settings: %w", err)
+		}
+		serverID, err := validateServerID(settings.ServerID)
+		if err != nil {
+			return err
+		}
+		if _, err := parseSubnet(settings.SubnetCIDR, "10.78.0.0/24"); err != nil {
+			return err
+		}
+		if _, err := parseDNS(settings.DNS, "1.1.1.1"); err != nil {
+			return err
+		}
+		if _, err := validateMTU(settings.MTU); err != nil {
+			return err
+		}
+		return validateProvisionedCerts(settings.CAPEM, settings.CertPEM, settings.KeyPEM, serverID, false, true)
+	case "openvpn":
+		var settings OpenVPNSettings
+		if err := json.Unmarshal(raw, &settings); err != nil {
+			return fmt.Errorf("invalid openvpn settings: %w", err)
+		}
+		if _, err := validateTransport(settings.Transport); err != nil {
+			return err
+		}
+		if _, err := validateOpenVPNCipher(settings.Cipher); err != nil {
+			return err
+		}
+		if _, err := validateOpenVPNDigest(settings.AuthDigest); err != nil {
+			return err
+		}
+		if _, err := parseSubnet(settings.SubnetCIDR, "10.79.0.0/24"); err != nil {
+			return err
+		}
+		if _, err := parseDNS(settings.DNS, "1.1.1.1"); err != nil {
+			return err
+		}
+		if _, err := validateMTU(settings.MTU); err != nil {
+			return err
+		}
+		if err := validateTLSCryptKey(settings.TLSCryptKey); err != nil {
+			return err
+		}
+		return validateProvisionedCerts(settings.CAPEM, settings.ServerCertPEM, settings.ServerKeyPEM, "", true, false)
+	default:
+		return fmt.Errorf("unsupported classic vpn protocol: %s", protocol)
+	}
+}
+
+func validateProvisionedCerts(caPEM, certPEM, keyPEM, serverName string, requireCA, validateIdentity bool) error {
+	caPEM = strings.TrimSpace(caPEM)
+	certPEM = strings.TrimSpace(certPEM)
+	keyPEM = strings.TrimSpace(keyPEM)
+	if caPEM == "" && certPEM == "" && keyPEM == "" {
+		return nil
+	}
+	if certPEM == "" || keyPEM == "" || (requireCA && caPEM == "") {
+		return fmt.Errorf("incomplete provisioned certificate material")
+	}
+	return validateCertMaterial(certMaterial{ca: caPEM, cert: certPEM, key: keyPEM}, serverName, requireCA, validateIdentity)
+}

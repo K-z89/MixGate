@@ -90,8 +90,12 @@ func (s *Server) handleListAdmins(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list admins")
 		return
 	}
+	page, ok := paginateList(w, r, admins)
+	if !ok {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"admins": admins,
+		"admins": page,
 	})
 }
 

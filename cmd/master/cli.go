@@ -24,6 +24,7 @@ import (
 	"mixgate/internal/config"
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
+	"mixgate/internal/dbreset"
 	"mixgate/internal/models"
 	"mixgate/internal/nginxmgr"
 	"mixgate/internal/nodeagent"
@@ -59,6 +60,8 @@ func runCLI(cfg *config.Config, args []string, stdout io.Writer) error {
 		return cliIssueSSL(cfg, args[1:], stdout)
 	case "reset-admin":
 		return cliResetAdmin(cfg, args[1:], stdout)
+	case "reset-db":
+		return cliResetDB(cfg, args[1:], stdout)
 	case "show-info":
 		return cliShowInfo(cfg, stdout)
 	case "debug-check":
@@ -89,6 +92,7 @@ func printMasterUsage(stdout io.Writer) {
 		"  set-sub-domain     Set subscription domain\n"+
 		"  issue-ssl          Issue SSL certificate via ACME\n"+
 		"  reset-admin        Reset super-admin credentials\n"+
+		"  reset-db           Reset panel database to fresh install (requires --confirm \"RESET DATABASE\")\n"+
 		"  show-info          Show panel and service information\n"+
 		"  debug-check        Run diagnostic checks\n"+
 		"  migrate-db         Migrate database between engines\n"+
@@ -435,6 +439,80 @@ func cliResetAdmin(cfg *config.Config, args []string, stdout io.Writer) error {
 	if *clearBans {
 		_, _ = fmt.Fprintln(stdout, "Login Bans  : cleared (restart panel service to flush active memory locks)")
 	}
+	return nil
+}
+
+func cliResetDB(cfg *config.Config, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("reset-db", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	confirmation := fs.String("confirm", "", "Typed confirmation phrase")
+	backupDir := fs.String("backup-dir", "", "Directory for the mandatory pre-reset encrypted backup")
+	force := fs.Bool("force", false, "Reset even if the panel port appears to be listening")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*confirmation) != dbreset.ConfirmationPhrase {
+		return fmt.Errorf("refusing to reset: pass --confirm %q exactly", dbreset.ConfirmationPhrase)
+	}
+	store, err := openStoreForCLI(cfg)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	ctx := context.Background()
+	envPanelPort, envSubPort, envPanelDomain := cfg.PanelPort, cfg.SubPort, cfg.PanelDomain
+	applyDBSettingsToConfig(ctx, store, cfg)
+	if !*force && probeLocalTCPPort(cfg.PanelPort) == "listening" {
+		return fmt.Errorf("panel appears to be running on port %d; stop the mixgate service first (or pass --force)", cfg.PanelPort)
+	}
+	passphrase, _, err := store.GetSetting(ctx, "backup_passphrase")
+	if err != nil && !errors.Is(err, database.ErrNotFound) {
+		return fmt.Errorf("stored backup passphrase cannot be decrypted; refusing to reset without a usable pre-reset backup: %w", err)
+	}
+	targetBackupDir := strings.TrimSpace(*backupDir)
+	if targetBackupDir == "" {
+		targetBackupDir = filepath.Join(cfg.DataDir, "backups")
+	}
+	var superID *int64
+	actor := "cli"
+	if super, superErr := findSuperAdmin(ctx, store); superErr == nil && super != nil {
+		id := super.ID
+		superID = &id
+		actor = super.Username
+	}
+	result, err := dbreset.Reset(ctx, store, dbreset.Options{
+		BackupDir:     targetBackupDir,
+		Passphrase:    passphrase,
+		Source:        "cli",
+		ActorUsername: actor,
+		ActorAdminID:  superID,
+		IPAddress:     "127.0.0.1",
+		Confirmation:  *confirmation,
+	})
+	if result != nil && result.BackupPath != "" {
+		_, _ = fmt.Fprintf(stdout, "Pre-reset encrypted backup : %s (sha256=%s)\n", result.BackupPath, result.BackupSHA256)
+	}
+	if err != nil {
+		if result != nil && result.Credentials != nil {
+			_, _ = fmt.Fprintf(stdout, "Initial super-admin created before the failure. Username: %s Password: %s Path: %s\n", result.Credentials.Username, result.Credentials.Password, result.Credentials.CustomPath)
+		}
+		return err
+	}
+	cfg.PanelPort, cfg.SubPort, cfg.PanelDomain = envPanelPort, envSubPort, envPanelDomain
+	panelURL := resolvePanelDisplayURL(ctx, store, cfg, result.Credentials.CustomPath)
+	_, _ = fmt.Fprintln(stdout, "Database reset complete. The panel database is now a fresh install.")
+	_, _ = fmt.Fprintln(stdout, "========================================================")
+	_, _ = fmt.Fprintln(stdout, " MixGate Initial Super-Admin Credentials (One-Time View)")
+	_, _ = fmt.Fprintln(stdout, "========================================================")
+	_, _ = fmt.Fprintf(stdout, " Panel URL      : %s\n", panelURL)
+	_, _ = fmt.Fprintf(stdout, " Panel URL Path : %s\n", result.Credentials.CustomPath)
+	_, _ = fmt.Fprintf(stdout, " Username       : %s\n", result.Credentials.Username)
+	_, _ = fmt.Fprintf(stdout, " Password       : %s\n", result.Credentials.Password)
+	_, _ = fmt.Fprintln(stdout, "========================================================")
+	_, _ = fmt.Fprintln(stdout, "Restart the mixgate service now. All previous sessions are invalidated.")
+	_, _ = fmt.Fprintln(stdout, "Config files, master key, TLS certificate files, bot data (including wallet.db) were not touched.")
+	_, _ = fmt.Fprintln(stdout, "Nodes must be re-enrolled: the node CA and all panel records were reset.")
+	_, _ = fmt.Fprintln(stdout, "Panel/sub ports, domains and SSL settings stored only in the database revert to config-file values after restart.")
 	return nil
 }
 

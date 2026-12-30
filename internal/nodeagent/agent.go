@@ -200,6 +200,7 @@ type Agent struct {
 	restartTunnelsFn         func() error
 	stopEnginesFn            func()
 	heartbeatFn              func() agenthub.Envelope
+	heartbeatTracker         agenthub.HeartbeatTracker
 	ensureEngineFn           func(context.Context)
 	connectFn                func(context.Context) (bool, error)
 
@@ -516,7 +517,7 @@ func (a *Agent) heartbeatEnvelope() agenthub.Envelope {
 	if a.heartbeatFn != nil {
 		return a.heartbeatFn()
 	}
-	return a.buildHeartbeatEnvelope()
+	return a.heartbeatTracker.Next(a.buildHeartbeatEnvelope)
 }
 
 func sendSyncAck(sendEnvelope func(agenthub.Envelope) error, seq int64, ack agenthub.SyncAckPayload) {
@@ -1098,7 +1099,12 @@ func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
 		if !agenthub.IsAllowedMessageType(env.Type) {
 			continue
 		}
-		if env.Type == agenthub.TypeSyncState {
+		if env.Type == agenthub.TypeHeartbeatAck {
+			var ack agenthub.HeartbeatAckPayload
+			if err := json.Unmarshal(env.Payload, &ack); err == nil {
+				a.heartbeatTracker.Ack(ack.HeartbeatID)
+			}
+		} else if env.Type == agenthub.TypeSyncState {
 			a.enqueueSyncState(env, sendEnvelope)
 		} else if env.Type == agenthub.TypeProbeReality {
 			var probeReq agenthub.ProbeRealityRequestPayload
@@ -1148,7 +1154,7 @@ func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
 					Type:    agenthub.TypeInstallEngineResult,
 					Payload: respRaw,
 				})
-				_ = sendEnvelope(a.buildHeartbeatEnvelope())
+				_ = sendEnvelope(a.heartbeatEnvelope())
 			}(instReq)
 		} else if env.Type == agenthub.TypeProbeNetwork {
 			var netReq agenthub.ProbeNetworkRequestPayload
@@ -1215,7 +1221,7 @@ func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
 					Seq:     seq,
 					Payload: ackRaw,
 				})
-				_ = sendEnvelope(a.buildHeartbeatEnvelope())
+				_ = sendEnvelope(a.heartbeatEnvelope())
 			}(env.Seq, xrayReq.Version, xrayReq.MasterArtifactURL)
 		} else if env.Type == agenthub.TypeQueryXrayConfig {
 			var cfgReq agenthub.QueryXrayConfigRequestPayload
@@ -1304,6 +1310,7 @@ func (a *Agent) handleSelfUpdate(ctx context.Context, req agenthub.SelfUpdatePay
 		MasterArtifactURL: masterArtifactURL,
 		MasterHTTPClient:  masterClient,
 		OnStatus:          reportStatus,
+		VerifyInstalled:   selfupdate.VerifyVersionOutput(req.TargetVersion),
 	})
 	if err != nil {
 		a.recordError("self-update: " + err.Error())
@@ -1384,6 +1391,7 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 	}
 
 	hb := agenthub.HeartbeatPayload{
+		HeartbeatID:       agenthub.NewHeartbeatID(),
 		AgentVersion:      AgentVersion,
 		AgentArch:         runtime.GOARCH,
 		CPUUsage:          snap.CPUUsage,

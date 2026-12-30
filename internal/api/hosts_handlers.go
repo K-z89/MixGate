@@ -60,7 +60,11 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 	if admin.Role != models.RoleSuperAdmin {
 		hosts = filterHostsForReseller(admin, hosts)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"hosts": hosts})
+	page, ok := paginateList(w, r, hosts)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"hosts": page})
 }
 
 func (s *Server) handleCreateHost(w http.ResponseWriter, r *http.Request) {

@@ -57,8 +57,12 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		s.hub.EnrichNodesWithUpdateState(nodes)
 		s.hub.EnrichNodesWithOnlineState(nodes)
 	}
+	page, ok := paginateList(w, r, nodes)
+	if !ok {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"nodes":          nodes,
+		"nodes":          page,
 		"master_version": version.Version,
 	})
 }

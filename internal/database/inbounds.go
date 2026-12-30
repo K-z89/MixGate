@@ -35,6 +35,23 @@ func (s *Store) CheckPortConflict(ctx context.Context, nodeID int64, listenPort 
 	return count > 0, err
 }
 
+var ErrL2TPNodeConflict = errors.New("only one enabled l2tp_ipsec inbound is allowed per node because xl2tpd and IPsec transport use fixed UDP ports 500, 4500 and 1701; disable the existing L2TP inbound on this node first")
+
+func (s *Store) checkL2TPNodeConflict(ctx context.Context, inb *models.Inbound) error {
+	if inb == nil || inb.Protocol != "l2tp_ipsec" || !inb.Enabled {
+		return nil
+	}
+	var count int
+	err := s.queryRow(ctx, "SELECT COUNT(1) FROM inbounds WHERE node_id = ? AND protocol = 'l2tp_ipsec' AND enabled = 1 AND id != ?", inb.NodeID, inb.ID).Scan(&count)
+	if err != nil {
+		return fmt.Errorf("check l2tp node conflict: %w", err)
+	}
+	if count > 0 {
+		return ErrL2TPNodeConflict
+	}
+	return nil
+}
+
 func NormalizeInboundTrafficReset(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "daily", "weekly", "monthly":
@@ -45,6 +62,9 @@ func NormalizeInboundTrafficReset(v string) string {
 }
 
 func (s *Store) CreateInbound(ctx context.Context, inb *models.Inbound) (int64, error) {
+	if err := s.checkL2TPNodeConflict(ctx, inb); err != nil {
+		return 0, err
+	}
 	encSettings, err := s.enc.Encrypt(inb.SettingsJSON)
 	if err != nil {
 		return 0, fmt.Errorf("encrypt inbound settings: %w", err)
@@ -92,6 +112,9 @@ func (s *Store) ListInbounds(ctx context.Context, nodeID int64) ([]models.Inboun
 }
 
 func (s *Store) UpdateInbound(ctx context.Context, inb *models.Inbound) error {
+	if err := s.checkL2TPNodeConflict(ctx, inb); err != nil {
+		return err
+	}
 	encSettings, err := s.enc.Encrypt(inb.SettingsJSON)
 	if err != nil {
 		return fmt.Errorf("encrypt inbound settings: %w", err)

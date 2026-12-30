@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Key, PencilSimple, Plus, Trash, Users } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { useI18n } from '../i18n/I18nContext';
 import { bytesToGB, formatBytes, gbToBytes } from '../lib/utils';
 import type { Admin, AdminPermissions } from '../types';
@@ -84,7 +84,7 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['admins'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const updateMutation = useMutation({
@@ -94,7 +94,7 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['admins'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const deleteMutation = useMutation({
@@ -109,7 +109,7 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
       setResetTarget(null);
       setResetPasswordVal('');
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const openCreate = () => {
@@ -147,8 +147,24 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
-    const trafficBytes = gbToBytes(Number(form.traffic_limit_gb) || 0);
-    const maxClients = Math.max(0, Math.floor(Number(form.max_clients) || 0));
+    const trafficGb = Number(form.traffic_limit_gb);
+    const maxClientsRaw = Number(form.max_clients);
+    if (
+      form.traffic_limit_gb.trim() !== '' &&
+      (!Number.isFinite(trafficGb) || trafficGb < 0)
+    ) {
+      setFormError(t.invalidValue);
+      return;
+    }
+    if (
+      form.max_clients.trim() !== '' &&
+      (!Number.isFinite(maxClientsRaw) || maxClientsRaw < 0)
+    ) {
+      setFormError(t.invalidValue);
+      return;
+    }
+    const trafficBytes = gbToBytes(trafficGb || 0);
+    const maxClients = Math.max(0, Math.floor(maxClientsRaw || 0));
     const expiresAt = form.expires_at.trim() ? form.expires_at.trim() : null;
 
     if (editing) {
@@ -215,6 +231,13 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
         </Button>
       </div>
 
+      {adminsQuery.isLoading ? (
+        <Card className="p-8 text-center text-xs text-inkMuted">{t.loading}</Card>
+      ) : adminsQuery.isError ? (
+        <Card className="p-8 text-center text-xs text-bad">{t.loadFailed}</Card>
+      ) : admins.length === 0 ? (
+        <Card className="p-8 text-center text-xs text-inkMuted">{t.noData}</Card>
+      ) : null}
       <div className="grid gap-3.5 md:grid-cols-2 xl:grid-cols-3">
         {admins.map((admin) => {
           const trafficPct =
@@ -316,6 +339,8 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
                   <Button
                     size="sm"
                     variant="danger"
+                    aria-label={t.delete}
+                    title={t.delete}
                     onClick={async () => {
                       if (await confirm(`${t.confirmDelete} (${admin.username})`)) {
                         deleteMutation.mutate(admin.id);

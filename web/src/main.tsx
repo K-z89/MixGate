@@ -3,7 +3,7 @@ import ReactDOM from 'react-dom/client';
 import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { I18nProvider } from './i18n/I18nContext';
 import { ThemeProvider } from './theme/ThemeContext';
-import { ApiError } from './lib/api';
+import { ApiError, localizedErrorMessage } from './lib/api';
 import { emitErrorToast } from './lib/clipboard';
 import App from './App';
 import '@fontsource-variable/inter';
@@ -13,7 +13,7 @@ import './index.css';
 function surfaceError(error: unknown) {
   if (error instanceof ApiError && error.status === 401) return;
   if (error instanceof ApiError && error.message.trim()) {
-    emitErrorToast(error.message);
+    emitErrorToast(localizedErrorMessage(error, error.message));
     return;
   }
   let lang = 'en';

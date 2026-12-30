@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowsClockwise, Check, Eye, EyeSlash, Lightning, PaperPlaneTilt } from './icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { useI18n } from '../i18n/I18nContext';
 import type { NotifySettingsConfig } from '../types';
 import { Badge, Button, Card, Input } from './ui/Primitives';
@@ -102,11 +102,19 @@ export function NotificationsSettingsPanel({
       const msg = t.settings.geoUpdateOk.replace('{nodes}', String(res.reloaded_nodes));
       onNotice(res.local_warning ? `${msg} (${res.local_warning})` : msg);
     },
-    onError: (err) => onError(err, err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => onError(err, localizedErrorMessage(err, t.operationFailed)),
   });
+
+  const configReady = Boolean(cfgQuery.data?.config) && !cfgQuery.isError;
 
   return (
     <div className="space-y-4">
+      {cfgQuery.isLoading && (
+        <Card className="p-4 text-center text-xs text-inkMuted">{t.loading}</Card>
+      )}
+      {cfgQuery.isError && (
+        <Card className="p-4 text-center text-xs text-bad">{t.loadFailed}</Card>
+      )}
       <Card className="space-y-5 p-5">
         <div>
           <h3 className="text-sm font-semibold text-ink">{t.settings.notifyTitle}</h3>
@@ -225,7 +233,7 @@ export function NotificationsSettingsPanel({
               type="button"
               size="sm"
               variant="secondary"
-              disabled={testEmailMutation.isPending}
+              disabled={!configReady || testEmailMutation.isPending}
               onClick={() => testEmailMutation.mutate()}
             >
               <PaperPlaneTilt size={14} />
@@ -280,7 +288,7 @@ export function NotificationsSettingsPanel({
               type="button"
               size="sm"
               variant="secondary"
-              disabled={testDiscordMutation.isPending}
+              disabled={!configReady || testDiscordMutation.isPending}
               onClick={() => testDiscordMutation.mutate()}
             >
               <Lightning size={14} />
@@ -389,7 +397,7 @@ export function NotificationsSettingsPanel({
         <div className="flex justify-end">
           <Button
             type="button"
-            disabled={saveMutation.isPending}
+            disabled={!configReady || saveMutation.isPending}
             onClick={() => saveMutation.mutate(form)}
           >
             <Check size={14} />

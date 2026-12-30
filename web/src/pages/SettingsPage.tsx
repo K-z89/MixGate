@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import QRCode from 'qrcode';
 import {
   Archive,
@@ -31,8 +31,8 @@ import {
   WebhooksLogo,
   X,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
-import type { StepUpCreds } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
+import type { DatabaseResetResponse, StepUpCreds } from '../lib/api';
 import { StepUpModal } from '../components/StepUpModal';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
@@ -216,6 +216,9 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   const [restorePassphrase, setRestorePassphrase] = useState('');
   const [restoreConfirmOpen, setRestoreConfirmOpen] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
+  const [dbResetConfirm, setDbResetConfirm] = useState('');
+  const [dbResetBusy, setDbResetBusy] = useState(false);
+  const [dbResetResult, setDbResetResult] = useState<DatabaseResetResponse | null>(null);
   const [stepUpAction, setStepUpAction] = useState<((creds: StepUpCreds) => void) | null>(null);
   const requestStepUp = (action: (creds: StepUpCreds) => void) => setStepUpAction(() => action);
 
@@ -224,8 +227,8 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   const [totpSecret, setTotpSecret] = useState('');
   const [totpQrDataUrl, setTotpQrDataUrl] = useState('');
   const [totpCode, setTotpCode] = useState('');
+  const [totpBusy, setTotpBusy] = useState(false);
   const [auditSearch, setAuditSearch] = useState('');
-  const [auditLimit, setAuditLimit] = useState(60);
 
   const settingsQuery = useQuery({
     queryKey: ['settings'],
@@ -280,11 +283,17 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     enabled: isSuper && activeTab === 'sub',
   });
 
-  const auditQuery = useQuery({
-    queryKey: ['audit-logs', auditSearch, auditLimit],
-    queryFn: () => api.listAuditLogs(auditLimit, 0, auditSearch),
+  const auditQuery = useInfiniteQuery({
+    queryKey: ['audit-logs', auditSearch],
+    queryFn: ({ pageParam }) => api.listAuditLogs(60, pageParam, auditSearch),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage, allPages) => {
+      const loaded = allPages.reduce((sum, page) => sum + page.logs.length, 0);
+      return loaded < lastPage.total ? loaded : undefined;
+    },
     enabled: isSuper && activeTab === 'security',
   });
+  const auditLogs = auditQuery.data?.pages.flatMap((page) => page.logs) ?? [];
 
   useEffect(() => {
     const s = settingsQuery.data?.settings;
@@ -381,7 +390,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   const showError = (err: unknown, fallback: string = t.operationFailed) => {
     setFeedback({
       type: 'err',
-      text: err instanceof ApiError ? err.message : fallback,
+      text: localizedErrorMessage(err, fallback),
     });
   };
 
@@ -396,6 +405,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
 
   const submitCoreSettings = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!settingsQuery.data?.settings || saveSettingsMutation.isPending) return;
     const panelPortNum = Number(panelPort);
     const subPortNum = Number(subPort);
     if (
@@ -460,7 +470,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
         queryClient.invalidateQueries({ queryKey: ['settings'] });
       }
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : t.operationFailed });
+      setFeedback({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) });
     } finally {
       setNginxBusy(false);
     }
@@ -485,7 +495,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       queryClient.invalidateQueries({ queryKey: ['settings'] });
       queryClient.invalidateQueries({ queryKey: ['settings-ssl'] });
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : t.operationFailed });
+      setFeedback({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) });
     } finally {
       setNginxDisableBusy(false);
     }
@@ -518,7 +528,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
         queryClient.invalidateQueries({ queryKey: ['settings'] });
         queryClient.invalidateQueries({ queryKey: ['settings-ssl'] });
       } catch (err) {
-        setFeedback({ type: 'err', text: err instanceof Error ? err.message : t.operationFailed });
+        setFeedback({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) });
       } finally {
         setNginxDisableBusy(false);
       }
@@ -557,7 +567,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
         window.location.href = `${normalized.replace(/\/+$/, '')}/settings`;
       }, 450);
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : t.operationFailed });
+      setFeedback({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) });
     } finally {
       setPanelPathBusy(false);
     }
@@ -888,6 +898,20 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
     }
   };
 
+  const handleResetDatabase = async (creds: StepUpCreds) => {
+    setFeedback(null);
+    setDbResetBusy(true);
+    try {
+      const result = await api.resetDatabase(dbResetConfirm.trim(), creds);
+      setDbResetConfirm('');
+      setDbResetResult(result);
+    } catch (err) {
+      showError(err, t.operationFailed);
+    } finally {
+      setDbResetBusy(false);
+    }
+  };
+
   const changePwdMutation = useMutation({
     mutationFn: api.changeOwnPassword,
     onSuccess: () => {
@@ -899,6 +923,8 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
   });
 
   const startTotpSetup = async () => {
+    if (totpBusy) return;
+    setTotpBusy(true);
     setFeedback(null);
     try {
       const res = await api.setupTOTP();
@@ -907,11 +933,15 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       setTotpQrDataUrl(dataUrl);
     } catch (err) {
       showError(err, t.operationFailed);
+    } finally {
+      setTotpBusy(false);
     }
   };
 
   const enableTotp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (totpBusy) return;
+    setTotpBusy(true);
     setFeedback(null);
     try {
       await api.enableTOTP(totpCode.trim());
@@ -922,11 +952,15 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       setFeedback({ type: 'ok', text: t.settings.activate2FA });
     } catch (err) {
       showError(err, t.operationFailed);
+    } finally {
+      setTotpBusy(false);
     }
   };
 
   const disableTotp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (totpBusy) return;
+    setTotpBusy(true);
     setFeedback(null);
     try {
       await api.disableTOTP(totpCode.trim());
@@ -935,6 +969,8 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
       setFeedback({ type: 'ok', text: t.settings.disable2FA });
     } catch (err) {
       showError(err, t.operationFailed);
+    } finally {
+      setTotpBusy(false);
     }
   };
 
@@ -1452,7 +1488,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
               </div>
 
               <div className="flex justify-end border-t border-hairline pt-3.5">
-                <Button type="submit" disabled={saveSettingsMutation.isPending}>
+                <Button type="submit" disabled={!settingsQuery.data?.settings || saveSettingsMutation.isPending}>
                   {t.settings.saveSettings}
                 </Button>
               </div>
@@ -1900,7 +1936,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                     </a>
                   )}
                 </div>
-                <Button type="submit" disabled={saveSettingsMutation.isPending}>
+                <Button type="submit" disabled={!settingsQuery.data?.settings || saveSettingsMutation.isPending}>
                   {t.settings.saveSettings}
                 </Button>
               </div>
@@ -2634,7 +2670,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
             <div className="flex justify-end">
               <Button
                 onClick={() => requestStepUp((creds) => saveTgMutation.mutate({ payload: commitTgChatDraft(tgForm), creds }))}
-                disabled={saveTgMutation.isPending}
+                disabled={!tgQuery.data?.telegram || saveTgMutation.isPending}
               >
                 {t.settings.saveSettings}
               </Button>
@@ -2771,6 +2807,39 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
               </Button>
             </Card>
           </SettingsSection>
+          <SettingsSection title={t.settings.dbResetTitle} hint={t.settings.dbResetSubtitle}>
+            <Card className="p-4 sm:p-5 space-y-4 border-bad/40">
+              <div className="flex items-start gap-3 text-xs leading-relaxed text-inkSecondary">
+                <Warning size={20} className="mt-0.5 shrink-0 text-bad" />
+                <div className="space-y-2">
+                  <p>{t.settings.dbResetWarnDeleted}</p>
+                  <p>{t.settings.dbResetWarnKept}</p>
+                  <p>{t.settings.dbResetWarnSessions}</p>
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-inkSecondary">
+                  {t.settings.dbResetConfirmLabel}
+                </label>
+                <Input
+                  dir="ltr"
+                  className="font-mono"
+                  value={dbResetConfirm}
+                  onChange={(e) => setDbResetConfirm(e.target.value)}
+                  placeholder="RESET DATABASE"
+                  autoComplete="off"
+                />
+              </div>
+              <Button
+                variant="danger"
+                disabled={dbResetConfirm.trim() !== 'RESET DATABASE' || dbResetBusy || backupBusy}
+                onClick={() => requestStepUp((creds) => void handleResetDatabase(creds))}
+              >
+                <Trash size={16} />
+                {t.settings.dbResetBtn}
+              </Button>
+            </Card>
+          </SettingsSection>
         </div>
       )}
 
@@ -2840,7 +2909,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
               {!currentAdmin.totp_enabled ? (
                 <div className="space-y-4">
                   {!totpQrDataUrl ? (
-                    <Button onClick={startTotpSetup}>{t.settings.generate2FA}</Button>
+                    <Button onClick={startTotpSetup} disabled={totpBusy}>{t.settings.generate2FA}</Button>
                   ) : (
                     <form onSubmit={enableTotp} className="space-y-4">
                       <div className="mg-sharp flex flex-col items-center gap-3 bg-inset p-4">
@@ -2867,7 +2936,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                           className="font-mono tracking-widest"
                         />
                       </div>
-                      <Button type="submit">{t.settings.activate2FA}</Button>
+                      <Button type="submit" disabled={totpBusy}>{t.settings.activate2FA}</Button>
                     </form>
                   )}
                 </div>
@@ -2883,7 +2952,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                     placeholder="123456"
                     className="font-mono tracking-widest"
                   />
-                  <Button type="submit" variant="danger">
+                  <Button type="submit" variant="danger" disabled={totpBusy}>
                     {t.settings.disable2FA}
                   </Button>
                 </form>
@@ -2902,10 +2971,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 <div className="w-64">
                   <Input
                     value={auditSearch}
-                    onChange={(e) => {
-                      setAuditSearch(e.target.value);
-                      setAuditLimit(60);
-                    }}
+                    onChange={(e) => setAuditSearch(e.target.value)}
                     placeholder={t.settings.auditSearch}
                     className="text-xs"
                   />
@@ -2923,7 +2989,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-hairline">
-                    {(auditQuery.data?.logs ?? []).map((log) => (
+                    {auditLogs.map((log) => (
                       <tr key={log.id} className="hover:bg-subtle/60">
                         <td dir="ltr" className="whitespace-nowrap px-4 py-2.5 font-mono text-inkMuted">
                           {formatDateTime(log.created_at)}
@@ -2940,7 +3006,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                         </td>
                       </tr>
                     ))}
-                    {(auditQuery.data?.logs ?? []).length === 0 && (
+                    {auditLogs.length === 0 && (
                       <tr>
                         <td colSpan={5} className="px-4 py-8 text-center text-inkMuted">
                           {auditQuery.isLoading ? t.loading : t.settings.noAudit}
@@ -2950,16 +3016,16 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                   </tbody>
                 </table>
               </div>
-              {(auditQuery.data?.total ?? 0) > (auditQuery.data?.logs.length ?? 0) && (
+              {auditQuery.hasNextPage && (
                 <div className="flex justify-center border-t border-[var(--border-sharp)] px-4 py-3">
                   <Button
                     type="button"
                     size="sm"
                     variant="secondary"
-                    disabled={auditQuery.isFetching}
-                    onClick={() => setAuditLimit((prev) => prev + 60)}
+                    disabled={auditQuery.isFetchingNextPage}
+                    onClick={() => void auditQuery.fetchNextPage()}
                   >
-                    {auditQuery.isFetching ? t.loading : t.loadMore}
+                    {auditQuery.isFetchingNextPage ? t.loading : t.loadMore}
                   </Button>
                 </div>
               )}
@@ -2983,7 +3049,7 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
                 createKeyMutation.mutate({
                   name: newKeyName.trim(),
                   admin_id: Number(newKeyAdminId) || currentAdmin.id,
-                  rate_limit_rpm: Number(newKeyRpm) || 120,
+                  rate_limit_rpm: Math.min(60000, Math.max(1, Math.trunc(Number(newKeyRpm) || 120))),
                   scopes: newKeyScopes,
                   expires_at: newKeyExpiry ? `${newKeyExpiry}T23:59:59Z` : undefined,
                   enabled: true,
@@ -3220,10 +3286,62 @@ export function SettingsPage({ currentAdmin, onAdminUpdated }: SettingsPageProps
         </div>
       </Modal>
 
+      <Modal
+        open={dbResetResult !== null}
+        title={t.settings.dbResetSuccessTitle}
+        onClose={() => setDbResetResult(null)}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setDbResetResult(null)}>
+              {t.close}
+            </Button>
+            <Button
+              onClick={() => {
+                if (dbResetResult) {
+                  window.location.assign(dbResetResult.initial_admin.custom_path);
+                }
+              }}
+            >
+              {t.settings.dbResetGoLogin}
+            </Button>
+          </>
+        }
+      >
+        {dbResetResult && (
+          <div className="space-y-3 text-xs text-inkSecondary">
+            <p className="leading-relaxed">{t.settings.dbResetSuccessDesc}</p>
+            {[
+              { label: t.settings.dbResetNewPath, value: dbResetResult.initial_admin.custom_path },
+              { label: t.login.username, value: dbResetResult.initial_admin.username },
+              { label: t.login.password, value: dbResetResult.initial_admin.password },
+              { label: t.settings.dbResetBackupFile, value: dbResetResult.backup_filename },
+            ].map((row) => (
+              <div key={row.label}>
+                <div className="mb-1 font-medium">{row.label}</div>
+                <div className="flex items-center gap-2">
+                  <code dir="ltr" className="mg-sharp min-w-0 flex-1 truncate bg-inset px-2.5 py-1.5 font-mono text-ink">
+                    {row.value}
+                  </code>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void copyToClipboard(row.value)}
+                  >
+                    <Copy size={14} />
+                    {t.copy}
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Modal>
+
       <StepUpModal
         open={stepUpAction !== null}
         totpEnabled={currentAdmin.totp_enabled}
-        busy={backupBusy}
+        busy={backupBusy || dbResetBusy}
         onCancel={() => setStepUpAction(null)}
         onConfirm={(creds) => {
           const action = stepUpAction;

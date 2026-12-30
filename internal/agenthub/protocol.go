@@ -9,6 +9,7 @@ import (
 
 const (
 	TypeHeartbeatTelemetry  = "HEARTBEAT_TELEMETRY"
+	TypeHeartbeatAck        = "HEARTBEAT_ACK"
 	TypeSyncState           = "SYNC_STATE"
 	TypeSyncAck             = "SYNC_ACK"
 	TypeNodeError           = "NODE_ERROR"
@@ -42,7 +43,7 @@ type Envelope struct {
 
 func IsAllowedMessageType(msgType string) bool {
 	switch msgType {
-	case TypeHeartbeatTelemetry, TypeSyncState, TypeSyncAck, TypeNodeError,
+	case TypeHeartbeatTelemetry, TypeHeartbeatAck, TypeSyncState, TypeSyncAck, TypeNodeError,
 		TypeProbeReality, TypeProbeRealityResult,
 		TypeTestOutbound, TypeTestOutboundResult,
 		TypeSyncTunnels, TypeTunnelTelemetry,
@@ -220,7 +221,12 @@ type QueryXrayMetricsResponsePayload struct {
 	Error     string                     `json:"error,omitempty"`
 }
 
+type HeartbeatAckPayload struct {
+	HeartbeatID string `json:"heartbeat_id"`
+}
+
 type HeartbeatPayload struct {
+	HeartbeatID       string                      `json:"heartbeat_id,omitempty"`
 	AgentVersion      string                      `json:"agent_version"`
 	AgentArch         string                      `json:"agent_arch,omitempty"`
 	CPUUsage          float64                     `json:"cpu_usage"`

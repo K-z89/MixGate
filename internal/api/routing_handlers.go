@@ -55,7 +55,11 @@ func (s *Server) handleListRoutingRules(w http.ResponseWriter, r *http.Request) 
 	if admin.Role != models.RoleSuperAdmin {
 		rules = filterRoutingRulesForReseller(admin, rules)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+	page, ok := paginateList(w, r, rules)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": page})
 }
 
 func (s *Server) handleCreateRoutingRule(w http.ResponseWriter, r *http.Request) {

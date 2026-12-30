@@ -192,7 +192,11 @@ func (s *Server) handleListInbounds(w http.ResponseWriter, r *http.Request) {
 	for i := range list {
 		redactInboundSecrets(&list[i])
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"inbounds": list})
+	page, ok := paginateList(w, r, list)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"inbounds": page})
 }
 
 func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
@@ -459,6 +463,10 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.UpdateInbound(r.Context(), existing); err != nil {
+		if errors.Is(err, database.ErrL2TPNodeConflict) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to update inbound")
 		return
 	}
@@ -1063,6 +1071,10 @@ func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
 	}
 	newID, err := s.store.CreateInbound(r.Context(), cloneObj)
 	if err != nil {
+		if errors.Is(err, database.ErrL2TPNodeConflict) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "conflict") {
 			writeError(w, http.StatusConflict, "cloned inbound conflicts with an existing inbound")
 			return
@@ -1653,6 +1665,9 @@ func normalizeAndValidateInboundSettings(protocol string, raw json.RawMessage) (
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &obj); err != nil {
 			return "", errors.New("classic vpn settings must be a JSON object")
+		}
+		if err := classicvpn.ValidateSettings(protocol, raw); err != nil {
+			return "", err
 		}
 		return string(raw), nil
 	default:

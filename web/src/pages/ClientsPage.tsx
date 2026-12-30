@@ -31,7 +31,7 @@ import {
   Warning,
   X,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { bytesToGB, cn, formatBytes, gbToBytes } from '../lib/utils';
@@ -311,7 +311,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const updateMutation = useMutation({
@@ -323,7 +323,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const toggleMutation = useMutation({
@@ -357,7 +357,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       setBcCopiedAll(false);
       setBcResult(res);
     },
-    onError: (err) => setBcError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setBcError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const bulkMutation = useMutation({
@@ -377,7 +377,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
     onError: (err) =>
       setBulkFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : t.operationFailed,
+        text: localizedErrorMessage(err, t.operationFailed),
       }),
   });
 
@@ -404,7 +404,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       queryClient.invalidateQueries({ queryKey: ['clients'] });
     },
-    onError: (err) => setGrpError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setGrpError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const deleteGroupMutation = useMutation({
@@ -513,7 +513,12 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       setFormError(t.clients.selectInboundRequired);
       return;
     }
-    const trafficBytes = gbToBytes(Number(trafficLimitGB) || 0);
+    const trafficGb = Number(trafficLimitGB);
+    if (trafficLimitGB.trim() !== '' && (!Number.isFinite(trafficGb) || trafficGb < 0)) {
+      setFormError(t.invalidValue);
+      return;
+    }
+    const trafficBytes = gbToBytes(trafficGb || 0);
     const holdSec = onHold ? Math.max(1, Number(onHoldDays) || 30) * 86400 : 0;
     const expiryIso = !onHold && expiryDate ? `${expiryDate}T23:59:59Z` : '';
     const devLimit = Math.min(10, Math.max(1, Number(maxDevices) || 1));
@@ -1106,7 +1111,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
               {clients.length === 0 && (
                 <tr>
                   <td colSpan={7} className="px-4 py-10 text-center text-xs text-inkMuted">
-                    {t.clients.noClients}
+                    {clientsQuery.isLoading ? t.loading : clientsQuery.isError ? t.loadFailed : t.clients.noClients}
                   </td>
                 </tr>
               )}
@@ -1362,7 +1367,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
         })}
         {clients.length === 0 && (
           <Card className="col-span-full p-8 text-center text-xs text-inkMuted">
-            {t.clients.noClients}
+            {clientsQuery.isLoading ? t.loading : clientsQuery.isError ? t.loadFailed : t.clients.noClients}
           </Card>
         )}
       </div>
@@ -1818,6 +1823,11 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
             }
             if (bcInboundIds.length === 0) {
               setBcError(t.clients.selectInboundRequired);
+              return;
+            }
+            const bcTrafficGb = Number(bcTrafficGB);
+            if (!bcUnlimited && bcTrafficGB.trim() !== '' && (!Number.isFinite(bcTrafficGb) || bcTrafficGb < 0)) {
+              setBcError(t.invalidValue);
               return;
             }
             bulkCreateMutation.mutate({

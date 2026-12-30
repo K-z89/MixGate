@@ -18,7 +18,7 @@ import {
   Trash,
   Warning,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { formatBytes, formatTimeOnly } from '../lib/utils';
@@ -70,7 +70,7 @@ export function NodesPage() {
       setEnrollError('');
     },
     onError: (err) =>
-      setEnrollError(err instanceof ApiError ? err.message : t.operationFailed),
+      setEnrollError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const deleteNodeMutation = useMutation({
@@ -91,7 +91,7 @@ export function NodesPage() {
     onError: (err) =>
       setNodeActionFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : t.operationFailed,
+        text: localizedErrorMessage(err, t.operationFailed),
       }),
   });
 
@@ -109,7 +109,7 @@ export function NodesPage() {
     onError: (err) =>
       setNodeActionFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : t.operationFailed,
+        text: localizedErrorMessage(err, t.operationFailed),
       }),
   });
 
@@ -122,7 +122,7 @@ export function NodesPage() {
     onError: (err) =>
       setNodeActionFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : t.operationFailed,
+        text: localizedErrorMessage(err, t.operationFailed),
       }),
   });
 
@@ -219,7 +219,7 @@ export function NodesPage() {
         text: t.nodes.engineInstallFailed
           .replace('{engine}', engineDisplayName(eng))
           .replace('{node}', node.name)
-          .replace('{error}', err instanceof ApiError ? err.message : 'install failed'),
+          .replace('{error}', localizedErrorMessage(err, 'install failed')),
       });
     } finally {
       setInstallingKey('');
@@ -562,7 +562,7 @@ export function NodesPage() {
             {vpnNodes.map((node) => renderNodeCard(node))}
             {vpnNodes.length === 0 && (
               <Card className="col-span-full p-10 text-center text-xs text-inkMuted">
-                {t.info.noNodes}
+                {nodesQuery.isLoading ? t.loading : nodesQuery.isError ? t.loadFailed : t.info.noNodes}
               </Card>
             )}
           </div>

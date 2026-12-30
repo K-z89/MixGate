@@ -8,8 +8,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
-	"encoding/pem"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -1625,7 +1625,12 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	defer close(heartbeatQueue)
 	go func() {
 		for hb := range heartbeatQueue {
-			h.ProcessHeartbeat(context.Background(), node.ID, hb)
+			if h.processHeartbeat(context.Background(), node.ID, hb) && hb.HeartbeatID != "" {
+				raw, err := json.Marshal(HeartbeatAckPayload{HeartbeatID: hb.HeartbeatID})
+				if err == nil {
+					_ = ac.send(Envelope{Type: TypeHeartbeatAck, Payload: raw})
+				}
+			}
 		}
 	}()
 
@@ -2266,6 +2271,22 @@ func (h *Hub) validatePeerStatForNode(ctx context.Context, nodeID int64, clientI
 }
 
 func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPayload) {
+	_ = h.processHeartbeat(ctx, nodeID, hb)
+}
+
+func (h *Hub) processHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPayload) bool {
+	ackable := true
+	skipDelta := false
+	if hb.HeartbeatID != "" && h.store != nil {
+		first, claimErr := h.store.ClaimTelemetryHeartbeat(ctx, nodeID, hb.HeartbeatID, time.Now().UTC())
+		if claimErr != nil {
+			log.Printf("telemetry heartbeat claim failed for node %d: %v", nodeID, claimErr)
+			skipDelta = true
+			ackable = false
+		} else if !first {
+			skipDelta = true
+		}
+	}
 	if strings.TrimSpace(hb.AgentArch) != "" {
 		h.mu.Lock()
 		if c, ok := h.conns[nodeID]; ok && c != nil {
@@ -2318,6 +2339,12 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 				continue
 			}
 			seenDeltaStats[dedupeKey] = true
+		}
+		if skipDelta && stat.IsDelta {
+			if h.validatePeerStatForNode(ctx, nodeID, stat.ClientID, stat.InboundID) {
+				_, _, _ = h.RecordClientOnline(nodeID, nodeName, stat.ClientID, stat.Online, stat.OnlineIPs, stat.OnlineDeviceCount)
+			}
+			continue
 		}
 		if !h.validatePeerStatForNode(ctx, nodeID, stat.ClientID, stat.InboundID) {
 			log.Printf("telemetry rejected: client %d inbound %d does not belong to authenticated node %d", stat.ClientID, stat.InboundID, nodeID)
@@ -2545,7 +2572,11 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 		hb.Errors,
 	)
 
-	for _, flap := range hb.FlappingEvents {
+	flappingEvents := hb.FlappingEvents
+	if skipDelta {
+		flappingEvents = nil
+	}
+	for _, flap := range flappingEvents {
 		if !h.validatePeerStatForNode(ctx, nodeID, flap.ClientID, flap.InboundID) {
 			continue
 		}
@@ -2568,6 +2599,7 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 	if strings.TrimSpace(hb.AgentVersion) != "" && strings.TrimSpace(hb.AgentVersion) != h.getMasterVersion() {
 		go h.maybeAutoUpdateNode(nodeID, hb.AgentVersion)
 	}
+	return ackable
 }
 
 func (h *Hub) monitorStaleNodes() {

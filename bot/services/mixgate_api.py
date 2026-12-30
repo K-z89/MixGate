@@ -14,7 +14,12 @@ import config as app_config
 logger = logging.getLogger(__name__)
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
-_SECRET_RE = re.compile(r"(mgapi_[A-Za-z0-9_\-]+|Bearer\s+[A-Za-z0-9_\-\.]+)", re.IGNORECASE)
+_SECRET_RE = re.compile(
+    r"(mgapi_[A-Za-z0-9_\-]+|Bearer\s+[A-Za-z0-9_\-\.]+|AIza[0-9A-Za-z_\-]{20,}|"
+    r"sk-[0-9A-Za-z_\-]{20,}|whsec_[0-9A-Za-z_\-]{8,}|"
+    r"(?:api[_-]?key|access[_-]?token|password|secret|x-api-key)[\"']?\s*[:=]\s*[\"']?[^\s\"',;&}]+)",
+    re.IGNORECASE,
+)
 
 
 class MixGateAPIError(Exception):

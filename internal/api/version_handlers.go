@@ -12,8 +12,6 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
-	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -111,6 +109,22 @@ func parseSemverParts(tag string) [3]int {
 	return out
 }
 
+func prereleaseParts(tag string) []string {
+	clean := strings.TrimSpace(tag)
+	idx := strings.Index(clean, "-")
+	if idx < 0 {
+		return nil
+	}
+	pre := clean[idx+1:]
+	if plus := strings.Index(pre, "+"); plus >= 0 {
+		pre = pre[:plus]
+	}
+	if pre == "" {
+		return nil
+	}
+	return strings.Split(pre, ".")
+}
+
 func CompareSemver(candidate, current string) int {
 	a := parseSemverParts(candidate)
 	b := parseSemverParts(current)
@@ -121,6 +135,48 @@ func CompareSemver(candidate, current string) int {
 		if a[i] < b[i] {
 			return -1
 		}
+	}
+	ap := prereleaseParts(candidate)
+	bp := prereleaseParts(current)
+	if len(ap) == 0 && len(bp) == 0 {
+		return 0
+	}
+	if len(ap) == 0 {
+		return 1
+	}
+	if len(bp) == 0 {
+		return -1
+	}
+	for i := 0; i < len(ap) && i < len(bp); i++ {
+		an, aErr := strconv.Atoi(ap[i])
+		bn, bErr := strconv.Atoi(bp[i])
+		if aErr == nil && bErr == nil {
+			if an > bn {
+				return 1
+			}
+			if an < bn {
+				return -1
+			}
+			continue
+		}
+		if aErr == nil {
+			return -1
+		}
+		if bErr == nil {
+			return 1
+		}
+		if ap[i] > bp[i] {
+			return 1
+		}
+		if ap[i] < bp[i] {
+			return -1
+		}
+	}
+	if len(ap) > len(bp) {
+		return 1
+	}
+	if len(ap) < len(bp) {
+		return -1
 	}
 	return 0
 }
@@ -461,6 +517,8 @@ func (s *Server) handleGetSystemReleases(w http.ResponseWriter, r *http.Request)
 		"panel_error":           panelErrStr,
 		"xray_error":            xrayErrStr,
 		"error":                 combinedErr,
+		"update_preflight":      s.panelUpdatePreflight(""),
+		"update_status":         s.currentPanelUpdateStatus(),
 		"github_repo":           "https://github.com/" + mixgateRepoSlug,
 		"xray_repo":             "https://github.com/" + xrayRepoSlug,
 	})
@@ -479,76 +537,39 @@ func (s *Server) handleChangePanelVersion(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	s.relCache.mu.Lock()
-	dlBase := s.relCache.releaseDLURL
-	s.relCache.mu.Unlock()
-
-	streamClient := selfupdate.NewSafeStreamingHTTPClient()
-
-	assetName, err := selfupdate.BinaryAssetName("mixgate-master", runtime.GOARCH)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	sums, err := selfupdate.FetchChecksums(r.Context(), streamClient, dlBase, targetVer)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, fmt.Sprintf("failed to fetch checksums for %s: %v", targetVer, err))
-		return
-	}
-	expectedSHA, ok := sums[assetName]
-	if !ok || expectedSHA == "" {
-		writeError(w, http.StatusNotFound, fmt.Sprintf("release %s does not include asset %s", targetVer, assetName))
-		return
-	}
-
 	direction := "upgrade"
 	if CompareSemver(targetVer, version.Version) < 0 {
 		direction = "downgrade"
-	} else if CompareSemver(targetVer, version.Version) == 0 {
+	} else if CompareSemver(targetVer, version.Version) == 0 && strings.EqualFold(targetVer, version.Version) {
 		direction = "reinstall"
 	}
-
-	stagingDir := ""
-	if s.cfg != nil && strings.TrimSpace(s.cfg.DataDir) != "" {
-		stagingDir = filepath.Join(strings.TrimSpace(s.cfg.DataDir), "tmp")
+	if s.updateJob == nil {
+		s.initPanelUpdateState()
 	}
-
-	if err := selfupdate.ApplyUpdate(r.Context(), selfupdate.UpdateOptions{
-		BinaryName:     "mixgate-master",
-		TargetVersion:  targetVer,
-		ExpectedSHA256: expectedSHA,
-		MenuScriptPath: "/usr/local/bin/mix",
-		StagingDir:     stagingDir,
-		ReleaseBaseURL: dlBase,
-		HTTPClient:     streamClient,
-	}); err != nil {
-		writeError(w, http.StatusInternalServerError, "panel version switch failed: "+err.Error())
+	s.updateJob.mu.Lock()
+	if s.updateJob.running {
+		status := s.updateJob.status
+		s.updateJob.mu.Unlock()
+		status.CurrentVersion = version.Version
+		writeJSON(w, http.StatusConflict, status)
 		return
 	}
-
-	var syncedAgents []int64
-	if s.hub != nil {
-		s.hub.SetMasterVersion(targetVer)
-		syncedAgents, _, _ = s.hub.TriggerUpdateAll(r.Context())
+	s.updateJob.running = true
+	now := time.Now().UTC().Format(time.RFC3339)
+	s.updateJob.status = PanelUpdateStatus{
+		State:          selfupdate.StatusDownloading,
+		TargetVersion:  targetVer,
+		CurrentVersion: version.Version,
+		Direction:      direction,
+		Message:        "starting panel update to " + targetVer,
+		StartedAt:      now,
+		UpdatedAt:      now,
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":         "restarting",
-		"direction":      direction,
-		"target_version": targetVer,
-		"synced_agents":  syncedAgents,
-	})
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
-	}
-	if s.restartFn != nil {
-		go func() {
-			time.Sleep(350 * time.Millisecond)
-			s.restartFn()
-		}()
-	}
+	status := s.updateJob.status
+	s.updateJob.mu.Unlock()
+	s.persistPanelUpdateStatus(status)
+	go s.runPanelUpdateJob(targetVer, direction)
+	writeJSON(w, http.StatusAccepted, s.currentPanelUpdateStatus())
 }
 
 func (s *Server) handleSetNodeXrayVersion(w http.ResponseWriter, r *http.Request) {
