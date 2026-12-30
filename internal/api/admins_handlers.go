@@ -10,6 +10,7 @@ import (
 	"mixgate/internal/config"
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
+	"mixgate/internal/middleware"
 	"mixgate/internal/models"
 )
 
@@ -204,9 +205,26 @@ func (s *Server) handleUpdateAdmin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResetAdminPassword(w http.ResponseWriter, r *http.Request) {
+	caller, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid admin id")
+		return
+	}
+	target, err := s.store.GetAdminByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "admin not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load admin")
+		return
+	}
+	if (target.Role == models.RoleSuperAdmin || target.ID == caller.ID) && !s.requireStepUp(w, r) {
 		return
 	}
 

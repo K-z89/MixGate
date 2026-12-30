@@ -105,8 +105,8 @@ func TestWave1TOTPSetupBypassRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := doAuthedJSON(handler, http.MethodPost, superPath+"/api/auth/totp/setup", cookies, csrf, map[string]any{})
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("TOTP re-setup with 2FA enabled: got %d, want 409: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "step_up_required") {
+		t.Fatalf("TOTP re-setup without step-up: got %d, want 401 step_up_required: %s", rec.Code, rec.Body.String())
 	}
 	after, err := store.GetAdminByUsername(ctx, "super")
 	if err != nil {
@@ -324,11 +324,11 @@ func TestWave1PublicAPIExpiryQuotaAndGroups(t *testing.T) {
 	f := setupWave1Fixture(t)
 	ctx := context.Background()
 	superCookies, superCSRF := loginSession(t, f.handler, f.superPath, "super", "SuperPass123!")
-	rec := doAuthedJSON(f.handler, http.MethodPost, f.superPath+"/api/api-keys", superCookies, superCSRF, map[string]any{
+	rec := doStepUpRequest(f.handler, http.MethodPost, f.superPath+"/api/api-keys", superCookies, superCSRF, map[string]any{
 		"name": "w1-res-a-key", "admin_id": f.resA.ID,
 		"scopes":         []string{publicapi.ScopeInfoRead, publicapi.ScopeClientsRead, publicapi.ScopeClientsWrite},
 		"rate_limit_rpm": 500, "enabled": true,
-	})
+	}, "SuperPass123!", "")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("issue key: %d %s", rec.Code, rec.Body.String())
 	}

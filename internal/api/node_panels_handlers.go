@@ -129,13 +129,7 @@ func normalizeNodePanelInput(req *nodePanelRequest, opts netsec.Options) error {
 }
 
 func canAccessNodePanel(admin *models.Admin, panelID int64) bool {
-	if admin == nil {
-		return false
-	}
-	if admin.Role == models.RoleSuperAdmin {
-		return true
-	}
-	return canAccessNode(admin, panelID)
+	return admin != nil && panelID > 0 && admin.Role == models.RoleSuperAdmin
 }
 
 func (s *Server) handleListNodePanels(w http.ResponseWriter, r *http.Request) {
@@ -431,7 +425,7 @@ func (s *Server) loadPanelAndCreds(w http.ResponseWriter, r *http.Request) (*mod
 		return nil, models.NodePanelCredentials{}, false
 	}
 	if !canAccessNodePanel(admin, id) {
-		writeError(w, http.StatusForbidden, "federated panel is outside your allowed_nodes scope")
+		writeError(w, http.StatusForbidden, "federated panels are restricted to super admins")
 		return nil, models.NodePanelCredentials{}, false
 	}
 	panel, err := s.store.GetNodePanelByID(r.Context(), id)

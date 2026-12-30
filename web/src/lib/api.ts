@@ -179,17 +179,23 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  setupTOTP: () => request<TOTPSetupResponse>('/api/auth/totp/setup', { method: 'POST' }),
+  setupTOTP: (creds: StepUpCreds) =>
+    request<TOTPSetupResponse>('/api/auth/totp/setup', {
+      method: 'POST',
+      headers: stepUpHeaders(creds),
+    }),
 
-  enableTOTP: (code: string) =>
+  enableTOTP: (code: string, creds: StepUpCreds) =>
     request<{ totp_enabled: boolean }>('/api/auth/totp/enable', {
       method: 'POST',
+      headers: stepUpHeaders(creds),
       body: JSON.stringify({ code }),
     }),
 
-  disableTOTP: (code: string) =>
+  disableTOTP: (code: string, creds: StepUpCreds) =>
     request<{ totp_enabled: boolean }>('/api/auth/totp/disable', {
       method: 'POST',
+      headers: stepUpHeaders(creds),
       body: JSON.stringify({ code }),
     }),
 
@@ -227,9 +233,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  resetAdminPassword: (id: number, newPassword: string) =>
+  resetAdminPassword: (id: number, newPassword: string, creds: StepUpCreds) =>
     request<{ status: string }>(`/api/admins/${id}/password`, {
       method: 'POST',
+      headers: stepUpHeaders(creds),
       body: JSON.stringify({ new_password: newPassword }),
     }),
 
@@ -1366,16 +1373,20 @@ export const api = {
   listAPIKeys: () =>
     request<{ keys: BotAPIKey[]; available_scopes: string[] }>('/api/api-keys'),
 
-  createAPIKey: (payload: {
-    name: string;
-    admin_id?: number;
-    scopes: string[];
-    rate_limit_rpm?: number;
-    expires_at?: string;
-    enabled?: boolean;
-  }) =>
+  createAPIKey: (
+    payload: {
+      name: string;
+      admin_id?: number;
+      scopes: string[];
+      rate_limit_rpm?: number;
+      expires_at?: string;
+      enabled?: boolean;
+    },
+    creds: StepUpCreds,
+  ) =>
     request<{ key: BotAPIKey; raw_key: string }>('/api/api-keys', {
       method: 'POST',
+      headers: stepUpHeaders(creds),
       body: JSON.stringify(payload),
     }),
 
@@ -1646,28 +1657,36 @@ export const api = {
 
   getBotStatus: () => request<BotLauncherStatus>('/api/bot/status'),
 
-  installBot: (payload: {
-    bot_token: string;
-    admin_ids: string;
-    gemini_api_key?: string;
-    log_channel_id?: string;
-    bot_lang: 'fa' | 'en';
-  }) =>
+  installBot: (
+    payload: {
+      bot_token: string;
+      admin_ids: string;
+      gemini_api_key?: string;
+      log_channel_id?: string;
+      bot_lang: 'fa' | 'en';
+    },
+    creds: StepUpCreds,
+  ) =>
     request<{ status: string; bot: BotLauncherStatus }>('/api/bot/install', {
       method: 'POST',
+      headers: stepUpHeaders(creds),
       body: JSON.stringify(payload),
     }),
 
-  updateBotConfig: (payload: {
-    bot_token?: string;
-    admin_ids?: string;
-    gemini_api_key?: string;
-    log_channel_id?: string;
-    bot_lang?: 'fa' | 'en';
-    rotate_api_key?: boolean;
-  }) =>
+  updateBotConfig: (
+    payload: {
+      bot_token?: string;
+      admin_ids?: string;
+      gemini_api_key?: string;
+      log_channel_id?: string;
+      bot_lang?: 'fa' | 'en';
+      rotate_api_key?: boolean;
+    },
+    creds: StepUpCreds,
+  ) =>
     request<{ status: string; rotated: boolean; bot: BotLauncherStatus }>('/api/bot/config', {
       method: 'PUT',
+      headers: stepUpHeaders(creds),
       body: JSON.stringify(payload),
     }),
 

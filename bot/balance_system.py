@@ -2170,12 +2170,16 @@ async def _complete_auto_purchase_intent(
                     st = _main.user_states[user_id]
                     for k in ('is_ready_package', 'price', 'discount_source', 'inbound_id', 'inbound_ids', 'ip_limit', 'is_extend', 'extend_order_id'):
                         st.pop(k, None)
-                    if disc_src == 'coupon':
+                    if disc_src == 'coupon' and st.get('coupon_code') == live_coupon_code:
                         for k in ('coupon_code', 'coupon_applied', 'coupon_discount'):
                             st.pop(k, None)
                 return True, "fulfilled", {"order_id": new_order_id, "paid_price": live_price}
 
-            # Refund deducted price back into wallet cleanly when panel doesn't fulfill
+            # Refund deducted price and restore the coupon when panel doesn't fulfill
+            _failed_order = _main.orders.get(str(new_order_id)) or {}
+            if _failed_order.get('coupon_consumed') and _failed_order.get('coupon_code'):
+                from user_manager import restore_coupon_consumption
+                restore_coupon_consumption(user_id, _failed_order.get('coupon_code'))
             if live_price > 0:
                 _main.refund_balance(user_id, live_price, debit_ref, reason='balance_shortage_auto_refund')
             outcome = "manual_required" if status_res == "manual_fulfillment_required" else "panel_failed"
@@ -2191,6 +2195,7 @@ async def _complete_auto_purchase_intent(
                 new_order_id,
                 status='cancelled',
                 delivery_status=f'refunded_to_balance:{status_res}',
+                coupon_consumed=False,
             )
             _main.update_order(balance_order_id, auto_purchase_outcome=outcome)
             if logger_inst:

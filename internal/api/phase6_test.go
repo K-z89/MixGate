@@ -346,13 +346,13 @@ func TestPhase6PublicBotAPIScopesResellerQuotasRateLimitAndOpenAPI(t *testing.T)
 	resellerAdmin, _ := store.GetAdminByUsername(ctx, "reseller")
 
 	issueKey := func(name string, adminID int64, scopes []string, rpm int) string {
-		rec := doAuthedJSON(handler, http.MethodPost, superPath+"/api/api-keys", superCookies, superCSRF, map[string]any{
+		rec := doStepUpRequest(handler, http.MethodPost, superPath+"/api/api-keys", superCookies, superCSRF, map[string]any{
 			"name":           name,
 			"admin_id":       adminID,
 			"scopes":         scopes,
 			"rate_limit_rpm": rpm,
 			"enabled":        true,
-		})
+		}, "SuperPass123!", "")
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("issue api key %s failed (%d): %s", name, rec.Code, rec.Body.String())
 		}

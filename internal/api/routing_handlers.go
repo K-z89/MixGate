@@ -110,8 +110,8 @@ func (s *Server) handleUpdateRoutingRule(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if admin.Role != models.RoleSuperAdmin && !resellerCanAccessNode(admin, existing.NodeID) {
-		writeError(w, http.StatusForbidden, "permission denied for target node")
+	if !canAccessInboundID(admin, existing.InboundID, existing.NodeID) {
+		writeError(w, http.StatusForbidden, "permission denied for target inbound")
 		return
 	}
 
@@ -168,8 +168,8 @@ func (s *Server) handleDeleteRoutingRule(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if admin.Role != models.RoleSuperAdmin && !resellerCanAccessNode(admin, existing.NodeID) {
-		writeError(w, http.StatusForbidden, "permission denied for target node")
+	if !canAccessInboundID(admin, existing.InboundID, existing.NodeID) {
+		writeError(w, http.StatusForbidden, "permission denied for target inbound")
 		return
 	}
 
@@ -216,8 +216,8 @@ func (s *Server) validateRoutingRulePayload(
 		return nil, http.StatusBadRequest, "iran tunnel relay (mixel) servers cannot host routing rules"
 	}
 
-	if admin.Role != models.RoleSuperAdmin && !resellerCanAccessNode(admin, nodeID) {
-		return nil, http.StatusForbidden, "permission denied for target node"
+	if !canAccessInbound(admin, inb) {
+		return nil, http.StatusForbidden, "permission denied for target inbound"
 	}
 
 	var outboundID *int64
@@ -361,7 +361,7 @@ func (s *Server) validateRoutingRulePayload(
 func filterRoutingRulesForReseller(admin *models.Admin, rules []models.RoutingRule) []models.RoutingRule {
 	out := make([]models.RoutingRule, 0, len(rules))
 	for _, r := range rules {
-		if resellerCanAccessNode(admin, r.NodeID) {
+		if canAccessInboundID(admin, r.InboundID, r.NodeID) {
 			out = append(out, r)
 		}
 	}

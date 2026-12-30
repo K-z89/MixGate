@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Key, PencilSimple, Plus, Trash, Users } from '../components/icons';
 import { api, ApiError } from '../lib/api';
+import type { StepUpCreds } from '../lib/api';
+import { StepUpModal } from '../components/StepUpModal';
 import { useI18n } from '../i18n/I18nContext';
 import { bytesToGB, formatBytes, gbToBytes } from '../lib/utils';
 import type { Admin, AdminPermissions } from '../types';
@@ -60,6 +62,8 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
   const [editing, setEditing] = useState<Admin | null>(null);
   const [resetTarget, setResetTarget] = useState<Admin | null>(null);
   const [resetPasswordVal, setResetPasswordVal] = useState('');
+  const [stepUpAction, setStepUpAction] = useState<((creds: StepUpCreds) => void) | null>(null);
+  const requestStepUp = (action: (creds: StepUpCreds) => void) => setStepUpAction(() => action);
   const [formError, setFormError] = useState('');
   const [form, setForm] = useState<AdminFormState>({
     username: '',
@@ -103,8 +107,8 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
   });
 
   const resetPwdMutation = useMutation({
-    mutationFn: ({ id, password }: { id: number; password: string }) =>
-      api.resetAdminPassword(id, password),
+    mutationFn: ({ id, password, creds }: { id: number; password: string; creds: StepUpCreds }) =>
+      api.resetAdminPassword(id, password, creds),
     onSuccess: () => {
       setResetTarget(null);
       setResetPasswordVal('');
@@ -457,7 +461,12 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
           onSubmit={(e) => {
             e.preventDefault();
             if (resetTarget) {
-              resetPwdMutation.mutate({ id: resetTarget.id, password: resetPasswordVal });
+              const targetId = resetTarget.id;
+              const newPassword = resetPasswordVal;
+              setFormError('');
+              requestStepUp((creds) =>
+                resetPwdMutation.mutate({ id: targetId, password: newPassword, creds }),
+              );
             }
           }}
           className="space-y-4"
@@ -489,6 +498,18 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
           </div>
         </form>
       </Modal>
+
+      <StepUpModal
+        open={stepUpAction !== null}
+        totpEnabled={currentAdmin.totp_enabled}
+        busy={resetPwdMutation.isPending}
+        onCancel={() => setStepUpAction(null)}
+        onConfirm={(creds) => {
+          const action = stepUpAction;
+          setStepUpAction(null);
+          action?.(creds);
+        }}
+      />
     </div>
   );
 }

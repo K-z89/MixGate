@@ -197,6 +197,7 @@ from user_manager import (
     clear_coupon_from_user_db,
     fully_remove_coupon_from_user,
     consume_coupon,
+    get_applied_coupon_code,
     release_coupon_on_cancel,
     debug_coupon_state,
     format_coupon_category_discounts_lines,
@@ -5508,8 +5509,29 @@ async def catch_admin_messages(message: Message):
     user_name = user_info.get('name', f'کاربر_{user_id}')
     lang = user_info.get('lang', 'fa')
     
+    _manual_order = orders.get(str(order_id)) or {}
+    if (
+        _manual_order.get('discount_source') == 'coupon'
+        and not _manual_order.get('coupon_consumed')
+    ):
+        _manual_coupon_code = (
+            _manual_order.get('coupon_code') or get_applied_coupon_code(user_id)
+        )
+        if not _manual_coupon_code or not consume_coupon(user_id, _manual_coupon_code):
+            await message.reply(
+                "⚠️ کوپن این سفارش قبلاً مصرف شده یا دیگر معتبر نیست؛ تحویل انجام نشد."
+                if lang == "fa"
+                else "⚠️ This order's coupon was already consumed or is no longer valid; delivery was blocked."
+            )
+            user_states.pop(admin_id, None)
+            return
+        update_order(
+            order_id,
+            coupon_code=_manual_coupon_code,
+            coupon_consumed=True,
+        )
     logger.info(f"🔴 auto-approval of order #{order_id} - client creation in panel...")
-    update_order(order_id, status='approved', approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
+    update_order(order_id, status='approved', delivery_status='pending', approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
     await check_referral_bonus(user_id, order_id=order_id)
     if is_mixgate_configured():
         await message.reply(t('i18n_client_creation_started', lang, fa_parts=lambda: (order_id,), en_parts=lambda: (order_id,)))
@@ -5520,7 +5542,7 @@ async def catch_admin_messages(message: Message):
         sub_link = await create_client_in_panel(user_id, email, volume, days, user_name, ip_limit=ip_limit)
         
         if sub_link:
-            update_order(order_id, config_link=sub_link, email=email)
+            update_order(order_id, config_link=sub_link, email=email, delivery_status='delivered')
             await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
             try:
                 await bot.send_message(user_id, 
@@ -5549,7 +5571,7 @@ async def catch_admin_messages(message: Message):
     else:
         config_link = message.text.strip()
         
-        update_order(order_id, config_link=config_link)
+        update_order(order_id, config_link=config_link, delivery_status='delivered')
         await send_config_with_qr_option(user_id, order_id, volume, days, price, config_link, lang)
         
         try:

@@ -82,6 +82,7 @@ from user_manager import (
     can_user_purchase,
     calculate_price,
     consume_coupon,
+    restore_coupon_consumption,
     debug_coupon_state,
     record_purchase,
     resolve_category_package_discount,
@@ -1572,6 +1573,9 @@ async def pay_card(callback: CallbackQuery):
 
             # Invalidate payment_ready immediately to eliminate double-click duplicates
             current_user_state.pop('payment_ready', None)
+            # Expired discounted invoices no longer reserve their coupon.
+            from services.conversion_engine import expire_stale_open_invoices
+            expire_stale_open_invoices(user_id)
             save_coupon_to_user_db(user_id)
 
             is_extend = current_user_state.get('is_extend', False)
@@ -1591,40 +1595,94 @@ async def pay_card(callback: CallbackQuery):
             logger.info(f"🔍 [pay_card] extracted coupon: code={coupon_code}, applied={coupon_applied}, discount={coupon_discount}")
             is_ready_package = full_state.get('is_ready_package', False)
             if is_ready_package:
-                vol = full_state.get('volume', 1)
-                days = full_state.get('days', 30)
-                final_price = full_state.get('price', 0)
-                original_price = full_state.get('original_price', 0)
-                discount_percent = full_state.get('discount_percent', 0)
-                discount_source = full_state.get(
-                    'discount_source',
-                    'coupon' if (coupon_applied and coupon_code and discount_percent > 0) else 'none'
-                )
-                inbound_ids = full_state.get('inbound_ids', [])
-                if not isinstance(inbound_ids, list):
-                    inbound_ids = [inbound_ids] if inbound_ids else []
                 category_id = full_state.get('category_id')
                 package_id = full_state.get('package_id')
 
-                category_name = full_state.get('category_name', '') or ''
-                category_name_en = full_state.get('category_name_en', '') or ''
+                # Never trust the checkout snapshot for a ready package: the
+                # package, its price, and coupon validity/reservation may
+                # have changed (including cancel_coupon) since selection.
+                _verified_cat = None
+                _verified_pkg = None
+                for _cat in READY_PACKAGES.get('categories', []):
+                    if _cat.get('id') == category_id and _cat.get('is_active', True):
+                        _verified_cat = _cat
+                        for _pkg in _cat.get('packages', []):
+                            if _pkg.get('id') == package_id and _pkg.get('is_active', True):
+                                _verified_pkg = _pkg
+                                break
+                        break
+                if not _verified_cat or not _verified_pkg:
+                    current_user_state['payment_ready'] = True
+                    await callback.answer(t('package_not_found_1847864740', lang), show_alert=True)
+                    return
 
-                if (not category_name or not category_name_en) and category_id:
-                    for cat in READY_PACKAGES.get('categories', []):
-                        if cat.get('id') == category_id:
-                            if not category_name:
-                                category_name = cat.get('name') or ''
-                            if not category_name_en:
-                                category_name_en = cat.get('name_en') or cat.get('name') or ''
-                            break
+                vol = _verified_pkg.get('volume', 0)
+                days = _verified_pkg.get('days', 30)
+                original_price = int(_verified_pkg.get('price') or 0)
+                disc_info = resolve_category_package_discount(
+                    user_id, _verified_cat, full_state
+                )
+                discount_percent = int(disc_info.get('discount_percent') or 0)
+                discount_source = disc_info.get('discount_source', 'none')
+                final_price = (
+                    max(0, original_price - (original_price * discount_percent // 100))
+                    if discount_percent > 0
+                    else original_price
+                )
+                if disc_info.get('coupon_valid') and disc_info.get('coupon_code'):
+                    coupon_code = disc_info['coupon_code']
+                    coupon_applied = True
+                    coupon_discount = disc_info.get(
+                        'coupon_effective_discount', discount_percent
+                    )
+                    full_state['coupon_code'] = coupon_code
+                    full_state['coupon_applied'] = True
+                    full_state['coupon_discount'] = coupon_discount
+                else:
+                    coupon_code = None
+                    coupon_applied = False
+                    coupon_discount = 0
 
-                if not category_name:
-                    category_name = "بسته آماده"
-                if not category_name_en:
-                    category_name_en = "Ready Package"
-
+                _cat_inbounds = (
+                    _verified_cat.get('inbound_ids')
+                    or _verified_cat.get('inbound_id')
+                    or []
+                )
+                if not isinstance(_cat_inbounds, list):
+                    _cat_inbounds = [_cat_inbounds] if _cat_inbounds else []
+                inbound_ids = list(_cat_inbounds)
+                category_name = _verified_cat.get('name') or "بسته آماده"
+                category_name_en = (
+                    _verified_cat.get('name_en') or _verified_cat.get('name') or "Ready Package"
+                )
                 category_display = category_name if lang == 'fa' else category_name_en
-                ip_limit = full_state.get('ip_limit', 0)
+                ip_limit = int(
+                    _verified_pkg.get('ip_limit')
+                    or _verified_cat.get('ip_limit')
+                    or 0
+                )
+                _cat_panel = str(
+                    _verified_cat.get('panel_type')
+                    or get_category_panel_type(_verified_cat)
+                    or 'mixgate'
+                )
+                full_state['panel_type'] = _cat_panel
+                full_state['wg_config_file'] = (
+                    _verified_cat.get('wg_config_file')
+                    or get_category_wg_config_file(_verified_cat)
+                    if _cat_panel == 'mixgate_wg'
+                    else None
+                )
+                full_state['volume'] = vol
+                full_state['days'] = days
+                full_state['price'] = final_price
+                full_state['original_price'] = original_price
+                full_state['discount_percent'] = discount_percent
+                full_state['discount_source'] = discount_source
+                full_state['inbound_ids'] = inbound_ids
+                full_state['ip_limit'] = ip_limit
+                full_state['category_name'] = category_name
+                full_state['category_name_en'] = category_name_en
                 order_type = "ready_package"
 
                 volume_display = (t('unlimited_b72dd6e126', lang)) if vol == 0 else f"{vol} GB"
@@ -1646,7 +1704,13 @@ async def pay_card(callback: CallbackQuery):
                     coupon_applied = True
                     coupon_discount = disc_info.get('coupon_effective_discount', discount_percent)
                 else:
+                    coupon_code = None
                     coupon_applied = False
+                    coupon_discount = 0
+                full_state['price'] = final_price
+                full_state['original_price'] = original_price
+                full_state['discount_percent'] = discount_percent
+                full_state['discount_source'] = discount_source
                 order_type = "purchase"
                 inbound_ids = []
                 category_name = None
@@ -1683,15 +1747,25 @@ async def pay_card(callback: CallbackQuery):
                     if not isinstance(inbound_ids, list):
                         inbound_ids = [inbound_ids] if inbound_ids else []
 
-                    success = await extend_service(
-                        extend_order_id, user_id, vol, days,
-                        new_inbounds=inbound_ids,
-                        new_ip_limit=ip_limit,
-                        new_category_id=_cat_id,
-                        new_category_name=_cat_name,
-                        new_category_name_en=_cat_name_en,
-                        new_package_id=_pkg_id,
-                    )
+                    coupon_consumed_for_order = False
+                    if discount_source == 'coupon':
+                        if not coupon_code or not consume_coupon(user_id, coupon_code):
+                            await reject_expired_checkout(callback, lang)
+                            return
+                        coupon_consumed_for_order = True
+                    try:
+                        success = await extend_service(
+                            extend_order_id, user_id, vol, days,
+                            new_inbounds=inbound_ids,
+                            new_ip_limit=ip_limit,
+                            new_category_id=_cat_id,
+                            new_category_name=_cat_name,
+                            new_category_name_en=_cat_name_en,
+                            new_package_id=_pkg_id,
+                        )
+                    except Exception as _extend_err:
+                        logger.error(f"❌ [pay_card] Free extend error: {_extend_err}", exc_info=True)
+                        success = False
                     if success:
                         order_id = create_order(user_id, vol, days, 0, "extend", ip_limit=ip_limit)
                         update_order(order_id,
@@ -1702,6 +1776,10 @@ async def pay_card(callback: CallbackQuery):
                                     original_price=original_price,
                                     discount_percent=discount_percent,
                                     discount_source=discount_source,
+                                    coupon_code=coupon_code if discount_source == 'coupon' else None,
+                                    coupon_discount=coupon_discount if discount_source == 'coupon' else 0,
+                                    coupon_consumed=coupon_consumed_for_order,
+                                    delivery_status='delivered',
                                     parent_order_id=extend_order_id,
                                     is_extend=True)
                         if is_ready_package:
@@ -1717,8 +1795,6 @@ async def pay_card(callback: CallbackQuery):
                                         panel_type=_ext_panel,
                                         wg_config_file=_ext_wg_cfg)
 
-                        if discount_source == 'coupon':
-                            consume_coupon(user_id)
                         try:
                             from services.conversion_engine import finalize_conversion_on_order_approved
                             await finalize_conversion_on_order_approved(callback.bot or bot, user_id, order_id, paid_price=0)
@@ -1782,6 +1858,8 @@ async def pay_card(callback: CallbackQuery):
                         await callback.answer(t('service_extended_36fc3cd187', lang))
                         return
                     else:
+                        if coupon_consumed_for_order:
+                            restore_coupon_consumption(user_id, coupon_code)
                         await callback.message.edit_text(
                             t('error_extending_service_plea_855d6546d7', lang),
                             reply_markup=get_back_only_keyboard(lang)
@@ -1796,7 +1874,11 @@ async def pay_card(callback: CallbackQuery):
                             payment_label='🎁 رایگان (تخفیف دسته)' if discount_source == 'category' else '🎁 رایگان (کوپن)',
                             original_price=original_price,
                             discount_percent=discount_percent,
-                            discount_source=discount_source)
+                            discount_source=discount_source,
+                            coupon_code=coupon_code if discount_source == 'coupon' else None,
+                            coupon_discount=coupon_discount if discount_source == 'coupon' else 0,
+                            coupon_consumed=False,
+                            delivery_status='pending')
 
                 pass
                 _cat_obj = find_category_by_id(category_id) if is_ready_package else None
@@ -1813,30 +1895,41 @@ async def pay_card(callback: CallbackQuery):
                                 panel_type=_panel_type,
                                 wg_config_file=_wg_cfg)
 
+                coupon_consumed_for_order = False
+                if discount_source == 'coupon':
+                    if not coupon_code or not consume_coupon(user_id, coupon_code):
+                        update_order(order_id, status='cancelled', delivery_status='coupon_unavailable')
+                        await reject_expired_checkout(callback, lang)
+                        return
+                    coupon_consumed_for_order = True
+                    update_order(order_id, coupon_consumed=True)
+
                 timestamp = int(datetime.now().timestamp())
                 email = f"user{user_id}_{timestamp}"
                 user_name = user.get('name', f'کاربر_{user_id}')
 
-                if _panel_type == 'mixgate_wg':
-                    ok_wg, conf_text, _ = await wg_create_order_peer(
-                        order_id, user_id, vol, days, category_id=category_id, config_file=_wg_cfg
-                    )
-                    sub_link = conf_text if ok_wg else None
-                else:
-                    if is_ready_package and inbound_ids:
-                        inbound_to_use = inbound_ids
+                try:
+                    if _panel_type == 'mixgate_wg':
+                        ok_wg, conf_text, _ = await wg_create_order_peer(
+                            order_id, user_id, vol, days, category_id=category_id, config_file=_wg_cfg
+                        )
+                        sub_link = conf_text if ok_wg else None
                     else:
-                        inbound_to_use = get_user_inbound(user_id)
+                        if is_ready_package and inbound_ids:
+                            inbound_to_use = inbound_ids
+                        else:
+                            inbound_to_use = get_user_inbound(user_id)
 
-                    sub_link = await panel_create_client(email, vol, days, user_name, user_id, inbound_to_use, ip_limit=ip_limit)
+                        sub_link = await panel_create_client(email, vol, days, user_name, user_id, inbound_to_use, ip_limit=ip_limit)
+                except Exception as _panel_err:
+                    logger.error(f"❌ [pay_card] Free service creation error: {_panel_err}", exc_info=True)
+                    sub_link = None
 
                 if sub_link:
                     if _panel_type != 'mixgate_wg':
                         update_order(order_id, config_link=sub_link, sub_link=sub_link, email=email)
                     record_purchase(user_id, 0)
-                    update_order(order_id, purchase_recorded=True)
-                    if discount_source == 'coupon':
-                        consume_coupon(user_id)
+                    update_order(order_id, purchase_recorded=True, delivery_status='delivered')
                     try:
                         from services.conversion_engine import finalize_conversion_on_order_approved
                         await finalize_conversion_on_order_approved(callback.bot or bot, user_id, order_id, paid_price=0)
@@ -1858,7 +1951,9 @@ async def pay_card(callback: CallbackQuery):
                     await callback.answer(t('free_service_activated_f728c97970', lang))
                     return
                 else:
-                    update_order(order_id, status='cancelled', delivery_status='panel_failed')
+                    if coupon_consumed_for_order:
+                        restore_coupon_consumption(user_id, coupon_code)
+                    update_order(order_id, status='cancelled', delivery_status='panel_failed', coupon_consumed=False)
                     await callback.message.edit_text(
                         t('error_creating_service_pleas_7adc93c4dd', lang),
                         reply_markup=get_back_only_keyboard(lang)
@@ -1926,6 +2021,9 @@ async def pay_card(callback: CallbackQuery):
                             original_price=original_price,
                             discount_percent=discount_percent,
                             discount_source=discount_source,
+                            coupon_code=coupon_code if discount_source == 'coupon' else None,
+                            coupon_discount=coupon_discount if discount_source == 'coupon' else 0,
+                            coupon_consumed=False,
                             base_price=base_order_price,
                             payable_amount=payable_amount,
                             discount_offset=discount_offset,
@@ -1941,6 +2039,9 @@ async def pay_card(callback: CallbackQuery):
                             original_price=original_price,
                             discount_percent=discount_percent,
                             discount_source=discount_source,
+                            coupon_code=coupon_code if discount_source == 'coupon' else None,
+                            coupon_discount=coupon_discount if discount_source == 'coupon' else 0,
+                            coupon_consumed=False,
                             base_price=base_order_price,
                             payable_amount=payable_amount,
                             discount_offset=discount_offset,

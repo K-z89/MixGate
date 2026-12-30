@@ -116,6 +116,9 @@ func (s *Server) handleBotInstall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
+	if !s.requireStepUp(w, r) {
+		return
+	}
 	var req botInstallRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeDecodeError(w, err, "invalid bot install payload")
@@ -170,6 +173,9 @@ func (s *Server) handleBotUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	caller, ok := middleware.AuthAdminFromContext(r.Context())
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if !s.requireStepUp(w, r) {
 		return
 	}
 	var req botConfigUpdateRequest

@@ -16,8 +16,10 @@ import {
   WarningCircle,
 } from '../components/icons';
 import { api, ApiError } from '../lib/api';
+import type { StepUpCreds } from '../lib/api';
+import { StepUpModal } from '../components/StepUpModal';
 import { useI18n } from '../i18n/I18nContext';
-import type { BotLauncherStatus } from '../types';
+import type { Admin, BotLauncherStatus } from '../types';
 import { Badge, Button, Card, Input, Modal, StatusDot } from '../components/ui/Primitives';
 import { Select } from '../components/ui/Select';
 import { cn } from '../lib/utils';
@@ -39,7 +41,11 @@ function formatUptime(
   return tpl.minsUptime.replace('{mins}', String(Math.max(1, mins)));
 }
 
-export function BotPage() {
+interface BotPageProps {
+  currentAdmin: Admin;
+}
+
+export function BotPage({ currentAdmin }: BotPageProps) {
   const { t } = useI18n();
 
   const [status, setStatus] = useState<BotLauncherStatus | null>(null);
@@ -61,6 +67,9 @@ export function BotPage() {
   const [logCount, setLogCount] = useState('100');
   const [logsLoading, setLogsLoading] = useState(false);
   const [copiedLogs, setCopiedLogs] = useState(false);
+
+  const [stepUpAction, setStepUpAction] = useState<((creds: StepUpCreds) => void) | null>(null);
+  const requestStepUp = (action: (creds: StepUpCreds) => void) => setStepUpAction(() => action);
 
   const [uninstallOpen, setUninstallOpen] = useState(false);
   const [keepData, setKeepData] = useState(true);
@@ -124,53 +133,63 @@ export function BotPage() {
     return () => window.clearInterval(id);
   }, [status?.installed, activeTab, fetchLogs]);
 
-  const handleInstall = async (e: React.FormEvent) => {
+  const handleInstall = (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setNotice('');
-    setSubmitting(true);
-    try {
-      const res = await api.installBot({
-        bot_token: botToken.trim(),
-        admin_ids: adminIds.trim(),
-        gemini_api_key: geminiApiKey.trim() || undefined,
-        log_channel_id: logChannelId.trim() || undefined,
-        bot_lang: botLang,
-      });
-      setStatus(res.bot);
-      setBotToken('');
-      setGeminiApiKey('');
-      hydratedRef.current = true;
-      setNotice(t.bot.installStarted);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : t.bot.installFailed);
-    } finally {
-      setSubmitting(false);
-    }
+    requestStepUp(async (creds) => {
+      setSubmitting(true);
+      try {
+        const res = await api.installBot(
+          {
+            bot_token: botToken.trim(),
+            admin_ids: adminIds.trim(),
+            gemini_api_key: geminiApiKey.trim() || undefined,
+            log_channel_id: logChannelId.trim() || undefined,
+            bot_lang: botLang,
+          },
+          creds,
+        );
+        setStatus(res.bot);
+        setBotToken('');
+        setGeminiApiKey('');
+        hydratedRef.current = true;
+        setNotice(t.bot.installStarted);
+      } catch (err) {
+        setError(err instanceof ApiError ? err.message : t.bot.installFailed);
+      } finally {
+        setSubmitting(false);
+      }
+    });
   };
 
-  const handleSaveConfig = async (rotateKey = false) => {
+  const handleSaveConfig = (rotateKey = false) => {
     setError('');
     setNotice('');
-    setBusyAction(rotateKey ? 'rotate' : 'save');
-    try {
-      const res = await api.updateBotConfig({
-        bot_token: botToken.trim() || undefined,
-        admin_ids: adminIds.trim() || undefined,
-        gemini_api_key: geminiApiKey.trim() || undefined,
-        log_channel_id: logChannelId.trim(),
-        bot_lang: botLang,
-        rotate_api_key: rotateKey,
-      });
-      setStatus(res.bot);
-      setBotToken('');
-      setGeminiApiKey('');
-      setNotice(rotateKey ? t.bot.keyRotatedOk : t.bot.configSavedOk);
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : t.bot.saveConfigFailed);
-    } finally {
-      setBusyAction('');
-    }
+    requestStepUp(async (creds) => {
+      setBusyAction(rotateKey ? 'rotate' : 'save');
+      try {
+        const res = await api.updateBotConfig(
+          {
+            bot_token: botToken.trim() || undefined,
+            admin_ids: adminIds.trim() || undefined,
+            gemini_api_key: geminiApiKey.trim() || undefined,
+            log_channel_id: logChannelId.trim(),
+            bot_lang: botLang,
+            rotate_api_key: rotateKey,
+          },
+          creds,
+        );
+        setStatus(res.bot);
+        setBotToken('');
+        setGeminiApiKey('');
+        setNotice(rotateKey ? t.bot.keyRotatedOk : t.bot.configSavedOk);
+      } catch (err) {
+        setError(err instanceof ApiError ? err.message : t.bot.saveConfigFailed);
+      } finally {
+        setBusyAction('');
+      }
+    });
   };
 
   const handleServiceAction = async (action: 'start' | 'stop' | 'restart' | 'update' | 'uninstall') => {
@@ -875,6 +894,18 @@ export function BotPage() {
           </button>
         </div>
       </Modal>
+
+      <StepUpModal
+        open={stepUpAction !== null}
+        totpEnabled={currentAdmin.totp_enabled}
+        busy={submitting || busyAction !== ''}
+        onCancel={() => setStepUpAction(null)}
+        onConfirm={(creds) => {
+          const action = stepUpAction;
+          setStepUpAction(null);
+          action?.(creds);
+        }}
+      />
     </div>
   );
 }

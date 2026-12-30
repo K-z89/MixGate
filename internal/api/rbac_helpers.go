@@ -162,11 +162,27 @@ func isSecretSettingsKey(lower string) bool {
 	switch lower {
 	case "private_key", "privatekey", "reality_private_key", "wg_private_key", "tls_key_pem", "key_pem", "server_key_pem", "tls_crypt_key",
 		"password", "ss_password", "hysteria_obfs_password", "obfs_password", "psk", "preshared_key", "pre_shared_key",
-		"secret", "bare_secret", "auth_secret", "token", "api_key", "auth_key", "key_inline", "uuid":
+		"secret", "bare_secret", "auth_secret", "token", "api_key", "auth_key", "key_inline", "uuid",
+		"seed", "headers", "http_headers":
 		return true
 	}
 	return strings.HasSuffix(lower, "_password") || strings.HasSuffix(lower, "_private_key") ||
 		strings.HasSuffix(lower, "_secret") || strings.HasSuffix(lower, "_psk")
+}
+
+func isSecretSettingsEntry(lower string, val any) bool {
+	if isSecretSettingsKey(lower) {
+		return true
+	}
+	if lower != "decryption" {
+		return false
+	}
+	s, ok := val.(string)
+	if !ok {
+		return val != nil
+	}
+	trimmed := strings.TrimSpace(s)
+	return trimmed != "" && !strings.EqualFold(trimmed, "none")
 }
 
 func stripSecretKeysRecursive(v any) any {
@@ -174,7 +190,7 @@ func stripSecretKeysRecursive(v any) any {
 	case map[string]any:
 		for k, val := range t {
 			lower := strings.ToLower(strings.TrimSpace(k))
-			if isSecretSettingsKey(lower) {
+			if isSecretSettingsEntry(lower, val) {
 				delete(t, k)
 				continue
 			}
@@ -214,7 +230,7 @@ func preserveExistingInboundSecrets(existingJSON string, incomingRaw json.RawMes
 func mergeMissingSecretKeys(existing, incoming map[string]any) {
 	for k, ev := range existing {
 		lower := strings.ToLower(strings.TrimSpace(k))
-		if isSecretSettingsKey(lower) {
+		if isSecretSettingsEntry(lower, ev) {
 			iv, exists := incoming[k]
 			if !exists {
 				incoming[k] = ev

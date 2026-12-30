@@ -270,11 +270,24 @@ func TestBotLauncherEndpointsSuperAdminAndLifecycle(t *testing.T) {
 	superCookies, superCSRF := loginAs(t, env.handler, env.superPath, env.superUser, env.superPass)
 
 	installPayload := `{"bot_token":"123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456","admin_ids":"987654321","bot_lang":"en"}`
+	reqNoStepUp := httptest.NewRequest(http.MethodPost, env.superPath+"/api/bot/install", bytes.NewBufferString(installPayload))
+	for _, c := range superCookies {
+		reqNoStepUp.AddCookie(c)
+	}
+	reqNoStepUp.Header.Set("X-CSRF-Token", superCSRF)
+	reqNoStepUp.Header.Set("Content-Type", "application/json")
+	recNoStepUp := httptest.NewRecorder()
+	env.handler.ServeHTTP(recNoStepUp, reqNoStepUp)
+	if recNoStepUp.Code != http.StatusUnauthorized || !strings.Contains(recNoStepUp.Body.String(), "step_up_required") {
+		t.Fatalf("expected 401 step_up_required for /api/bot/install without step-up, got %d: %s", recNoStepUp.Code, recNoStepUp.Body.String())
+	}
+
 	req = httptest.NewRequest(http.MethodPost, env.superPath+"/api/bot/install", bytes.NewBufferString(installPayload))
 	for _, c := range superCookies {
 		req.AddCookie(c)
 	}
 	req.Header.Set("X-CSRF-Token", superCSRF)
+	req.Header.Set(StepUpPasswordHeader, env.superPass)
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	env.handler.ServeHTTP(rec, req)
@@ -287,6 +300,7 @@ func TestBotLauncherEndpointsSuperAdminAndLifecycle(t *testing.T) {
 		req2.AddCookie(c)
 	}
 	req2.Header.Set("X-CSRF-Token", superCSRF)
+	req2.Header.Set(StepUpPasswordHeader, env.superPass)
 	req2.Header.Set("Content-Type", "application/json")
 	rec2 := httptest.NewRecorder()
 	env.handler.ServeHTTP(rec2, req2)
@@ -320,11 +334,25 @@ func TestBotLauncherEndpointsSuperAdminAndLifecycle(t *testing.T) {
 		t.Fatalf("expected secrets to be redacted from /api/bot/logs, got: %s", bodyStr)
 	}
 
-	reqCfg := httptest.NewRequest(http.MethodPut, env.superPath+"/api/bot/config", bytes.NewBufferString(`{"admin_ids":"987654321,11223344","bot_lang":"fa","rotate_api_key":true}`))
+	cfgPayload := `{"admin_ids":"987654321,11223344","bot_lang":"fa","rotate_api_key":true}`
+	reqCfgNoStepUp := httptest.NewRequest(http.MethodPut, env.superPath+"/api/bot/config", bytes.NewBufferString(cfgPayload))
+	for _, c := range superCookies {
+		reqCfgNoStepUp.AddCookie(c)
+	}
+	reqCfgNoStepUp.Header.Set("X-CSRF-Token", superCSRF)
+	reqCfgNoStepUp.Header.Set("Content-Type", "application/json")
+	recCfgNoStepUp := httptest.NewRecorder()
+	env.handler.ServeHTTP(recCfgNoStepUp, reqCfgNoStepUp)
+	if recCfgNoStepUp.Code != http.StatusUnauthorized || !strings.Contains(recCfgNoStepUp.Body.String(), "step_up_required") {
+		t.Fatalf("expected 401 step_up_required for /api/bot/config without step-up, got %d: %s", recCfgNoStepUp.Code, recCfgNoStepUp.Body.String())
+	}
+
+	reqCfg := httptest.NewRequest(http.MethodPut, env.superPath+"/api/bot/config", bytes.NewBufferString(cfgPayload))
 	for _, c := range superCookies {
 		reqCfg.AddCookie(c)
 	}
 	reqCfg.Header.Set("X-CSRF-Token", superCSRF)
+	reqCfg.Header.Set(StepUpPasswordHeader, env.superPass)
 	reqCfg.Header.Set("Content-Type", "application/json")
 	recCfg := httptest.NewRecorder()
 	env.handler.ServeHTTP(recCfg, reqCfg)

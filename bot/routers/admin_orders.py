@@ -39,6 +39,8 @@ from user_manager import (
     update_user,
     get_admin_id_int,
     consume_coupon,
+    restore_coupon_consumption,
+    get_applied_coupon_code,
     COUPONS,
     add_balance,
     refund_balance,
@@ -177,6 +179,55 @@ def _claim_order_transition(order, order_id, to_status, processed_by, terminal=F
         amount=int((order or {}).get('price') or (order or {}).get('amount') or 0),
         terminal=terminal,
         allow_same_status=(to_status == 'approved'),
+    )
+
+
+def _consume_coupon_for_order(order, order_id) -> bool:
+    """Consume the coupon attached to a discounted order exactly once.
+
+    Returns False when delivery must stop because the coupon was already
+    consumed elsewhere (for example a legacy second discounted invoice).
+    """
+    if not isinstance(order, dict) or order.get('discount_source') != 'coupon':
+        return True
+    if order.get('coupon_consumed'):
+        return True
+    user_id = order.get('user_id')
+    coupon_code = order.get('coupon_code') or get_applied_coupon_code(user_id)
+    if not coupon_code or not consume_coupon(user_id, coupon_code):
+        logger.warning(
+            f"⛔ Coupon for discounted order #{order_id} could not be consumed; delivery blocked"
+        )
+        return False
+    update_order(order_id, coupon_code=coupon_code, coupon_consumed=True)
+    order['coupon_code'] = coupon_code
+    order['coupon_consumed'] = True
+    return True
+
+
+def _restore_coupon_for_cancelled_order(order, order_id) -> bool:
+    """Restore a consumed coupon when an undelivered order is cancelled/rejected."""
+    if not isinstance(order, dict):
+        return False
+    if order.get('discount_source') != 'coupon' or not order.get('coupon_consumed'):
+        return False
+    if _is_order_already_delivered(order):
+        return False
+    coupon_code = order.get('coupon_code')
+    if not coupon_code:
+        return False
+    if not restore_coupon_consumption(order.get('user_id'), coupon_code):
+        return False
+    update_order(order_id, coupon_consumed=False)
+    order['coupon_consumed'] = False
+    return True
+
+
+def _coupon_unavailable_text(lang):
+    return (
+        "⚠️ کوپن این سفارش قبلاً مصرف شده یا دیگر معتبر نیست؛ تحویل انجام نشد."
+        if lang == "fa"
+        else "⚠️ This order's coupon was already consumed or is no longer valid; delivery was blocked."
     )
 
 
@@ -504,26 +555,21 @@ async def _confirm_approve_package_impl(callback: CallbackQuery, oid: int):
     if not claim_token:
         await callback.answer(_already_processed_text(lang), show_alert=True)
         return
+    if not _consume_coupon_for_order(order, oid):
+        get_wallet_store().release_claim(claim_token)
+        await callback.answer(_coupon_unavailable_text(lang), show_alert=True)
+        return
     update_order(
         oid,
         status='approved',
         approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
-        inbound_id=selected_inbounds
+        inbound_id=selected_inbounds,
+        delivery_status='pending',
     )
     _cancel_sms_reservation_safe(oid)
     await update_user_receipt_review_status(order, 'approved')
-    
+
     await check_referral_bonus(uid, order_id=oid)
-    if order.get('discount_source') == 'coupon':
-        coupon_consumed = consume_coupon(uid)
-    else:
-        coupon_consumed = False
-        logger.info(f"🏷️ Coupon NOT consumed for order #{oid} (discount_source={order.get('discount_source')})")
-    
-    if coupon_consumed:
-        logger.info(f"🏷️ Coupon for order #{oid} consumed")
-    else:
-        logger.info(f"ℹ️ No coupon for order #{oid} did not exist or was already consumed")
     
     # ==================== بخش تمدید ====================
     if is_extend and parent_order_id:
@@ -1002,21 +1048,19 @@ async def _confirm_approve_with_inbound_impl(callback: CallbackQuery, oid: int):
     if not claim_token:
         await callback.answer(_already_processed_text(lang), show_alert=True)
         return
+    if not _consume_coupon_for_order(order, oid):
+        get_wallet_store().release_claim(claim_token)
+        await callback.answer(_coupon_unavailable_text(lang), show_alert=True)
+        return
     update_order(
         oid,
         status='approved',
         approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
         inbound_id=inbound_id,   # ✅ اینباندهای فیلترشده رو ذخیره کن
+        delivery_status='pending',
     )
     _cancel_sms_reservation_safe(oid)
     await update_user_receipt_review_status(order, 'approved')
-    
-    if order.get('discount_source') == 'coupon':
-        coupon_consumed = consume_coupon(uid)
-        if coupon_consumed:
-            logger.info(f"🏷️ Coupon for order #{oid} consumed")
-    else:
-        logger.info(f"🏷️ Coupon NOT consumed for order #{oid} (discount_source={order.get('discount_source')})")
     
     if not is_extend:
         referral_result = await check_referral_bonus(uid, order_id=oid)
@@ -1358,6 +1402,7 @@ async def reject_receipt(callback: CallbackQuery):
         await callback.answer(_already_processed_text(lang), show_alert=True)
         return
     update_order(order_id, status='rejected')
+    _restore_coupon_for_cancelled_order(order, order_id)
     _cancel_sms_reservation_safe(order_id)
     await update_user_receipt_review_status(order, 'rejected')
     user_id = order['user_id']
@@ -1473,8 +1518,17 @@ async def _approve_direct_impl(callback: CallbackQuery, order_id: int):
     if not claim_token:
         await callback.answer(_already_processed_text(admin_lang), show_alert=True)
         return
+    if not _consume_coupon_for_order(order, order_id):
+        get_wallet_store().release_claim(claim_token)
+        await callback.answer(_coupon_unavailable_text(admin_lang), show_alert=True)
+        return
     await callback.answer(t('i18n_processing_please_wait', admin_lang))
-    update_order(order_id, status='approved', approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
+    update_order(
+        order_id,
+        status='approved',
+        delivery_status='pending',
+        approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"),
+    )
     _cancel_sms_reservation_safe(order_id)
     await update_user_receipt_review_status(order, 'approved')
     if log_system:
@@ -1505,9 +1559,9 @@ async def _approve_direct_impl(callback: CallbackQuery, order_id: int):
         
         if sub_link:
             if is_wg_direct:
-                update_order(order_id, payment_method='card')
+                update_order(order_id, payment_method='card', delivery_status='delivered')
             else:
-                update_order(order_id, config_link=sub_link, email=email, payment_method='card', inbound_id=direct_inbounds or order.get('inbound_id'))
+                update_order(order_id, config_link=sub_link, email=email, payment_method='card', delivery_status='delivered', inbound_id=direct_inbounds or order.get('inbound_id'))
             lang = get_user(user_id).get('lang', 'fa')
             
             await send_config_with_qr_option(user_id, order_id, volume, days, price, sub_link, lang)
@@ -1563,6 +1617,7 @@ async def reject_direct(callback: CallbackQuery):
         await callback.answer(_already_processed_text(lang), show_alert=True)
         return
     update_order(order_id, status='rejected')
+    _restore_coupon_for_cancelled_order(order, order_id)
     _cancel_sms_reservation_safe(order_id)
     user_lang = get_user(order['user_id']).get('lang', 'fa')
     
@@ -2567,20 +2622,18 @@ async def confirm_cancel_order_admin(callback: CallbackQuery):
     else:
         if old_status == 'awaiting_payment':
             logger.info(f"ℹ️ Order #{order_id} was awaiting payment - balance was not refunded")
-    if coupon_applied and coupon_code:
-        coupon = COUPONS.get(coupon_code)
-        coupon_consumed = False
-        if coupon and user_id in coupon.get('used_by', []):
-            coupon_consumed = True
-        
-        if not coupon_consumed:
-            coupon_released = release_coupon_on_cancel(user_id)
-            if coupon_released:
-                logger.info(f"🏷️ coupon {coupon_code} for user {user_id} released (order canceled by admin)")
-            else:
-                logger.warning(f"⚠️ Coupon {coupon_code} for user {user_id} was not released")
-        else:
-            logger.info(f"ℹ️ Coupon {coupon_code} already used by user {user_id} had been used")
+    _order_coupon_code = order.get('coupon_code')
+    if _restore_coupon_for_cancelled_order(order, order_id):
+        coupon_code = _order_coupon_code
+        coupon_applied = True
+        logger.info(f"🏷️ coupon {coupon_code} restored for user {user_id} (undelivered order canceled by admin)")
+    elif order.get('discount_source') == 'coupon' and _order_coupon_code:
+        coupon_code = _order_coupon_code
+        coupon_applied = True
+        if release_coupon_on_cancel(user_id, _order_coupon_code):
+            logger.info(f"🏷️ coupon {coupon_code} for user {user_id} released (order canceled by admin)")
+    elif coupon_applied and coupon_code:
+        release_coupon_on_cancel(user_id, coupon_code)
     try:
         user_lang = get_user(user_id).get('lang', 'fa')
         if old_status == 'awaiting_payment':
@@ -2717,13 +2770,12 @@ async def _fulfill_vpn_order_impl(
     if approved_by != "sms_auto":
         _cancel_sms_reservation_safe(order_id)
 
-    def _finalize_coupon_and_referral() -> None:
-        if order.get("discount_source") == "coupon" and not order.get("coupon_consumed"):
-            if consume_coupon(user_id):
-                update_order(order_id, coupon_consumed=True)
-
-    pass
-    pass
+    if not _consume_coupon_for_order(order, order_id):
+        update_order(order_id, delivery_status="coupon_unavailable")
+        return (
+            "failed_pending_retry",
+            "Coupon for this discounted order was already consumed or is unavailable",
+        )
 
     # ۲. بررسی و اجرای سفارش تمدید (Extend)
     parent_order_id = order.get("parent_order_id")
@@ -2792,7 +2844,6 @@ async def _fulfill_vpn_order_impl(
             ext_updates["inbound_id"] = final_inbounds
         update_order(order_id, **ext_updates)
 
-        _finalize_coupon_and_referral()
         await check_referral_bonus(user_id, order_id=order_id)
         try:
             from services.conversion_engine import finalize_conversion_on_order_approved
@@ -2843,7 +2894,6 @@ async def _fulfill_vpn_order_impl(
             payment_method=payment_method,
             payment_verified=True,
         )
-        _finalize_coupon_and_referral()
         await check_referral_bonus(user_id, order_id=order_id)
         try:
             from services.conversion_engine import finalize_conversion_on_order_approved
@@ -2899,7 +2949,6 @@ async def _fulfill_vpn_order_impl(
         if resolved_inbounds:
             update_fields["inbound_id"] = resolved_inbounds
         update_order(order_id, **update_fields)
-        _finalize_coupon_and_referral()
         await check_referral_bonus(user_id, order_id=order_id)
         try:
             from services.conversion_engine import finalize_conversion_on_order_approved
@@ -2995,6 +3044,7 @@ async def reject_order(callback: CallbackQuery):
         return
     if order:
         update_order(order_id, status='rejected')
+        _restore_coupon_for_cancelled_order(order, order_id)
         _cancel_sms_reservation_safe(order_id)
         user_lang = get_user(order['user_id']).get('lang', 'fa')
         try:

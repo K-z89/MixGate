@@ -52,6 +52,8 @@ from user_manager import (
     update_user,
     calculate_price,
     consume_coupon,
+    restore_coupon_consumption,
+    get_applied_coupon_code,
     record_purchase,
     get_admin_id_int,
     is_coupon_valid_for_user,
@@ -274,6 +276,13 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
     
     # ابطال فوری وضعیت پرداخت برای جلوگیری از استفاده مجدد یا race condition
     current_user_state['payment_ready'] = False
+
+    # Release expired invoice reservations before revalidating the coupon.
+    from services.conversion_engine import expire_stale_open_invoices as _expire_stale
+    _expire_stale(user_id)
+    coupon_code = None
+    coupon_discount = 0
+    coupon_consumed_for_order = False
     
     is_extend = current_user_state.get('is_extend', False)
     extend_order_id = current_user_state.get('extend_order_id')
@@ -353,6 +362,12 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         _disc_info = resolve_category_package_discount(user_id, _verified_cat, full_state)
         discount_percent = int(_disc_info.get('discount_percent') or 0)
         discount_source = _disc_info.get('discount_source', 'none')
+        coupon_code = _disc_info.get('coupon_code') if _disc_info.get('coupon_valid') else None
+        coupon_discount = int(_disc_info.get('coupon_effective_discount') or 0)
+        if coupon_code:
+            full_state['coupon_code'] = coupon_code
+            full_state['coupon_applied'] = True
+            full_state['coupon_discount'] = coupon_discount
         final_price = (
             max(0, original_price - (original_price * discount_percent // 100))
             if discount_percent > 0
@@ -394,15 +409,19 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         category_name = None
         category_id = None
         package_id = None
-        coupon_code = disc_info.get('coupon_code') or full_state.get('coupon_code')
+        coupon_code = disc_info.get('coupon_code') if disc_info.get('coupon_valid') else None
+        coupon_discount = int(disc_info.get('coupon_effective_discount') or 0)
         coupon_applied = bool(disc_info.get('coupon_valid'))
+        full_state['price'] = final_price
+        full_state['original_price'] = original_price
+        full_state['discount_percent'] = discount_percent
+        full_state['discount_source'] = discount_source
         
         volume_display = (t('unlimited_b72dd6e126', lang)) if vol == 0 else f"{vol} GB"
         logger.info(f"🛒 [pay_balance] Custom purchase: {volume_display}/{days}days - price: {final_price:,}tomans")
     
-    from services.conversion_engine import compute_shortage_topup_plan, expire_stale_open_invoices
+    from services.conversion_engine import compute_shortage_topup_plan
     from user_manager import get_locked_balance_details
-    expire_stale_open_invoices(user_id)
 
     user = get_user(user_id)
     balance = int(user.get('balance', 0) or 0)
@@ -535,6 +554,13 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         
         return
     
+    if discount_source == 'coupon':
+        if not coupon_code or not consume_coupon(user_id, coupon_code):
+            current_user_state['payment_ready'] = True
+            await reject_expired_checkout(callback, lang)
+            return
+        coupon_consumed_for_order = True
+
     # ✅ کسر موجودی (فقط اگر قیمت > 0)
     new_balance = balance
     debit_ref = f"wallet-debit:{uuid.uuid4().hex}"
@@ -547,6 +573,8 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             locked_balance=locked_balance,
         )
         if _debited is None:
+            if coupon_consumed_for_order:
+                restore_coupon_consumption(user_id, coupon_code)
             current_user_state['payment_ready'] = True
             await callback.answer(
                 t('insufficient_balance_balance_4c0cf35f27', lang, fa_parts=lambda: (f'{fresh_balance(user_id):,}', f'{final_price:,}'), en_parts=lambda: (f'{fresh_balance(user_id):,}', f'{final_price:,}')),
@@ -582,6 +610,9 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         original_price=original_price,
         discount_percent=discount_percent,
         discount_source=discount_source,
+        coupon_code=coupon_code if discount_source == 'coupon' else None,
+        coupon_discount=coupon_discount if discount_source == 'coupon' else 0,
+        coupon_consumed=coupon_consumed_for_order,
         wallet_debit_ref=debit_ref if final_price > 0 else None,
     )
     
@@ -624,10 +655,13 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         parent_order = orders.get(str(extend_order_id))
         if not parent_order:
             logger.error(f"❌ [pay_balance] Original order #{extend_order_id} not found")
+            if coupon_consumed_for_order:
+                restore_coupon_consumption(user_id, coupon_code)
             if final_price > 0:
                 balance = refund_balance(user_id, final_price, debit_ref, reason='wallet_purchase_refund')
-                get_wallet_store().claim_order(order_id, 'awaiting_payment', ('awaiting_payment', 'pending'), 'cancelled', processed_by='wallet_purchase', terminal=True)
-                update_order(order_id, status='cancelled', delivery_status='parent_not_found_refunded')
+            get_wallet_store().claim_order(order_id, 'awaiting_payment', ('awaiting_payment', 'pending'), 'cancelled', processed_by='wallet_purchase', terminal=True)
+            update_order(order_id, status='cancelled', delivery_status='parent_not_found_refunded', coupon_consumed=False)
+            if final_price > 0:
                 if log_system:
                     await log_system.log_balance_change(
                         user_id=user_id,
@@ -650,18 +684,22 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         _cat_name_en = _state.get('category_name_en') or full_state.get('category_name_en')
         _pkg_id = _state.get('package_id') or full_state.get('package_id')
 
-        success = await extend_service(
-            extend_order_id, 
-            user_id, 
-            vol, 
-            days,
-            inbound_ids,
-            ip_limit,
-            new_category_id=_cat_id,
-            new_category_name=_cat_name,
-            new_category_name_en=_cat_name_en,
-            new_package_id=_pkg_id,
-        )
+        try:
+            success = await extend_service(
+                extend_order_id,
+                user_id,
+                vol,
+                days,
+                inbound_ids,
+                ip_limit,
+                new_category_id=_cat_id,
+                new_category_name=_cat_name,
+                new_category_name_en=_cat_name_en,
+                new_package_id=_pkg_id,
+            )
+        except Exception as _extend_err:
+            logger.error(f"❌ [pay_balance] Error extending service: {_extend_err}", exc_info=True)
+            success = False
         
         if success:
             # ✅ آپدیت سفارش موجود با اطلاعات موفقیت
@@ -680,9 +718,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
                             payment_label=free_lbl)
             
             record_purchase(user_id, final_price)
-            update_order(order_id, purchase_recorded=True)
-            if discount_source == 'coupon':
-                consume_coupon(user_id)
+            update_order(order_id, purchase_recorded=True, delivery_status='delivered')
             try:
                 from services.conversion_engine import finalize_conversion_on_order_approved
                 await finalize_conversion_on_order_approved(callback.bot or bot, user_id, order_id, paid_price=final_price)
@@ -764,11 +800,14 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             debug_coupon_state(user_id, "pay_balance_end")
             return
         else:
-            # ✅ برگشت موجودی در صورت خطا
+            # ✅ برگشت موجودی و کوپن در صورت خطا
+            if coupon_consumed_for_order:
+                restore_coupon_consumption(user_id, coupon_code)
             if final_price > 0:
                 balance = refund_balance(user_id, final_price, debit_ref, reason='wallet_purchase_refund')
-                get_wallet_store().claim_order(order_id, 'awaiting_payment', ('awaiting_payment', 'pending'), 'cancelled', processed_by='wallet_purchase', terminal=True)
-                update_order(order_id, status='cancelled', delivery_status='extend_failed_refunded')
+            get_wallet_store().claim_order(order_id, 'awaiting_payment', ('awaiting_payment', 'pending'), 'cancelled', processed_by='wallet_purchase', terminal=True)
+            update_order(order_id, status='cancelled', delivery_status='extend_failed_refunded', coupon_consumed=False)
+            if final_price > 0:
                 if log_system:
                     await log_system.log_balance_change(
                         user_id=user_id,
@@ -807,9 +846,13 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
     config_id = None
     
     if _bal_panel == 'mixgate_wg':
-        ok_wg, conf_text, wg_err = await wg_create_order_peer(
-            order_id, user_id, vol, days, category_id=category_id, config_file=_bal_wg_cfg
-        )
+        try:
+            ok_wg, conf_text, wg_err = await wg_create_order_peer(
+                order_id, user_id, vol, days, category_id=category_id, config_file=_bal_wg_cfg
+            )
+        except Exception as _wg_err:
+            logger.error(f"❌ [pay_balance] WG peer creation error: {_wg_err}", exc_info=True)
+            ok_wg, conf_text, wg_err = False, None, str(_wg_err)
         sub_link = conf_text if ok_wg else None
         if ok_wg:
             email = orders.get(str(order_id), {}).get('wg_peer_name') or email
@@ -873,9 +916,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
                         payment_label=free_lbl)
         
         record_purchase(user_id, final_price)
-        update_order(order_id, purchase_recorded=True)
-        if discount_source == 'coupon':
-            consume_coupon(user_id)
+        update_order(order_id, purchase_recorded=True, delivery_status='delivered')
         try:
             from services.conversion_engine import finalize_conversion_on_order_approved
             await finalize_conversion_on_order_approved(callback.bot or bot, user_id, order_id, paid_price=final_price)
@@ -933,7 +974,7 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
             user_states[user_id].pop('inbound_id', None)
             user_states[user_id].pop('inbound_ids', None)
             user_states[user_id].pop('ip_limit', None)
-            if discount_source == 'coupon':
+            if discount_source == 'coupon' and user_states[user_id].get('coupon_code') == coupon_code:
                 user_states[user_id].pop('coupon_code', None)
                 user_states[user_id].pop('coupon_applied', None)
                 user_states[user_id].pop('coupon_discount', None)
@@ -948,11 +989,14 @@ async def _process_pay_balance(callback: CallbackQuery, user_id: int):
         logger.info(f"✅ [pay_balance] Successful purchase by user {user_id} - order #{order_id} - Volume: {volume_display_text} - amount: {final_price:,}tomans")
         
     else:
-        # ✅ خطا در ساخت کانفیگ - برگشت موجودی
+        # ✅ خطا در ساخت کانفیگ - برگشت موجودی و کوپن
+        if coupon_consumed_for_order:
+            restore_coupon_consumption(user_id, coupon_code)
         if final_price > 0:
             balance = refund_balance(user_id, final_price, debit_ref, reason='wallet_purchase_refund')
-            get_wallet_store().claim_order(order_id, 'awaiting_payment', ('awaiting_payment', 'pending'), 'cancelled', processed_by='wallet_purchase', terminal=True)
-            update_order(order_id, status='cancelled', delivery_status='panel_failed_refunded')
+        get_wallet_store().claim_order(order_id, 'awaiting_payment', ('awaiting_payment', 'pending'), 'cancelled', processed_by='wallet_purchase', terminal=True)
+        update_order(order_id, status='cancelled', delivery_status='panel_failed_refunded', coupon_consumed=False)
+        if final_price > 0:
             if log_system:
                 await log_system.log_balance_change(
                     user_id=user_id,
@@ -1029,6 +1073,20 @@ async def admin_get_config(message: Message):
         )
         user_states.pop(message.from_user.id, None)
         return
+    if (
+        _existing_order.get('discount_source') == 'coupon'
+        and not _existing_order.get('coupon_consumed')
+    ):
+        _order_coupon_code = _existing_order.get('coupon_code') or get_applied_coupon_code(user_id)
+        if not _order_coupon_code or not consume_coupon(user_id, _order_coupon_code):
+            await message.reply(
+                "⚠️ کوپن این سفارش قبلاً مصرف شده یا دیگر معتبر نیست؛ کانفیگ ارسال نشد."
+                if lang == "fa"
+                else "⚠️ This order's coupon was already consumed or is no longer valid; config was not sent."
+            )
+            user_states.pop(message.from_user.id, None)
+            return
+        update_order(order_id, coupon_code=_order_coupon_code, coupon_consumed=True)
     if str(_existing_order.get('status') or '') != 'approved':
         _claim = get_wallet_store().claim_order(
             int(order_id),
@@ -1048,6 +1106,7 @@ async def admin_get_config(message: Message):
             user_states.pop(message.from_user.id, None)
             return
     update_order(order_id, status='approved', config_link=config_link,
+                 delivery_status='delivered',
                  approved_date=now_tehran().strftime("%Y-%m-%d %H:%M:%S"))
     _cancel_sms_res_safe(order_id)
     record_purchase(user_id, price)
@@ -3253,12 +3312,34 @@ async def cancel_coupon(callback: CallbackQuery):
     
     # ✅✅✅ حذف کامل از همه جا
     coupon_code = user_state.get('coupon_code')
-    
-    # حذف از user_states
+
+    # حذف از user_states و ابطال checkout فعالِ قیمت‌گذاری‌شده با این کوپن.
+    # قیمت تخفیف‌خورده نباید بعد از لغو کوپن قابل پرداخت بماند.
     if user_id in user_states:
-        user_states[user_id].pop('coupon_code', None)
-        user_states[user_id].pop('coupon_discount', None)
-        user_states[user_id].pop('coupon_applied', None)
+        state = user_states[user_id]
+        _price = state.get('price')
+        _original_price = state.get('original_price')
+        _coupon_priced_checkout = bool(
+            state.get('payment_ready')
+            and (
+                state.get('discount_source') == 'coupon'
+                or (
+                    isinstance(_price, int)
+                    and isinstance(_original_price, int)
+                    and _price < _original_price
+                    and int(state.get('discount_percent') or 0) > 0
+                )
+            )
+        )
+        if _coupon_priced_checkout:
+            state['payment_ready'] = False
+            if isinstance(_original_price, int):
+                state['price'] = _original_price
+            state['discount_percent'] = 0
+            state['discount_source'] = 'none'
+        state.pop('coupon_code', None)
+        state.pop('coupon_discount', None)
+        state.pop('coupon_applied', None)
     
     # حذف از دیتابیس
     uid = str(user_id)

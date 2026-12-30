@@ -651,116 +651,363 @@ def fully_remove_coupon_from_user(user_id: int) -> bool:
     return removed
 
 
-def consume_coupon(user_id: int) -> bool:
-    """مصرف کوپن - با پشتیبانی از کوپن ادمین"""
-    uid = str(user_id)
-    
-    coupon_code = None
-    if user_id in user_states:
-        coupon_code = user_states[user_id].get('coupon_code')
-    
-    if not coupon_code and uid in users:
-        coupon_code = users[uid].get('coupon_code')
-    
+_OPEN_COUPON_RESERVATION_STATUSES = (
+    'awaiting_payment',
+    'pending',
+    'pending_balance_charge',
+)
+_UNDELIVERED_COUPON_STATUSES = (
+    'pending',
+    'failed_pending_retry',
+    'manual_required',
+)
+
+
+def _same_user_id(left: Any, right: Any) -> bool:
+    try:
+        return int(left) == int(right)
+    except (TypeError, ValueError):
+        return left == right
+
+
+def _order_coupon_reservation_code(order: dict) -> Optional[str]:
+    """Return the coupon code reserved by an order, or None if it reserves none."""
+    if not isinstance(order, dict) or order.get('coupon_consumed'):
+        return None
+
+    status = str(order.get('status') or '')
+    intent = order.get('auto_purchase_intent')
+    if (
+        status in _OPEN_COUPON_RESERVATION_STATUSES
+        and isinstance(intent, dict)
+        and intent.get('discount_source') == 'coupon'
+    ):
+        return intent.get('coupon_code') or ''
+
+    if order.get('discount_source') != 'coupon':
+        return None
+    if status in _OPEN_COUPON_RESERVATION_STATUSES:
+        return order.get('coupon_code') or ''
+    if (
+        status == 'approved'
+        and str(order.get('delivery_status') or '') in _UNDELIVERED_COUPON_STATUSES
+    ):
+        return order.get('coupon_code') or ''
+    return None
+
+
+def _is_expired_awaiting_invoice(order: dict) -> bool:
+    if str(order.get('status') or '') != 'awaiting_payment':
+        return False
+    expires_at = order.get('expires_at')
+    if not expires_at:
+        return False
+    try:
+        expiry = datetime.fromisoformat(str(expires_at).replace('Z', '+00:00'))
+    except (TypeError, ValueError):
+        return False
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=TEHRAN_TZ)
+    return expiry <= datetime.now(TEHRAN_TZ)
+
+
+def count_coupon_reservations(
+    coupon_code: str,
+    user_id: Optional[int] = None,
+    exclude_order_id: Optional[int] = None,
+) -> int:
+    """Count open discounted orders that reserve ``coupon_code``.
+
+    The reservation is derived from the order itself, so cancelling or
+    expiring that order releases the coupon without a separate reservation
+    record that could become stale.  Legacy orders without ``coupon_code``
+    are treated conservatively as reserving the requesting user's coupon.
+    """
     if not coupon_code:
-        return False
-    
-    coupon = COUPONS.get(coupon_code)
-    if not coupon:
-        logger.warning(f"⚠️ [consume_coupon] Coupon {coupon_code}not found in database")
-        fully_remove_coupon_from_user(user_id)
-        return False
-    
+        return 0
+    count = 0
+    for order_key, order in list(orders.items()):
+        if not isinstance(order, dict) or _is_expired_awaiting_invoice(order):
+            continue
+        try:
+            order_id = int(order.get('order_id') or order_key)
+        except (TypeError, ValueError):
+            order_id = None
+        if exclude_order_id is not None and order_id == int(exclude_order_id):
+            continue
+        reserved_code = _order_coupon_reservation_code(order)
+        if reserved_code is None:
+            continue
+        if reserved_code and reserved_code != coupon_code:
+            continue
+        if not reserved_code and user_id is None:
+            # A legacy order does not identify its coupon; do not let it
+            # block every coupon globally.
+            continue
+        if not reserved_code and not _same_user_id(order.get('user_id'), user_id):
+            continue
+        if user_id is not None and not _same_user_id(order.get('user_id'), user_id):
+            continue
+        count += 1
+    return count
+
+
+def _coupon_has_available_use(coupon_code: str, user_id: int, coupon: dict) -> bool:
+    """Whether a new checkout may still use this coupon.
+
+    Already-created discounted orders count against the remaining uses.
+    This closes the two-invoice path while preserving legitimate multi-use
+    ``admin_special`` coupons.
+    """
     coupon_type = coupon.get('coupon_type', 'normal')
-    
-    # ✅✅✅ کوپن ادمین - فقط برای کاربر قفل شده
+    reserved_for_user = count_coupon_reservations(coupon_code, user_id=user_id)
     if coupon_type == 'admin_special':
-        locked_user_id = coupon.get('locked_user_id')
-        
-        if locked_user_id != user_id:
-            logger.warning(f"⚠️ [consume_coupon] User {user_id} cannot use admin coupon {coupon_code} use it")
-            fully_remove_coupon_from_user(user_id)
-            return False
-        
-        # ✅ به‌روزرسانی شمارش استفاده کاربر
+        try:
+            max_usage = int(coupon.get('usage_limit', 1) or 1)
+        except (TypeError, ValueError):
+            max_usage = 1
         user_usage = coupon.get('user_usage', {})
-        user_usage[str(user_id)] = user_usage.get(str(user_id), 0) + 1
-        coupon['user_usage'] = user_usage
-        
-        # ✅ به‌روزرسانی used_by
-        used_by = coupon.get('used_by', [])
-        if user_id not in used_by:
-            used_by.append(user_id)
-        coupon['used_by'] = used_by
-        
-        max_usage = coupon.get('usage_limit', 1)
-        current_usage = user_usage[str(user_id)]
-        
-        save_coupons(COUPONS)
-        
-        # ✅✅✅✅✅ اصلاح اصلی: فقط اگر به حداکثر رسید، پاک کن
-        if current_usage >= max_usage:
-            coupon['status'] = 'used'
-            save_coupons(COUPONS)
-            logger.info(f"🔴 Admin coupon {coupon_code} reached its limit ({current_usage}/{max_usage}) - will be deleted")
-            fully_remove_coupon_from_user(user_id)
-        else:
-            # ✅✅✅ کوپن هنوز اعتبار داره - فقط از user_states نگهدار، از دیتابیس پاک نکن
-            logger.info(f"✅ Admin coupon {coupon_code} used ({current_usage}/{max_usage}) - still valid")
-            
-            # ✅ دوباره در user_states ذخیره کن (چون fully_remove صدا زده نشد، ولی مطمئن شو)
-            if user_id not in user_states:
-                user_states[user_id] = {}
-            
-            user_states[user_id]['coupon_code'] = coupon_code
-            user_states[user_id]['coupon_applied'] = True
-            user_states[user_id]['coupon_discount'] = coupon.get('discount', 0)
-            
-            # ✅ دیتابیس کاربر هم نگهدار
-            if uid in users:
-                users[uid]['coupon_code'] = coupon_code
-                users[uid]['coupon_discount'] = coupon.get('discount', 0)
-                users[uid]['coupon_applied'] = True
-                schedule_file_save('users', delay=1.0)
-        
-        logger.info(f"✅ [consume_coupon] Admin coupon {coupon_code} - user: {user_id} ({current_usage}/{max_usage})")
-        return True
-    
-    # ✅ کوپن معمولی
-    if user_id in coupon.get('used_by', []):
-        logger.warning(f"⚠️ [consume_coupon] User {user_id} has already used coupon {coupon_code}")
-        fully_remove_coupon_from_user(user_id)
+        try:
+            used = int(user_usage.get(str(user_id), 0) or 0)
+        except (TypeError, ValueError):
+            used = 0
+        return reserved_for_user < max(0, max_usage - used)
+
+    if reserved_for_user > 0:
         return False
-    
-    used_by = coupon.get('used_by', [])
-    used_by.append(user_id)
-    coupon['used_by'] = used_by
-    coupon['used_count'] = coupon.get('used_count', 0) + 1
-    
-    usage_limit = coupon.get('usage_limit', 0)
-    if usage_limit > 0 and coupon['used_count'] >= usage_limit:
-        coupon['status'] = 'used'
-    
-    save_coupons(COUPONS)
-    
-    # ✅ کوپن معمولی: همیشه پاک کن (چون هر کاربر فقط یک بار می‌تونه استفاده کنه)
-    fully_remove_coupon_from_user(user_id)
-    
-    logger.info(f"✅ [consume_coupon] regular coupon {coupon_code} consumed - user: {user_id}")
+    try:
+        usage_limit = int(coupon.get('usage_limit', 0) or 0)
+    except (TypeError, ValueError):
+        usage_limit = 0
+    if usage_limit > 0:
+        try:
+            used_count = int(coupon.get('used_count', 0) or 0)
+        except (TypeError, ValueError):
+            used_count = 0
+        total_reserved = count_coupon_reservations(coupon_code)
+        if used_count + total_reserved >= usage_limit:
+            return False
     return True
 
 
-def release_coupon_on_cancel(user_id: int) -> bool:
+def get_applied_coupon_code(user_id: int) -> Optional[str]:
+    """Return the coupon currently applied in state or the user record."""
+    state = user_states.get(user_id, {})
+    if isinstance(state, dict) and state.get('coupon_applied') and state.get('coupon_code'):
+        return state.get('coupon_code')
+    user = users.get(str(user_id), {})
+    if isinstance(user, dict) and user.get('coupon_applied') and user.get('coupon_code'):
+        return user.get('coupon_code')
+    return None
+
+
+def _clear_applied_coupon_if_matches(user_id: int, coupon_code: str) -> None:
+    """Clear applied-coupon fields only where they refer to ``coupon_code``."""
+    if user_id in user_states:
+        state = user_states[user_id]
+        if isinstance(state, dict) and state.get('coupon_code') == coupon_code:
+            state.pop('coupon_code', None)
+            state.pop('coupon_discount', None)
+            state.pop('coupon_applied', None)
+    uid = str(user_id)
+    if uid in users and users[uid].get('coupon_code') == coupon_code:
+        users[uid]['coupon_code'] = None
+        users[uid]['coupon_discount'] = 0
+        users[uid]['coupon_applied'] = False
+        schedule_file_save('users', delay=1.0)
+
+
+def _set_applied_coupon(user_id: int, coupon_code: str, coupon: dict) -> None:
+    if user_id not in user_states:
+        user_states[user_id] = {}
+    user_states[user_id]['coupon_code'] = coupon_code
+    user_states[user_id]['coupon_applied'] = True
+    user_states[user_id]['coupon_discount'] = coupon.get('discount', 0)
+    uid = str(user_id)
+    if uid in users:
+        users[uid]['coupon_code'] = coupon_code
+        users[uid]['coupon_discount'] = coupon.get('discount', 0)
+        users[uid]['coupon_applied'] = True
+        schedule_file_save('users', delay=1.0)
+
+
+def consume_coupon(user_id: int, coupon_code: Optional[str] = None) -> bool:
+    """Consume one use of a coupon.
+
+    ``coupon_code`` identifies the coupon attached to a specific order.  It
+    is deliberately independent of the currently applied coupon: cancelling
+    the applied coupon after an invoice was created must not make that
+    invoice's coupon reusable, and consuming it must not clear a different
+    coupon the user applied in the meantime.
+    """
+    applied_code = get_applied_coupon_code(user_id)
+    target_code = coupon_code or applied_code
+    if not target_code:
+        return False
+
+    coupon = COUPONS.get(target_code)
+    if not coupon:
+        logger.warning(f"⚠️ [consume_coupon] Coupon {target_code} not found in database")
+        _clear_applied_coupon_if_matches(user_id, target_code)
+        return False
+
+    coupon_type = coupon.get('coupon_type', 'normal')
+
+    if coupon_type == 'admin_special':
+        locked_user_id = coupon.get('locked_user_id')
+        if not _same_user_id(locked_user_id, user_id):
+            logger.warning(f"⚠️ [consume_coupon] User {user_id} cannot use admin coupon {target_code}")
+            _clear_applied_coupon_if_matches(user_id, target_code)
+            return False
+
+        user_usage = coupon.get('user_usage', {})
+        if not isinstance(user_usage, dict):
+            user_usage = {}
+        try:
+            current_usage = int(user_usage.get(str(user_id), 0) or 0)
+        except (TypeError, ValueError):
+            current_usage = 0
+        try:
+            max_usage = int(coupon.get('usage_limit', 1) or 1)
+        except (TypeError, ValueError):
+            max_usage = 1
+        if current_usage >= max_usage:
+            _clear_applied_coupon_if_matches(user_id, target_code)
+            return False
+
+        current_usage += 1
+        user_usage[str(user_id)] = current_usage
+        coupon['user_usage'] = user_usage
+
+        used_by = coupon.get('used_by', [])
+        if not isinstance(used_by, list):
+            used_by = []
+        if user_id not in used_by:
+            used_by.append(user_id)
+        coupon['used_by'] = used_by
+
+        if current_usage >= max_usage:
+            coupon['status'] = 'used'
+            save_coupons(COUPONS)
+            logger.info(f"🔴 Admin coupon {target_code} reached its limit ({current_usage}/{max_usage})")
+            _clear_applied_coupon_if_matches(user_id, target_code)
+        else:
+            save_coupons(COUPONS)
+            logger.info(f"✅ Admin coupon {target_code} used ({current_usage}/{max_usage}) - still valid")
+            # Keep it applied for the remaining legitimate uses, unless the
+            # user has since applied a different coupon.
+            if applied_code in (None, target_code):
+                _set_applied_coupon(user_id, target_code, coupon)
+
+        logger.info(f"✅ [consume_coupon] Admin coupon {target_code} - user: {user_id} ({current_usage}/{max_usage})")
+        return True
+
+    used_by = coupon.get('used_by', [])
+    if not isinstance(used_by, list):
+        used_by = []
+    if user_id in used_by:
+        logger.warning(f"⚠️ [consume_coupon] User {user_id} has already used coupon {target_code}")
+        _clear_applied_coupon_if_matches(user_id, target_code)
+        return False
+
+    try:
+        usage_limit = int(coupon.get('usage_limit', 0) or 0)
+    except (TypeError, ValueError):
+        usage_limit = 0
+    try:
+        used_count = int(coupon.get('used_count', 0) or 0)
+    except (TypeError, ValueError):
+        used_count = 0
+    if usage_limit > 0 and used_count >= usage_limit:
+        _clear_applied_coupon_if_matches(user_id, target_code)
+        return False
+
+    used_by.append(user_id)
+    coupon['used_by'] = used_by
+    coupon['used_count'] = used_count + 1
+    if usage_limit > 0 and coupon['used_count'] >= usage_limit:
+        coupon['status'] = 'used'
+
+    save_coupons(COUPONS)
+    _clear_applied_coupon_if_matches(user_id, target_code)
+    logger.info(f"✅ [consume_coupon] regular coupon {target_code} consumed - user: {user_id}")
+    return True
+
+
+def restore_coupon_consumption(user_id: int, coupon_code: Optional[str]) -> bool:
+    """Undo one previously consumed use after delivery did not happen."""
+    if not coupon_code:
+        return False
+    coupon = COUPONS.get(coupon_code)
+    if not coupon:
+        return False
+
+    coupon_type = coupon.get('coupon_type', 'normal')
+    if coupon_type == 'admin_special':
+        user_usage = coupon.get('user_usage', {})
+        if not isinstance(user_usage, dict):
+            return False
+        try:
+            current_usage = int(user_usage.get(str(user_id), 0) or 0)
+        except (TypeError, ValueError):
+            current_usage = 0
+        if current_usage <= 0:
+            return False
+        current_usage -= 1
+        if current_usage:
+            user_usage[str(user_id)] = current_usage
+        else:
+            user_usage.pop(str(user_id), None)
+        coupon['user_usage'] = user_usage
+        if current_usage == 0:
+            used_by = coupon.get('used_by', [])
+            if isinstance(used_by, list) and user_id in used_by:
+                used_by.remove(user_id)
+                coupon['used_by'] = used_by
+        try:
+            max_usage = int(coupon.get('usage_limit', 1) or 1)
+        except (TypeError, ValueError):
+            max_usage = 1
+        if coupon.get('status') == 'used' and current_usage < max_usage:
+            coupon['status'] = 'active'
+    else:
+        used_by = coupon.get('used_by', [])
+        if not isinstance(used_by, list) or user_id not in used_by:
+            return False
+        used_by.remove(user_id)
+        coupon['used_by'] = used_by
+        try:
+            used_count = int(coupon.get('used_count', 0) or 0)
+        except (TypeError, ValueError):
+            used_count = 0
+        coupon['used_count'] = max(0, used_count - 1)
+        try:
+            usage_limit = int(coupon.get('usage_limit', 0) or 0)
+        except (TypeError, ValueError):
+            usage_limit = 0
+        if coupon.get('status') == 'used' and (
+            usage_limit <= 0 or coupon['used_count'] < usage_limit
+        ):
+            coupon['status'] = 'active'
+
+    save_coupons(COUPONS)
+    applied_code = get_applied_coupon_code(user_id)
+    if applied_code in (None, coupon_code) and coupon.get('status') == 'active':
+        _set_applied_coupon(user_id, coupon_code, coupon)
+    logger.info(f"🏷️ Coupon {coupon_code} consumption restored for user {user_id}")
+    return True
+
+
+def release_coupon_on_cancel(user_id: int, coupon_code: Optional[str] = None) -> bool:
     """
     آزادسازی کوپن در صورت لغو سفارش (قبل از مصرف)
     کوپن باقی می‌ماند و کاربر می‌تواند دوباره استفاده کند
     """
     user_state = user_states.get(user_id, {})
-    
-    if not user_state.get('coupon_applied'):
+
+    code = coupon_code or user_state.get('coupon_code')
+    if not coupon_code and not user_state.get('coupon_applied'):
         return False
-    
-    code = user_state.get('coupon_code')
     if not code or code not in COUPONS:
         return False
     
@@ -780,19 +1027,20 @@ def release_coupon_on_cancel(user_id: int) -> bool:
     else:
         # برای کوپن معمولی: بررسی used_by
         if user_id in coupon.get('used_by', []):
-            clear_coupon_from_user_db(user_id)
+            _clear_applied_coupon_if_matches(user_id, code)
             logger.info(f"🏷️ coupon {code} already used by user {user_id} was used and cannot be released")
             return False
-    
+
     # بررسی وضعیت
     if coupon.get('status') != 'active':
         logger.info(f"🏷️ coupon {code} is no longer active (status: {coupon.get('status')})")
         return False
-    
-    # آزادسازی
-    user_states[user_id]['coupon_applied'] = True
-    user_states[user_id]['coupon_code'] = code
-    user_states[user_id]['coupon_discount'] = coupon.get('discount', 0)
+
+    # آزادسازی؛ کوپن دیگری که کاربر در این فاصله اعمال کرده جایگزین نشود.
+    applied_code = get_applied_coupon_code(user_id)
+    if applied_code not in (None, code):
+        return True
+    _set_applied_coupon(user_id, code, coupon)
     
     logger.info(f"🏷️ coupon {code} for user {user_id} released (order cancelled before consumption)")
     return True
@@ -898,6 +1146,7 @@ def resolve_category_package_discount(
     coupon_obj = None
     coupon_type = None
     coupon_effective_discount = 0
+    coupon_reserved = False
 
     if coupon_applied and coupon_code:
         is_valid, _reason = is_coupon_valid_for_user(coupon_code, user_id)
@@ -907,15 +1156,14 @@ def resolve_category_package_discount(
                 coupon_valid = True
                 coupon_type = coupon_obj.get('coupon_type', 'normal')
                 coupon_effective_discount = get_coupon_discount_for_category(coupon_obj, cat_id)
+                coupon_reserved = not _coupon_has_available_use(
+                    coupon_code, user_id, coupon_obj
+                )
         else:
-            if user_id in user_states:
-                user_states[user_id].pop('coupon_code', None)
-                user_states[user_id].pop('coupon_discount', None)
-                user_states[user_id].pop('coupon_applied', None)
-            clear_coupon_from_user_db(user_id)
+            _clear_applied_coupon_if_matches(user_id, coupon_code)
             coupon_code = None
 
-    if coupon_valid and coupon_type == 'admin_special':
+    if coupon_valid and coupon_type == 'admin_special' and not coupon_reserved:
         return {
             'discount_percent': coupon_effective_discount,
             'discount_source': 'coupon' if coupon_effective_discount > 0 else 'none',
@@ -926,6 +1174,7 @@ def resolve_category_package_discount(
             'coupon_effective_discount': coupon_effective_discount,
             'category_discount': cat_discount,
             'is_admin_coupon': True,
+            'coupon_reserved': False,
         }
 
     auto_offer = None
@@ -936,7 +1185,7 @@ def resolve_category_package_discount(
         auto_offer = None
 
     auto_pct = int(auto_offer.get('discount_percent') or 0) if isinstance(auto_offer, dict) else 0
-    coupon_pct = coupon_effective_discount if coupon_valid else 0
+    coupon_pct = coupon_effective_discount if coupon_valid and not coupon_reserved else 0
     best_existing_pct = max(cat_discount, coupon_pct)
 
     if auto_pct > best_existing_pct:
@@ -952,10 +1201,11 @@ def resolve_category_package_discount(
             'coupon_type': coupon_type if coupon_valid else None,
             'coupon_effective_discount': coupon_effective_discount,
             'category_discount': cat_discount,
-            'is_admin_coupon': False,
+            'is_admin_coupon': coupon_type == 'admin_special',
+            'coupon_reserved': coupon_reserved,
         }
 
-    if coupon_valid and coupon_effective_discount > cat_discount:
+    if coupon_valid and not coupon_reserved and coupon_effective_discount > cat_discount:
         return {
             'discount_percent': coupon_effective_discount,
             'discount_source': 'coupon',
@@ -965,7 +1215,8 @@ def resolve_category_package_discount(
             'coupon_type': coupon_type or 'normal',
             'coupon_effective_discount': coupon_effective_discount,
             'category_discount': cat_discount,
-            'is_admin_coupon': False,
+            'is_admin_coupon': coupon_type == 'admin_special',
+            'coupon_reserved': coupon_reserved,
         }
 
     if cat_discount > 0:
@@ -978,10 +1229,11 @@ def resolve_category_package_discount(
             'coupon_type': coupon_type if coupon_valid else None,
             'coupon_effective_discount': coupon_effective_discount,
             'category_discount': cat_discount,
-            'is_admin_coupon': False,
+            'is_admin_coupon': coupon_type == 'admin_special',
+            'coupon_reserved': coupon_reserved,
         }
 
-    if coupon_valid:
+    if coupon_valid and not coupon_reserved:
         return {
             'discount_percent': coupon_effective_discount,
             'discount_source': 'coupon' if coupon_effective_discount > 0 else 'none',
@@ -991,19 +1243,21 @@ def resolve_category_package_discount(
             'coupon_type': coupon_type or 'normal',
             'coupon_effective_discount': coupon_effective_discount,
             'category_discount': 0,
-            'is_admin_coupon': False,
+            'is_admin_coupon': coupon_type == 'admin_special',
+            'coupon_reserved': coupon_reserved,
         }
 
     return {
         'discount_percent': 0,
         'discount_source': 'none',
         'banner_mode': 'none',
-        'coupon_valid': False,
-        'coupon_code': None,
-        'coupon_type': None,
-        'coupon_effective_discount': 0,
+        'coupon_valid': coupon_valid,
+        'coupon_code': coupon_code if coupon_valid else None,
+        'coupon_type': coupon_type if coupon_valid else None,
+        'coupon_effective_discount': coupon_effective_discount,
         'category_discount': 0,
-        'is_admin_coupon': False,
+        'is_admin_coupon': coupon_type == 'admin_special',
+        'coupon_reserved': coupon_reserved,
     }
 
 

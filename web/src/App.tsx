@@ -174,7 +174,7 @@ export function App() {
               path="/bot"
               element={
                 <PermissionGuard admin={currentAdmin} section="bot">
-                  <BotPage />
+                  <BotPage currentAdmin={currentAdmin} />
                 </PermissionGuard>
               }
             />

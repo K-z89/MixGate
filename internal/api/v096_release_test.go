@@ -149,8 +149,8 @@ func TestV096FederatedMixGateInboundCRUDAndRBAC(t *testing.T) {
 	}
 	allowedCookies, allowedCSRF := loginSession(t, masterHandler, "/res-allowed", "reseller_allowed", "ResellerPass123!")
 	allowRec := doAuthedJSON(masterHandler, http.MethodPost, fmt.Sprintf("/res-allowed/api/node-panels/%d/inbounds/%d/toggle", panelID, createdResp.Inbound.ID), allowedCookies, allowedCSRF, nil)
-	if allowRec.Code != http.StatusOK || !strings.Contains(allowRec.Body.String(), `"enabled":true`) {
-		t.Fatalf("expected 200 for allowed reseller toggle, got %d %s", allowRec.Code, allowRec.Body.String())
+	if allowRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for reseller node-panel toggle even when AllowedNodes matches panel id, got %d %s", allowRec.Code, allowRec.Body.String())
 	}
 
 	delRec := doAuthedJSON(masterHandler, http.MethodDelete, fmt.Sprintf("%s/api/node-panels/%d/inbounds/%d", masterSuperPath, panelID, createdResp.Inbound.ID), masterCookies, masterCSRF, nil)

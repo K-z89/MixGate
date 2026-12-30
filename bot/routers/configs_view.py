@@ -77,6 +77,23 @@ CONFIG_PAGE_SIZE = 1
 ALL_CONFIGS_PAGE_SIZE = 5
 
 
+def _get_owned_order(order_id: int, user_id: int) -> Optional[dict]:
+    """Return an order only when it belongs to ``user_id``.
+
+    Callback data is user-controlled, so every handler that can reveal a
+    config must call this before cache, panel, QR, or file access.
+    """
+    order = orders.get(str(order_id))
+    if not isinstance(order, dict):
+        return None
+    try:
+        owner_id = int(order.get("user_id"))
+        requester_id = int(user_id)
+    except (TypeError, ValueError):
+        return None
+    return order if owner_id == requester_id else None
+
+
 def _is_test_order(order: Optional[dict]) -> bool:
     """تشخیص یکپارچه سرویس تست/خوش‌آمد از روی نوع، پرچم یا پیشوند ایمیل"""
     if not isinstance(order, dict):
@@ -1577,7 +1594,10 @@ async def show_wireguard_config(callback: CallbackQuery):
     user_id = callback.from_user.id
     lang = get_user(user_id).get("lang", "fa")
     order_id = int(callback.data.split("_")[2])
-    order = orders.get(str(order_id))
+    order = _get_owned_order(order_id, user_id)
+    if not order:
+        await callback.answer(t('config_not_found_3169491e56', lang), show_alert=True)
+        return
     pass
 
     if False:
@@ -1675,7 +1695,10 @@ async def send_wireguard_config_file(callback: CallbackQuery):
     user_id = callback.from_user.id
     lang = get_user(user_id).get("lang", "fa")
     order_id = int(callback.data.split("_")[2])
-    order = orders.get(str(order_id))
+    order = _get_owned_order(order_id, user_id)
+    if not order:
+        await callback.answer(t('config_not_found_3169491e56', lang), show_alert=True)
+        return
     pass
     if False:
         sent_msg = await wg_send_conf_document(
@@ -1792,8 +1815,12 @@ async def show_single_qr(callback: CallbackQuery):
         await callback.answer(t('i18n_order_process_error', lang), show_alert=True)
         return
 
+    if not _get_owned_order(order_id, user_id) or link_index < 0:
+        await callback.answer(t('config_not_found_3169491e56', lang), show_alert=True)
+        return
+
     links, _ = await _get_cached_config_links(order_id)
-    if not links or link_index >= len(links):
+    if not links or not 0 <= link_index < len(links):
         await callback.answer(t('config_not_found_3169491e56', lang), show_alert=True)
         return
 
