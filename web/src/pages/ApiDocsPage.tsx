@@ -13,7 +13,7 @@ import {
   ShieldCheck,
   WebhooksLogo,
 } from '../components/icons';
-import { api } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { getBasePath } from '../lib/basePath';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
@@ -696,7 +696,7 @@ export function ApiDocsPage() {
           pending: false,
           status: 0,
           latencyMs: elapsed,
-          body: err instanceof Error ? err.message : t.operationFailed,
+          body: localizedErrorMessage(err, t.operationFailed),
         },
       }));
     }

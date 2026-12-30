@@ -12,7 +12,7 @@ import {
   Sparkle,
   type Icon,
 } from './icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { useI18n } from '../i18n/I18nContext';
 import type {
   AutoConfigApplyResponse,
@@ -134,7 +134,7 @@ export function AutoConfigModal({ open, onClose }: AutoConfigModalProps) {
       setError('');
       setStep('review');
     },
-    onError: (err) => setError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const applyMutation = useMutation({
@@ -148,7 +148,7 @@ export function AutoConfigModal({ open, onClose }: AutoConfigModalProps) {
       queryClient.invalidateQueries({ queryKey: ['hosts'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
     },
-    onError: (err) => setError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const profiles: { id: AutoConfigProfile; title: string; desc: string; icon: Icon }[] = [

@@ -266,10 +266,27 @@ func BuildOpenAPISpec() map[string]any {
 			"/api/system/panel-version": map[string]any{
 				"post": map[string]any{
 					"tags":        []string{"Dashboard & System"},
-					"summary":     "Upgrade or downgrade mixgate-master to a specific release tag",
+					"summary":     "Start an asynchronous panel update job to a specific release tag; poll the status endpoint for progress, errors and remediation",
 					"operationId": "setPanelVersion",
 					"requestBody": jsonBody(objSchema(map[string]any{"version": map[string]any{"type": "string", "example": "v0.4.0"}}, "version")),
-					"responses":   withStd(map[string]any{"200": okJSON("Switch initiated", objSchema(map[string]any{"status": map[string]any{"type": "string"}}))}),
+					"responses":   withStd(map[string]any{"202": okJSON("Update job accepted", objSchema(map[string]any{"state": map[string]any{"type": "string"}, "target_version": map[string]any{"type": "string"}})), "409": okJSON("Update already running", objSchema(map[string]any{"state": map[string]any{"type": "string"}}))}),
+				},
+			},
+			"/api/system/panel-version/status": map[string]any{
+				"get": map[string]any{
+					"tags":        []string{"Dashboard & System"},
+					"summary":     "Panel update job progress, preflight, error code and exact root remediation command",
+					"operationId": "getPanelUpdateStatus",
+					"responses":   withStd(map[string]any{"200": okJSON("Update status", objSchema(map[string]any{"state": map[string]any{"type": "string"}, "target_version": map[string]any{"type": "string"}, "error": map[string]any{"type": "string"}, "remediation": map[string]any{"type": "string"}}))}),
+				},
+			},
+			"/api/settings/database/reset": map[string]any{
+				"post": map[string]any{
+					"tags":        []string{"Dashboard & System"},
+					"summary":     "Reset database to fresh-install state after mandatory encrypted pre-reset backup; SuperAdmin with step-up re-auth and typed confirmation",
+					"operationId": "resetDatabase",
+					"requestBody": jsonBody(objSchema(map[string]any{"confirmation": map[string]any{"type": "string", "example": "RESET DATABASE"}}, "confirmation")),
+					"responses":   withStd(map[string]any{"200": okJSON("Database reset; one-time initial credentials returned", objSchema(map[string]any{"backup_filename": map[string]any{"type": "string"}, "panel_path": map[string]any{"type": "string"}}))}),
 				},
 			},
 			"/api/settings/restart-panel": map[string]any{
@@ -1504,6 +1521,106 @@ func BuildOpenAPISpec() map[string]any {
 		"/api/vpn-providers/{provider}/outbounds": {
 			"post": genericOperation("Outbounds & Routing", "Create VPN provider outbounds", "panelCreateVPNProviderOutbounds", true),
 		},
+		"/api/bootstrap/mixel/{token}": {
+			"get": genericOperation("Nodes & Tunnels", "Download mixel bootstrap script", "panelBootstrapMixel", false),
+		},
+		"/api/bootstrap/node/{token}": {
+			"get": genericOperation("Nodes & Tunnels", "Download node bootstrap script", "panelBootstrapNode", false),
+		},
+		"/api/enroll": {
+			"post": genericOperation("Nodes & Tunnels", "Enroll node agent", "panelEnrollAgent", true),
+		},
+		"/api/hosts/{id}": {
+			"patch": genericOperation("Hosts", "Update inbound host", "panelUpdateHostPatch", true),
+		},
+		"/api/inbounds/export-links": {
+			"post": genericOperation("Inbounds & Auto-Config", "Export inbound links", "panelExportInboundLinksPost", true),
+		},
+		"/api/inbounds/{id}": {
+			"patch": genericOperation("Inbounds & Auto-Config", "Update inbound", "panelUpdateInboundPatch", true),
+		},
+		"/api/node-panels": {
+			"get":  genericOperation("Nodes & Tunnels", "List node panels", "panelListNodePanels", false),
+			"post": genericOperation("Nodes & Tunnels", "Create node panel", "panelCreateNodePanel", true),
+		},
+		"/api/node-panels/test": {
+			"post": genericOperation("Nodes & Tunnels", "Test node panel draft", "panelTestNodePanelDraft", true),
+		},
+		"/api/node-panels/{id}": {
+			"patch":  genericOperation("Nodes & Tunnels", "Update node panel", "panelUpdateNodePanelPatch", true),
+			"put":    genericOperation("Nodes & Tunnels", "Update node panel", "panelUpdateNodePanelPut", true),
+			"delete": genericOperation("Nodes & Tunnels", "Delete node panel", "panelDeleteNodePanel", false),
+		},
+		"/api/node-panels/{id}/clients": {
+			"get":  genericOperation("Clients & Groups", "List node panel clients", "panelListNodePanelClients", false),
+			"post": genericOperation("Clients & Groups", "Create node panel client", "panelCreateNodePanelClient", true),
+		},
+		"/api/node-panels/{id}/clients/{clientKey}": {
+			"delete": genericOperation("Clients & Groups", "Delete node panel client", "panelDeleteNodePanelClient", false),
+		},
+		"/api/node-panels/{id}/clients/{clientKey}/export": {
+			"get": genericOperation("Clients & Groups", "Export node panel client", "panelExportNodePanelClient", false),
+		},
+		"/api/node-panels/{id}/clients/{clientKey}/reset-traffic": {
+			"post": genericOperation("Clients & Groups", "Reset node panel client traffic", "panelResetNodePanelClientTraffic", false),
+		},
+		"/api/node-panels/{id}/clients/{clientKey}/toggle": {
+			"post": genericOperation("Clients & Groups", "Toggle node panel client", "panelToggleNodePanelClient", false),
+		},
+		"/api/node-panels/{id}/inbounds": {
+			"get":  genericOperation("Inbounds & Auto-Config", "List node panel inbounds", "panelListNodePanelInbounds", false),
+			"post": genericOperation("Inbounds & Auto-Config", "Create node panel inbound", "panelCreateNodePanelInbound", true),
+		},
+		"/api/node-panels/{id}/inbounds/{inboundId}": {
+			"patch":  genericOperation("Inbounds & Auto-Config", "Update node panel inbound", "panelUpdateNodePanelInboundPatch", true),
+			"put":    genericOperation("Inbounds & Auto-Config", "Update node panel inbound", "panelUpdateNodePanelInboundPut", true),
+			"delete": genericOperation("Inbounds & Auto-Config", "Delete node panel inbound", "panelDeleteNodePanelInbound", false),
+		},
+		"/api/node-panels/{id}/inbounds/{inboundId}/toggle": {
+			"post": genericOperation("Inbounds & Auto-Config", "Toggle node panel inbound", "panelToggleNodePanelInbound", false),
+		},
+		"/api/node-panels/{id}/nodes": {
+			"get": genericOperation("Nodes & Tunnels", "List node panel nodes", "panelListNodePanelNodes", false),
+		},
+		"/api/node-panels/{id}/test": {
+			"post": genericOperation("Nodes & Tunnels", "Test node panel connection", "panelTestNodePanel", false),
+		},
+		"/api/settings/geo/update": {
+			"post": genericOperation("Dashboard & System", "Update geo data files", "panelUpdateGeoFiles", false),
+		},
+		"/api/settings/nginx/apply": {
+			"post": genericOperation("Dashboard & System", "Apply nginx settings", "panelApplyNginxSettings", true),
+		},
+		"/api/settings/nginx/disable": {
+			"post": genericOperation("Dashboard & System", "Disable nginx settings", "panelDisableNginxSettings", false),
+		},
+		"/api/settings/notifications/config": {
+			"get": genericOperation("Backups & Telegram", "Get notification config", "panelGetNotifyConfig", false),
+			"put": genericOperation("Backups & Telegram", "Update notification config", "panelUpdateNotifyConfig", true),
+		},
+		"/api/settings/notifications/test-discord": {
+			"post": genericOperation("Backups & Telegram", "Send test Discord notification", "panelTestDiscordNotification", true),
+		},
+		"/api/settings/notifications/test-email": {
+			"post": genericOperation("Backups & Telegram", "Send test email notification", "panelTestEmailNotification", true),
+		},
+		"/api/settings/ssl": {
+			"get": genericOperation("Dashboard & System", "Get SSL settings", "panelGetSSLSettings", false),
+			"put": genericOperation("Dashboard & System", "Update SSL settings", "panelUpdateSSLSettings", true),
+		},
+		"/api/settings/ssl-status": {
+			"get": genericOperation("Dashboard & System", "Get SSL status", "panelGetSSLStatus", false),
+		},
+		"/api/settings/ssl/issue": {
+			"post": genericOperation("Dashboard & System", "Issue ACME SSL certificate", "panelIssueACMESSL", true),
+		},
+		"/api/settings/ssl/upload": {
+			"post": genericOperation("Dashboard & System", "Upload SSL certificate", "panelUploadSSLCert", true),
+		},
+		"/api/system/artifact-cache": {
+			"get":    genericOperation("Dashboard & System", "List artifact cache", "panelListArtifactCache", false),
+			"delete": genericOperation("Dashboard & System", "Clear artifact cache", "panelClearArtifactCache", false),
+		},
 		"/api/webhooks": {
 			"get":  genericOperation("Webhooks", "List webhooks", "panelListWebhooks", false),
 			"post": genericOperation("Webhooks", "Create webhook", "panelCreateWebhook", true),
@@ -1519,8 +1636,15 @@ func BuildOpenAPISpec() map[string]any {
 	}
 	paths, _ := spec["paths"].(map[string]any)
 	for path, operations := range additionalPaths {
-		if _, exists := paths[path]; !exists {
+		existing, exists := paths[path].(map[string]any)
+		if !exists {
 			paths[path] = operations
+			continue
+		}
+		for method, operation := range operations {
+			if _, hasMethod := existing[method]; !hasMethod {
+				existing[method] = operation
+			}
 		}
 	}
 	return spec

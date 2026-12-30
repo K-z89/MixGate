@@ -20,7 +20,7 @@ import {
   Users,
   Warning,
 } from './icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { formatBytes, formatDateOnly, formatDateTime, formatTimeOnly, gbToBytes } from '../lib/utils';
@@ -214,7 +214,7 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
       queryClient.invalidateQueries({ queryKey: ['node-panels'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
     },
-    onError: (err) => setPError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setPError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const testDraftMutation = useMutation({
@@ -240,7 +240,7 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
     },
     onError: (err) => {
       setDraftTestResult(null);
-      setPError(err instanceof ApiError ? err.message : t.operationFailed);
+      setPError(localizedErrorMessage(err, t.operationFailed));
     },
   });
 
@@ -274,7 +274,7 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
       setFkError('');
       queryClient.invalidateQueries({ queryKey: ['federation-keys'] });
     },
-    onError: (err) => setFkError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setFkError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const toggleFedKeyMutation = useMutation({
@@ -310,7 +310,7 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
       queryClient.invalidateQueries({ queryKey: ['remote-clients', explorerPanel?.id] });
       queryClient.invalidateQueries({ queryKey: ['remote-inbounds', explorerPanel?.id] });
     },
-    onError: (err) => setRcError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setRcError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const toggleRemoteClientMutation = useMutation({

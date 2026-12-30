@@ -12,6 +12,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"mixgate/internal/agenthub"
@@ -49,9 +50,12 @@ type Server struct {
 	botMgr               *botlauncher.Manager
 	startedAt            time.Time
 	restartFn            func()
+	updateJob            *panelUpdateState
+	panelUpdateRunner    func(ctx context.Context, targetVersion string, onStatus func(string, string)) ([]int64, error)
 	migCache             *migrationPreviewCache
 	relCache             *releaseCacheState
 	allowLoopbackForTest bool
+	dbResetMu            sync.Mutex
 }
 
 func NewServer(cfg *config.Config, store *database.Store, authMgr *auth.Manager, limiter *auth.RateLimiter, webFS fs.FS) *Server {
@@ -85,6 +89,7 @@ func NewServer(cfg *config.Config, store *database.Store, authMgr *auth.Manager,
 		migCache:      newMigrationPreviewCache(),
 		relCache:      newReleaseCacheState(),
 	}
+	srv.initPanelUpdateState()
 	srv.pubAPI = publicapi.New(publicapi.Deps{
 		Store:                store,
 		Config:               cfg,
@@ -247,6 +252,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/settings/telegram/backup-now", superOnly(s.handleTelegramSendBackup))
 	mux.Handle("GET /api/system/releases", superOnly(s.handleGetSystemReleases))
 	mux.Handle("POST /api/system/panel-version", superOnly(s.handleChangePanelVersion))
+	mux.Handle("GET /api/system/panel-version/status", superOnly(s.handlePanelUpdateStatus))
 	mux.Handle("GET /api/system/artifact-cache", superOnly(s.handleListArtifactCache))
 	mux.Handle("DELETE /api/system/artifact-cache", superOnly(s.handleClearArtifactCache))
 	mux.Handle("GET /api/settings/notifications", superOnly(s.handleListNotifications))
@@ -260,6 +266,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/settings/backup/download", superOnly(s.handleDownloadBackup))
 	mux.Handle("POST /api/settings/backup/restore", superOnly(s.handleRestoreBackup))
 	mux.Handle("POST /api/settings/restart-panel", superOnly(s.handleRestartPanel))
+	mux.Handle("POST /api/settings/database/reset", superOnly(s.handleResetDatabase))
 	mux.Handle("GET /api/audit-logs", superOnly(s.handleListAuditLogs))
 
 	mux.Handle("POST /api/migration/preview", superOnly(s.handleMigrationPreview))

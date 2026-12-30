@@ -15,7 +15,7 @@ import {
   Trash,
   X,
 } from '../components/icons';
-import { api } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { useI18n } from '../i18n/I18nContext';
 import type { Admin, RoutingRule, WARPMode, WhitelistMode } from '../types';
 import { Badge, Button, Card, Input, Modal } from '../components/ui/Primitives';
@@ -285,7 +285,7 @@ export function RoutingPage({ currentAdmin }: RoutingPageProps) {
       setFormError('');
     },
     onError: (err) => {
-      setFormError(err instanceof Error ? err.message : t.operationFailed);
+      setFormError(localizedErrorMessage(err, t.operationFailed));
     },
   });
 

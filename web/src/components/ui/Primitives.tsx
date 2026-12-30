@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { CaretDown, Check, X } from '../icons';
 import { cn } from '../../lib/utils';
+import { useI18n } from '../../i18n/I18nContext';
 
 interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'primary' | 'secondary' | 'danger' | 'ghost';
@@ -10,6 +11,7 @@ interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
 export function Button({
   variant = 'primary',
   size = 'md',
+  type = 'button',
   className,
   ...props
 }: ButtonProps) {
@@ -26,6 +28,7 @@ export function Button({
   };
   return (
     <button
+      type={type}
       className={cn(
         'inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[4px] font-medium transition-colors duration-150 active:translate-y-px disabled:cursor-not-allowed disabled:opacity-45',
         variants[variant],
@@ -41,9 +44,19 @@ export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElemen
   return <div className={cn('mg-glass rounded-[22px]', className)} {...props} />;
 }
 
-export function Input({ className, ...props }: React.InputHTMLAttributes<HTMLInputElement>) {
+export function Input({ className, onChange, ...props }: React.InputHTMLAttributes<HTMLInputElement>) {
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (props.type === 'number') {
+      e.target.value = e.target.value
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .replace('٫', '.');
+    }
+    onChange?.(e);
+  };
   return (
     <input
+      onChange={handleChange}
       className={cn(
         'mg-sharp h-9 w-full rounded-[4px] bg-inset px-3 text-sm text-ink placeholder:text-inkMuted transition-colors duration-150 hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-50',
         className,
@@ -304,6 +317,7 @@ export function Modal({
   noBodyPadding = false,
   children,
 }: ModalProps) {
+  const { t } = useI18n();
   const panelRef = useOverlay(open, onClose);
   if (!open) return null;
   const widths = {
@@ -338,7 +352,7 @@ export function Modal({
           </div>
           <button
             type="button"
-            aria-label="Close"
+            aria-label={t.close}
             onClick={onClose}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] text-inkMuted transition-colors hover:bg-subtle hover:text-ink"
           >
@@ -375,6 +389,7 @@ interface DrawerProps {
 }
 
 export function Drawer({ open, title, onClose, footer, children }: DrawerProps) {
+  const { t } = useI18n();
   const panelRef = useOverlay(open, onClose);
   if (!open) return null;
   return (
@@ -392,7 +407,7 @@ export function Drawer({ open, title, onClose, footer, children }: DrawerProps) 
           <h3 className="truncate text-[15px] font-semibold text-ink">{title}</h3>
           <button
             type="button"
-            aria-label="Close"
+            aria-label={t.close}
             onClick={onClose}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] text-inkMuted transition-colors hover:bg-subtle hover:text-ink"
           >

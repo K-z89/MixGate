@@ -15,7 +15,7 @@ import {
   Warning,
   WarningCircle,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { copyToClipboard, emitErrorToast } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import type { BotLauncherStatus } from '../types';
@@ -90,7 +90,7 @@ export function BotPage() {
       setError('');
     } catch (err) {
       if (seq !== statusSeqRef.current) return;
-      const msg = err instanceof ApiError ? err.message : t.bot.loadError;
+      const msg = localizedErrorMessage(err, t.bot.loadError);
       setError(msg);
     } finally {
       if (!silent && seq === statusSeqRef.current) setLoading(false);
@@ -109,7 +109,7 @@ export function BotPage() {
     } catch (err) {
       if (seq !== logsSeqRef.current) return;
       if (!silent) {
-        emitErrorToast(err instanceof ApiError ? err.message : t.operationFailed);
+        emitErrorToast(localizedErrorMessage(err, t.operationFailed));
       }
     } finally {
       if (!silent && seq === logsSeqRef.current) setLogsLoading(false);
@@ -139,6 +139,7 @@ export function BotPage() {
 
   const handleInstall = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting || busyAction) return;
     setError('');
     setNotice('');
     setSubmitting(true);
@@ -156,13 +157,14 @@ export function BotPage() {
       hydratedRef.current = true;
       setNotice(t.bot.installStarted);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t.bot.installFailed);
+      setError(localizedErrorMessage(err, t.bot.installFailed));
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleSaveConfig = async (rotateKey = false) => {
+    if (submitting || busyAction) return;
     setError('');
     setNotice('');
     setBusyAction(rotateKey ? 'rotate' : 'save');
@@ -180,13 +182,14 @@ export function BotPage() {
       setGeminiApiKey('');
       setNotice(rotateKey ? t.bot.keyRotatedOk : t.bot.configSavedOk);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t.bot.saveConfigFailed);
+      setError(localizedErrorMessage(err, t.bot.saveConfigFailed));
     } finally {
       setBusyAction('');
     }
   };
 
   const handleServiceAction = async (action: 'start' | 'stop' | 'restart' | 'update' | 'uninstall') => {
+    if (submitting || busyAction) return;
     setError('');
     setNotice('');
     setBusyAction(action);
@@ -203,7 +206,7 @@ export function BotPage() {
         setNotice(t.bot.serviceActionOk);
       }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t.bot.actionFailed);
+      setError(localizedErrorMessage(err, t.bot.actionFailed));
     } finally {
       setBusyAction('');
     }

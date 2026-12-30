@@ -241,7 +241,7 @@ func TestSudoersLineParsesToExactPrivilegedHelperCommand(t *testing.T) {
 }
 
 func TestPrivilegedHelperErrorRefreshHint(t *testing.T) {
-	hint := "run `mix` -> Option 2 (Install / Update) once as root to refresh the privileged update helper"
+	hint := "mix update latest"
 	for _, out := range []string{
 		"sudo: a password is required",
 		"sudo: a terminal is required to read the password",
@@ -262,11 +262,84 @@ func TestPrivilegedHelperErrorRefreshHint(t *testing.T) {
 		"downloaded binary is not a valid ELF executable",
 	} {
 		err := privilegedHelperError(DefaultApplyHelperPath, []byte(out), errors.New("exit status 1"))
-		if strings.Contains(err.Error(), "Option 2") {
+		if strings.Contains(err.Error(), "mix update") {
 			t.Fatalf("helper output %q must not include refresh hint, got %v", out, err)
 		}
 		if !strings.Contains(err.Error(), "privileged apply helper") {
 			t.Fatalf("helper output %q must keep helper context, got %v", out, err)
 		}
+	}
+}
+
+func extractHelperBody(t *testing.T, scriptPath string) string {
+	t.Helper()
+	raw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", scriptPath, err)
+	}
+	text := string(raw)
+	marker := "cat >> \"${tmp_helper}\" <<'EOF'\n"
+	start := strings.Index(text, marker)
+	if start < 0 {
+		t.Fatalf("%s missing helper heredoc", scriptPath)
+	}
+	rest := text[start+len(marker):]
+	end := strings.Index(rest, "\nEOF\n")
+	if end < 0 {
+		t.Fatalf("%s helper heredoc not terminated", scriptPath)
+	}
+	return rest[:end]
+}
+
+func TestApplyUpdateHelperParityWatchdogAndRefresh(t *testing.T) {
+	installBody := extractHelperBody(t, filepath.Join("..", "..", "scripts", "install.sh"))
+	mixBody := extractHelperBody(t, filepath.Join("..", "..", "scripts", "mix.sh"))
+	if installBody != mixBody {
+		t.Fatal("install.sh and mix.sh privileged helper bodies must be identical")
+	}
+	for _, want := range []string{
+		"--watchdog",
+		"systemd-run",
+		"MIXGATE_UPDATE_RESTART_SCHEDULED",
+		"refresh-update-helper",
+		"wait_healthy",
+		"restore_backups",
+		"rolled_back",
+		"update-status.json",
+		"mix.sh",
+		"DOWNLOADED_VERSION",
+		"--retry 3",
+	} {
+		if !strings.Contains(mixBody, want) {
+			t.Fatalf("helper missing %q", want)
+		}
+	}
+	mixRaw, err := os.ReadFile(filepath.Join("..", "..", "scripts", "mix.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"refresh_update_helper()",
+		`"refresh-update-helper"`,
+		`"update"`,
+		"ensure_sudo_present",
+		"CapabilityBoundingSet=|NoNewPrivileges=",
+		"ProtectSystem=",
+	} {
+		if !strings.Contains(string(mixRaw), want) {
+			t.Fatalf("mix.sh missing %q", want)
+		}
+	}
+	installRaw, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"ensure_update_prerequisites", "KillMode=mixed", "UMask=0027"} {
+		if !strings.Contains(string(installRaw), want) {
+			t.Fatalf("install.sh missing %q", want)
+		}
+	}
+	if strings.Contains(string(installRaw), "NoNewPrivileges=true\nEnvironmentFile") {
+		t.Fatal("panel unit must not set NoNewPrivileges or sudo helper cannot elevate")
 	}
 }

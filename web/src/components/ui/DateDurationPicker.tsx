@@ -167,9 +167,11 @@ export function DateDurationPicker({
         <button
           type="button"
           disabled={disabled}
+          aria-haspopup="dialog"
+          aria-expanded={open}
           onClick={() => !disabled && setOpen((o) => !o)}
           className={cn(
-            'mg-sharp flex h-9 w-full items-center justify-between gap-2 rounded-[4px] bg-inset px-3 text-[13px] transition-colors hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50',
+            'mg-sharp flex h-9 w-full items-center justify-between gap-2 rounded-[4px] bg-inset px-3 pe-8 text-[13px] transition-colors hover:border-hairlineHover focus:border-accent focus:outline-none focus:ring-1 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50',
           )}
         >
           <span className="flex items-center gap-2 truncate">
@@ -209,6 +211,7 @@ export function DateDurationPicker({
           <div className="mb-2 flex items-center justify-between">
             <button
               type="button"
+              aria-label={t.previousMonth}
               onClick={prevMonth}
               className="rounded-[6px] p-1 text-inkMuted hover:bg-subtle hover:text-ink"
             >
@@ -224,6 +227,7 @@ export function DateDurationPicker({
             </div>
             <button
               type="button"
+              aria-label={t.nextMonth}
               onClick={nextMonth}
               className="rounded-[6px] p-1 text-inkMuted hover:bg-subtle hover:text-ink"
             >

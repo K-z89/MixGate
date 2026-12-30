@@ -125,7 +125,11 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 			s.enrichClientOnlineState(&clients[i])
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"clients": clients})
+	page, ok := paginateList(w, r, clients)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"clients": page})
 }
 
 func (s *Server) enrichClientOnlineState(c *models.Client) {

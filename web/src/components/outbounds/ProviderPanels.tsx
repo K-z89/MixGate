@@ -11,7 +11,7 @@ import {
   Trash,
   WarningCircle,
 } from '../icons';
-import { api, ApiError } from '../../lib/api';
+import { api, localizedErrorMessage } from '../../lib/api';
 import { useI18n } from '../../i18n/I18nContext';
 import { cn } from '../../lib/utils';
 import type { OutboundImportPreviewItem, VPNProviderServer } from '../../types';
@@ -35,7 +35,7 @@ interface ProviderPanelsProps {
 }
 
 function errorText(err: unknown, fallback: string): string {
-  return err instanceof ApiError ? err.message : fallback;
+  return localizedErrorMessage(err, fallback);
 }
 
 function SectionHeader({ title, desc }: { title: string; desc: string }) {

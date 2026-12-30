@@ -1110,6 +1110,7 @@ class SMSWebhookServer:
         except ValueError:
             _global_rate = 600
         self._rate_limiter = BoundedRateLimiter(global_max_per_minute=max(1, _global_rate))
+        self._health_rate_limiter = BoundedRateLimiter(global_max_per_minute=max(1, _global_rate))
         self._setup_routes()
 
     def _setup_routes(self):
@@ -1194,10 +1195,9 @@ class SMSWebhookServer:
 
     async def handle_health(self, request: web.Request) -> web.Response:
         client_ip = self._extract_client_ip(request)
-        if not self._check_rate_limit(f"health:{client_ip}", max_per_minute=60):
+        if not self._health_rate_limiter.allow(f"health:{client_ip}", max_per_minute=60):
             self._record_security_hit(client_ip, "/api/sms-webhook/health", 429)
             return web.json_response({"error": "Rate limit exceeded"}, status=429)
-        self._record_security_hit(client_ip, "/api/sms-webhook/health", 200)
         return web.json_response({
             "status": "ok",
             "service": "VeloraBot SMS Payment Webhook",

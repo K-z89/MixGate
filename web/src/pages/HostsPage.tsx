@@ -12,7 +12,7 @@ import {
   Power,
   Trash,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { cn } from '../lib/utils';
@@ -225,7 +225,7 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['hosts'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const updateMutation = useMutation({
@@ -235,7 +235,7 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['hosts'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const toggleMutation = useMutation({
@@ -477,7 +477,7 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
       </div>
 
       {groupedByInbound.length === 0 ? (
-        <Card className="p-8 text-center text-xs text-inkMuted">{t.inbounds.noInbounds}</Card>
+        <Card className="p-8 text-center text-xs text-inkMuted">{inboundsQuery.isLoading || hostsQuery.isLoading ? t.loading : inboundsQuery.isError || hostsQuery.isError ? t.loadFailed : t.inbounds.noInbounds}</Card>
       ) : (
         <div className="space-y-4">
           {groupedByInbound.map(({ inbound, hosts: groupHosts }) => (

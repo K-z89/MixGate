@@ -403,6 +403,7 @@ func TestOpenAPISpecDocumentsAllCoreRoutes(t *testing.T) {
 		"/api/dashboard/info",
 		"/api/system/releases",
 		"/api/system/panel-version",
+		"/api/system/panel-version/status",
 		"/api/settings/restart-panel",
 		"/api/nodes",
 		"/api/nodes/{id}/update",

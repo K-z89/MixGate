@@ -14,7 +14,7 @@ import {
   Sparkle,
   Trash,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { useI18n } from '../i18n/I18nContext';
 import { cn } from '../lib/utils';
 import type { Admin, Outbound, OutboundProtocol } from '../types';
@@ -614,7 +614,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
       setFormError('');
     },
     onError: (err) => {
-      setFormError(err instanceof Error ? err.message : t.operationFailed);
+      setFormError(localizedErrorMessage(err, t.operationFailed));
     },
   });
 
@@ -640,7 +640,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
       setFormError('');
     },
     onError: (err) => {
-      setFormError(err instanceof ApiError ? err.message : t.operationFailed);
+      setFormError(localizedErrorMessage(err, t.operationFailed));
       setImportNotice('');
     },
   });
@@ -659,7 +659,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
       setFormError('');
     },
     onError: (err) => {
-      setFormError(err instanceof ApiError ? err.message : t.operationFailed);
+      setFormError(localizedErrorMessage(err, t.operationFailed));
       setImportNotice('');
     },
   });
@@ -687,7 +687,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
         ...prev,
         [ob.id]: {
           ok: false,
-          text: err instanceof ApiError ? err.message : t.outbounds.unreachable,
+          text: localizedErrorMessage(err, t.outbounds.unreachable),
         },
       }));
     } finally {

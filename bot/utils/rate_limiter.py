@@ -47,6 +47,10 @@ class ActionRateLimiter:
         if len(self._last_action) > self.max_entries:
             cutoff = now - 300.0
             self._last_action = {k: v for k, v in self._last_action.items() if v > cutoff}
+            if len(self._last_action) > self.max_entries:
+                overflow = len(self._last_action) - self.max_entries
+                for stale_key in sorted(self._last_action, key=self._last_action.get)[:overflow]:
+                    self._last_action.pop(stale_key, None)
 
         return False
 

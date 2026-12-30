@@ -112,7 +112,11 @@ func (s *Server) handleListClientGroups(w http.ResponseWriter, r *http.Request) 
 	if groups == nil {
 		groups = []models.ClientGroup{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
+	page, ok := paginateList(w, r, groups)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"groups": page})
 }
 
 func (s *Server) handleCreateClientGroup(w http.ResponseWriter, r *http.Request) {

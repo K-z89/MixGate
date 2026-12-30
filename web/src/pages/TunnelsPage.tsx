@@ -23,7 +23,7 @@ import {
   Warning,
   X,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { cn, formatBytes } from '../lib/utils';
@@ -291,7 +291,7 @@ export function TunnelsPage() {
       setEnrollData(res);
       setEnrollErr('');
     },
-    onError: (err) => setEnrollErr(err instanceof ApiError ? err.message : t.operationFailed),
+    onError: (err) => setEnrollErr(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const saveTunnelMutation = useMutation({
@@ -414,7 +414,7 @@ export function TunnelsPage() {
         text: syncPending ? t.tunnels.tunnelSavedSyncPending : t.tunnels.tunnelSavedSynced,
       });
     },
-    onError: (err) => setTunError(err instanceof Error ? err.message : t.operationFailed),
+    onError: (err) => setTunError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const toggleTunnelMutation = useMutation({
@@ -449,7 +449,7 @@ export function TunnelsPage() {
       queryClient.invalidateQueries({ queryKey: ['nodes'] });
       setFeedback({ type: 'ok', text: t.tunnels.relayUpdateSent });
     },
-    onError: (err) => setFeedback({ type: 'err', text: err instanceof ApiError ? err.message : t.operationFailed }),
+    onError: (err) => setFeedback({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) }),
   });
 
   const restartRelayMutation = useMutation({
@@ -458,7 +458,7 @@ export function TunnelsPage() {
       setFeedback({ type: 'ok', text: t.tunnels.relayRestartSent });
       queryClient.invalidateQueries({ queryKey: ['nodes'] });
     },
-    onError: (err) => setFeedback({ type: 'err', text: err instanceof ApiError ? err.message : t.operationFailed }),
+    onError: (err) => setFeedback({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) }),
   });
 
   const openCreateTunnel = () => {
@@ -592,7 +592,7 @@ export function TunnelsPage() {
           latency_ms: 0,
           jitter_ms: 0,
           packet_loss: 100,
-          error: err instanceof ApiError ? err.message : t.operationFailed,
+          error: localizedErrorMessage(err, t.operationFailed),
         },
       }));
     } finally {
@@ -618,7 +618,7 @@ export function TunnelsPage() {
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : `Failed to install ${eng}`,
+        text: localizedErrorMessage(err, `Failed to install ${eng}`),
       });
     } finally {
       setInstallingKey('');
@@ -800,7 +800,7 @@ export function TunnelsPage() {
                 <Network size={22} />
               </div>
               <div className="text-sm font-semibold text-ink">
-                {t.tunnels.noTunnelsTitle}
+                {tunnelsQuery.isLoading ? t.loading : tunnelsQuery.isError ? t.loadFailed : t.tunnels.noTunnelsTitle}
               </div>
               <p className="mx-auto mt-1 max-w-md text-xs text-inkMuted">
                 {t.tunnels.noTunnelsDesc}
@@ -1066,7 +1066,7 @@ export function TunnelsPage() {
                 <Broadcast size={22} />
               </div>
               <div className="text-sm font-semibold text-ink">
-                {t.tunnels.noRelaysTitle}
+                {nodesQuery.isLoading ? t.loading : nodesQuery.isError ? t.loadFailed : t.tunnels.noRelaysTitle}
               </div>
               <p className="mx-auto mt-1 max-w-md text-xs text-inkMuted">
                 {t.tunnels.noRelaysDesc}

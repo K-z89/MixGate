@@ -1348,7 +1348,12 @@ async def run_ai_purchase_advisor_turn(
     ]])
     try:
         parsed = None
-        if gemini_client:
+        try:
+            ai_attempt_count = int(advisor.get('ai_attempt_count', 0))
+        except (TypeError, ValueError):
+            ai_attempt_count = 0
+        if gemini_client and ai_attempt_count < 3:
+            advisor['ai_attempt_count'] = ai_attempt_count + 1
             system_instruction, prompt = build_ai_purchase_advisor_request(
                 user_id, lang, advisor
             )

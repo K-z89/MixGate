@@ -725,6 +725,10 @@ func (s *Server) handleFedUpdateInbound(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := s.store.UpdateInbound(r.Context(), existing); err != nil {
+		if errors.Is(err, database.ErrL2TPNodeConflict) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to update inbound")
 		return
 	}
@@ -771,6 +775,10 @@ func (s *Server) handleFedToggleInbound(w http.ResponseWriter, r *http.Request) 
 	}
 	existing.Enabled = !existing.Enabled
 	if err := s.store.UpdateInbound(r.Context(), existing); err != nil {
+		if errors.Is(err, database.ErrL2TPNodeConflict) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to toggle inbound")
 		return
 	}

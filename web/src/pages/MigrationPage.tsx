@@ -13,7 +13,7 @@ import {
   UploadSimple,
   Warning,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { useI18n } from '../i18n/I18nContext';
 import { cn, formatBytes } from '../lib/utils';
 import type {
@@ -88,6 +88,7 @@ export function MigrationPage() {
 
   const handleRunPreview = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setErrorMsg('');
     setBusy(true);
     try {
@@ -123,14 +124,14 @@ export function MigrationPage() {
       }
       setStep(2);
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : t.operationFailed);
+      setErrorMsg(localizedErrorMessage(err, t.operationFailed));
     } finally {
       setBusy(false);
     }
   };
 
   const handleExecute = async () => {
-    if (!preview) return;
+    if (!preview || busy) return;
     setErrorMsg('');
     setBusy(true);
     try {
@@ -150,7 +151,7 @@ export function MigrationPage() {
       queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : t.operationFailed);
+      setErrorMsg(localizedErrorMessage(err, t.operationFailed));
     } finally {
       setBusy(false);
     }

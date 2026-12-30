@@ -179,6 +179,24 @@ func (s *Store) BumpAdminTokenVersion(ctx context.Context, id int64) error {
 	return nil
 }
 
+func (s *Store) SetAdminTokenVersion(ctx context.Context, id int64, version int64) error {
+	if version <= 0 {
+		return fmt.Errorf("token version must be positive")
+	}
+	res, err := s.exec(ctx, "UPDATE admins SET token_version = ? WHERE id = ?", version, id)
+	if err != nil {
+		return fmt.Errorf("set admin token version: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) UpdateAdminTOTP(ctx context.Context, id int64, secretEnc string, enabled bool) error {
 	res, err := s.exec(ctx, "UPDATE admins SET totp_secret_enc = ?, totp_enabled = ? WHERE id = ?",
 		secretEnc, boolToInt(enabled), id)
