@@ -177,7 +177,7 @@ func (r *directRunner) startUDPForwarderFor(fwd agenthub.SyncTunnelForward) erro
 	if err != nil {
 		return err
 	}
-	targetAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(r.cfg.PeerHost, fmt.Sprintf("%d", fwd.TargetPort)))
+	targetAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(peerHostOrRaw(r.cfg.PeerHost), fmt.Sprintf("%d", fwd.TargetPort)))
 	if err != nil {
 		return err
 	}
@@ -240,6 +240,12 @@ func (r *directRunner) startUDPForwarderFor(fwd agenthub.SyncTunnelForward) erro
 			sessMu.RUnlock()
 
 			if !ok {
+				sessMu.RLock()
+				sessionCount := len(sessions)
+				sessMu.RUnlock()
+				if sessionCount >= maxUDPSessions {
+					continue
+				}
 				remoteConn, dialErr := net.DialUDP("udp", nil, targetAddr)
 				if dialErr != nil {
 					r.stats.setError("dial target: " + dialErr.Error())
@@ -288,7 +294,7 @@ func (r *directRunner) startTCPForwarderFor(fwd agenthub.SyncTunnelForward) erro
 		return fmt.Errorf("direct tcp listen :%d: %w", fwd.ListenPort, err)
 	}
 	r.addCloser(ln)
-	target := net.JoinHostPort(r.cfg.PeerHost, fmt.Sprintf("%d", fwd.TargetPort))
+	target := net.JoinHostPort(peerHostOrRaw(r.cfg.PeerHost), fmt.Sprintf("%d", fwd.TargetPort))
 
 	r.wg.Add(1)
 	go func() {
@@ -297,6 +303,9 @@ func (r *directRunner) startTCPForwarderFor(fwd agenthub.SyncTunnelForward) erro
 			clientConn, err := ln.Accept()
 			if err != nil {
 				if r.ctx.Err() != nil {
+					return
+				}
+				if !sleepCtx(r.ctx, 100*time.Millisecond) {
 					return
 				}
 				continue
@@ -321,35 +330,7 @@ func (r *directRunner) startTCPForwarderFor(fwd agenthub.SyncTunnelForward) erro
 					}
 				}
 				r.stats.setError("")
-				done := make(chan struct{}, 2)
-				go func() {
-					n, _ := io.Copy(remote, c)
-					if n > 0 {
-						r.stats.rxBytes.Add(n)
-						r.stats.setError("")
-					}
-					if cw, ok := remote.(interface{ CloseWrite() error }); ok {
-						_ = cw.CloseWrite()
-					}
-					done <- struct{}{}
-				}()
-				go func() {
-					n, _ := io.Copy(c, remote)
-					if n > 0 {
-						r.stats.txBytes.Add(n)
-					}
-					if cw, ok := c.(interface{ CloseWrite() error }); ok {
-						_ = cw.CloseWrite()
-					}
-					done <- struct{}{}
-				}()
-				select {
-				case <-done:
-				case <-r.ctx.Done():
-				}
-				_ = c.Close()
-				_ = remote.Close()
-				<-done
+				bridgeTCPWithStats(r.ctx, c, remote, r.stats)
 			}(clientConn)
 		}
 	}()
@@ -361,7 +342,7 @@ func (r *directRunner) Probe(ctx context.Context, count int, timeout time.Durati
 		count = 4
 	}
 	if r.cfg.TransportPort <= 0 || r.carryTCP {
-		target := net.JoinHostPort(r.cfg.PeerHost, fmt.Sprintf("%d", r.cfg.TargetPort))
+		target := net.JoinHostPort(peerHostOrRaw(r.cfg.PeerHost), fmt.Sprintf("%d", r.cfg.TargetPort))
 		samples := make([]float64, 0, count)
 		for i := 0; i < count; i++ {
 			start := time.Now()
@@ -382,7 +363,7 @@ func (r *directRunner) Probe(ctx context.Context, count int, timeout time.Durati
 		}
 	}
 
-	targetAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(r.cfg.PeerHost, fmt.Sprintf("%d", r.cfg.TransportPort)))
+	targetAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(peerHostOrRaw(r.cfg.PeerHost), fmt.Sprintf("%d", r.cfg.TransportPort)))
 	if err != nil {
 		return 0, 0, 100, err
 	}
@@ -434,7 +415,7 @@ func (r *directRunner) TestLink(ctx context.Context, timeout time.Duration) Link
 	errMsg := ""
 	if r.carryTCP {
 		for _, fwd := range r.cfg.EffectiveForwards() {
-			target := net.JoinHostPort(r.cfg.PeerHost, fmt.Sprintf("%d", fwd.TargetPort))
+			target := net.JoinHostPort(peerHostOrRaw(r.cfg.PeerHost), fmt.Sprintf("%d", fwd.TargetPort))
 			c, dErr := net.DialTimeout("tcp", target, timeout)
 			if dErr != nil {
 				targetOpen = false

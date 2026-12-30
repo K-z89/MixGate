@@ -176,6 +176,7 @@ type Agent struct {
 	wgMgr          *wg.Manager
 	xrayMgr        *xray.Manager
 	torMgr         *tor.Manager
+	torMgrMu       sync.Mutex
 	testSem        chan struct{}
 	mtMgr          *mtproto.Manager
 	classicMgr     *classicvpn.Manager
@@ -535,7 +536,19 @@ func (a *Agent) reconcileEngines(state agenthub.SyncStatePayload) error {
 		return a.reconcileStateFn(state)
 	}
 	var errs []string
-	if err := a.torManager().Reconcile(state.Outbounds); err != nil {
+	priority := make(map[int64]bool)
+	for _, rule := range state.RoutingRules {
+		if !rule.Enabled {
+			continue
+		}
+		if rule.OutboundID != nil {
+			priority[*rule.OutboundID] = true
+		}
+		if rule.WARPOutboundID != nil {
+			priority[*rule.WARPOutboundID] = true
+		}
+	}
+	if err := a.torManager().ReconcilePrioritized(state.Outbounds, priority); err != nil {
 		errs = append(errs, "tor: "+err.Error())
 	}
 	if err := a.wgMgr.Reconcile(state.Inbounds); err != nil {
@@ -568,10 +581,12 @@ func (a *Agent) reconcileEngines(state agenthub.SyncStatePayload) error {
 }
 
 func (a *Agent) torManager() *tor.Manager {
-	if a.torMgr != nil {
-		return a.torMgr
+	a.torMgrMu.Lock()
+	defer a.torMgrMu.Unlock()
+	if a.torMgr == nil {
+		a.torMgr = tor.NewManager(a.dataDir)
 	}
-	return tor.NewManager(a.dataDir)
+	return a.torMgr
 }
 
 func (a *Agent) handleTestOutbound(ctx context.Context, req agenthub.TestOutboundRequestPayload) agenthub.TestOutboundResponsePayload {
@@ -1407,6 +1422,10 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 			TorRunning:     torSt.Running,
 			TorSocksPort:   torSt.SocksPort,
 			TorError:       torSt.Error,
+			TorInstances:   torSt.Instances,
+			TorDesired:     torSt.Desired,
+			TorQueued:      torSt.Queued,
+			TorCapacity:    torSt.Capacity,
 			ActiveInbounds: activeInbounds,
 			UptimeSec:      snap.UptimeSec,
 			OSUptimeSec:    snap.UptimeSec,

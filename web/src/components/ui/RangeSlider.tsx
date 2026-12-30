@@ -25,9 +25,12 @@ export function RangeSlider({
   onChange,
 }: RangeSliderProps) {
   const trackRef = useRef<HTMLDivElement>(null);
-  const span = Math.max(max - min, 1);
-  const clamped = Math.min(max, Math.max(min, value));
-  const pct = ((clamped - min) / span) * 100;
+  const safeMin = Number.isFinite(min) ? min : 0;
+  const safeMax = Number.isFinite(max) && max > safeMin ? max : safeMin + 1;
+  const safeStep = Number.isFinite(step) && step > 0 ? step : 1;
+  const span = Math.max(safeMax - safeMin, 1);
+  const clamped = Math.min(safeMax, Math.max(safeMin, Number.isFinite(value) ? value : safeMin));
+  const pct = ((clamped - safeMin) / span) * 100;
 
   const updateFromClientX = (clientX: number) => {
     if (disabled || !trackRef.current) return;
@@ -38,24 +41,27 @@ export function RangeSlider({
       ? (rect.right - clientX) / rect.width
       : (clientX - rect.left) / rect.width;
     const ratio = Math.min(1, Math.max(0, rawRatio));
-    const stepped = Math.round((min + ratio * span) / step) * step;
-    onChange(Math.min(max, Math.max(min, Number(stepped.toFixed(6)))));
+    const stepped = Math.round((safeMin + ratio * span) / safeStep) * safeStep;
+    onChange(Math.min(safeMax, Math.max(safeMin, Number(stepped.toFixed(6)))));
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (disabled) return;
-    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+    const isRtl = trackRef.current ? getComputedStyle(trackRef.current).direction === 'rtl' : false;
+    const increaseKey = isRtl ? 'ArrowLeft' : 'ArrowRight';
+    const decreaseKey = isRtl ? 'ArrowRight' : 'ArrowLeft';
+    if (e.key === increaseKey || e.key === 'ArrowUp') {
       e.preventDefault();
-      onChange(Math.min(max, clamped + step));
-    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      onChange(Math.min(safeMax, clamped + safeStep));
+    } else if (e.key === decreaseKey || e.key === 'ArrowDown') {
       e.preventDefault();
-      onChange(Math.max(min, clamped - step));
+      onChange(Math.max(safeMin, clamped - safeStep));
     } else if (e.key === 'Home') {
       e.preventDefault();
-      onChange(min);
+      onChange(safeMin);
     } else if (e.key === 'End') {
       e.preventDefault();
-      onChange(max);
+      onChange(safeMax);
     }
   };
 
@@ -71,8 +77,8 @@ export function RangeSlider({
         ref={trackRef}
         role="slider"
         tabIndex={disabled ? -1 : 0}
-        aria-valuemin={min}
-        aria-valuemax={max}
+        aria-valuemin={safeMin}
+        aria-valuemax={safeMax}
         aria-valuenow={clamped}
         aria-disabled={disabled}
         onKeyDown={handleKeyDown}

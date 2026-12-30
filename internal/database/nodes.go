@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"crypto/subtle"
+	"math"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -190,6 +191,14 @@ func (s *Store) UpdateNodeTelemetryFull(
 	errs []string,
 ) error {
 	now := time.Now().UTC().Format(time.RFC3339)
+	cpu = clampPercent(cpu)
+	ram = clampPercent(ram)
+	disk = clampPercent(disk)
+	rxRate = clampCounter(rxRate)
+	txRate = clampCounter(txRate)
+	if activeClients < 0 {
+		activeClients = 0
+	}
 	engBytes, _ := json.Marshal(engineStatus)
 	if len(engBytes) == 0 {
 		engBytes = []byte("{}")
@@ -547,4 +556,14 @@ func (s *Store) ListTelemetrySnapshotsWindow(ctx context.Context, sinceUnix int6
 		}
 	}
 	return out, nil
+}
+
+func clampPercent(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
 }

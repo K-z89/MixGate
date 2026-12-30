@@ -271,10 +271,10 @@ func TestCollectStatsAttributesPerSecretNotFirstClient(t *testing.T) {
 	for _, stat := range stats {
 		byClient[stat.ClientID] = stat
 	}
-	if stat, ok := byClient[11]; !ok || stat.RxBytes != 100 || stat.TxBytes != 200 || stat.Identifier != "secret-a" {
+	if stat, ok := byClient[11]; !ok || stat.RxBytes != 100 || stat.TxBytes != 200 || stat.Identifier != secretIdentifier("secret-a") {
 		t.Fatalf("client 11 stat wrong: %+v", byClient[11])
 	}
-	if stat, ok := byClient[22]; !ok || stat.RxBytes != 300 || stat.TxBytes != 400 || stat.Identifier != "secret-b" {
+	if stat, ok := byClient[22]; !ok || stat.RxBytes != 300 || stat.TxBytes != 400 || stat.Identifier != secretIdentifier("secret-b") {
 		t.Fatalf("client 22 stat wrong: %+v", byClient[22])
 	}
 	if _, ok := byClient[33]; ok {
@@ -382,7 +382,7 @@ func TestMTProtoDemuxPerSecretAccountingAndReplayFronting(t *testing.T) {
 				total.Identifier = stat.Identifier
 			}
 			totals[stat.ClientID] = total
-			if stat.ClientID == 22 && stat.Identifier == secretB {
+			if stat.ClientID == 22 && stat.Identifier == secretIdentifier(secretB) {
 				identifierSeen = true
 			}
 		}

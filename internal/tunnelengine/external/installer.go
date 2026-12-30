@@ -626,12 +626,16 @@ func InstallEngine(ctx context.Context, enginesDir, engine, targetVer string, op
 	}
 	if client == nil {
 		client = selfupdate.NewStreamingHTTPClient(nil)
-		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+	}
+	if client.CheckRedirect == nil {
+		clone := *client
+		clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("too many redirects")
 			}
 			return ValidateTrustedURL(req.URL.String(), allowTest)
 		}
+		client = &clone
 	}
 
 	var dlRes *selfupdate.DownloadResult
@@ -837,7 +841,7 @@ func writeAtomicExecutable(r io.Reader, dstPath string) error {
 	}
 	tmpPath := out.Name()
 	defer os.Remove(tmpPath)
-	written, err := io.Copy(out, io.LimitReader(r, 128<<20))
+	written, err := io.Copy(out, io.LimitReader(r, (128<<20)+1))
 	if err != nil {
 		_ = out.Close()
 		return err
@@ -845,6 +849,19 @@ func writeAtomicExecutable(r io.Reader, dstPath string) error {
 	if written == 0 {
 		_ = out.Close()
 		return fmt.Errorf("extracted binary %q is empty", filepath.Base(dstPath))
+	}
+	if written > 128<<20 {
+		_ = out.Close()
+		return fmt.Errorf("extracted binary %q exceeds size limit", filepath.Base(dstPath))
+	}
+	if _, err := out.Seek(0, io.SeekStart); err != nil {
+		_ = out.Close()
+		return err
+	}
+	var magic [4]byte
+	if _, err := io.ReadFull(out, magic[:]); err != nil || magic[0] != 0x7f || magic[1] != 'E' || magic[2] != 'L' || magic[3] != 'F' {
+		_ = out.Close()
+		return fmt.Errorf("extracted binary %q is not a Linux ELF executable", filepath.Base(dstPath))
 	}
 	if err := out.Chmod(0o755); err != nil {
 		_ = out.Close()

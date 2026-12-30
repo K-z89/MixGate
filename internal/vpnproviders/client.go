@@ -246,6 +246,72 @@ func flexibleBool(raw json.RawMessage) bool {
 	return false
 }
 
+func validCatalogHostname(host string) bool {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" || len(trimmed) > 253 || strings.ContainsAny(trimmed, " \t\r\n/\\@?#") {
+		return false
+	}
+	if ip := net.ParseIP(trimmed); ip != nil {
+		return true
+	}
+	if h, p, err := net.SplitHostPort(trimmed); err == nil {
+		port, convErr := strconv.Atoi(p)
+		if convErr != nil || port < 1 || port > 65535 {
+			return false
+		}
+		trimmed = h
+	}
+	for _, label := range strings.Split(trimmed, ".") {
+		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func sanitizeCatalogServers(servers []CatalogServer) []CatalogServer {
+	if len(servers) > 10000 {
+		servers = servers[:10000]
+	}
+	seen := make(map[string]bool, len(servers))
+	out := make([]CatalogServer, 0, len(servers))
+	for _, server := range servers {
+		server.Hostname = strings.TrimSpace(server.Hostname)
+		server.PublicKey = strings.TrimSpace(server.PublicKey)
+		server.CountryCode = strings.ToUpper(strings.TrimSpace(server.CountryCode))
+		if len(server.CountryCode) != 2 {
+			server.CountryCode = ""
+		}
+		if len(server.CountryName) > 128 {
+			server.CountryName = server.CountryName[:128]
+		}
+		if len(server.City) > 128 {
+			server.City = server.City[:128]
+		}
+		if server.Load < 0 {
+			server.Load = 0
+		}
+		if server.Load > 100 {
+			server.Load = 100
+		}
+		if !validCatalogHostname(server.Hostname) || ValidateWireGuardKey(server.PublicKey) != nil {
+			continue
+		}
+		key := server.Provider + "\x00" + strings.ToLower(server.Hostname) + "\x00" + server.PublicKey
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, server)
+	}
+	return out
+}
+
 func endpointWithPort(host string, defaultPort int) string {
 	host = strings.TrimSpace(host)
 	if host == "" {
@@ -391,7 +457,7 @@ func (c *Client) fetchNordCatalog(ctx context.Context) ([]CatalogServer, error) 
 	if err := c.getJSON(ctx, c.nordBaseURL+"/v1/servers?"+query.Encode(), nil, &payload); err != nil {
 		return nil, err
 	}
-	servers := parseNordCatalog(payload)
+	servers := sanitizeCatalogServers(parseNordCatalog(payload))
 	if len(servers) == 0 {
 		return nil, errors.New("nordvpn catalog contained no wireguard servers")
 	}
@@ -475,7 +541,7 @@ func (c *Client) fetchSurfsharkCatalog(ctx context.Context) ([]CatalogServer, er
 	if err := c.getJSON(ctx, c.surfsharkBaseURL+"/v4/server/clusters/generic", nil, &payload); err != nil {
 		return nil, err
 	}
-	servers := parseSurfsharkCatalog(payload)
+	servers := sanitizeCatalogServers(parseSurfsharkCatalog(payload))
 	if len(servers) == 0 {
 		return nil, errors.New("surfshark catalog contained no wireguard servers")
 	}
@@ -533,7 +599,7 @@ func (c *Client) fetchMullvadCatalog(ctx context.Context) ([]CatalogServer, erro
 	if err := c.getJSON(ctx, c.mullvadBaseURL+"/www/relays/wireguard/", nil, &payload); err != nil {
 		return nil, err
 	}
-	servers := parseMullvadCatalog(payload)
+	servers := sanitizeCatalogServers(parseMullvadCatalog(payload))
 	if len(servers) == 0 {
 		return nil, errors.New("mullvad catalog contained no wireguard relays")
 	}
@@ -541,7 +607,7 @@ func (c *Client) fetchMullvadCatalog(ctx context.Context) ([]CatalogServer, erro
 }
 
 func (c *Client) MullvadRegister(ctx context.Context, accountNumber string) (privateKey string, localAddresses []string, err error) {
-	accountNumber = strings.TrimSpace(accountNumber)
+	accountNumber = normalizeMullvadAccountNumber(accountNumber)
 	if accountNumber == "" {
 		return "", nil, errors.New("mullvad account number is required")
 	}
@@ -585,16 +651,42 @@ func ParseMullvadAssignedAddresses(body string) []string {
 	return IPv4SafeAddresses(addresses)
 }
 
+func normalizeMullvadAccountNumber(secret string) string {
+	return strings.NewReplacer(" ", "", "-", "").Replace(strings.TrimSpace(secret))
+}
+
 func ValidateSecretFormat(provider, secret string) error {
 	secret = strings.TrimSpace(secret)
 	if secret == "" {
 		return errors.New("provider secret is required")
 	}
+	if len(secret) > 4096 {
+		return errors.New("provider secret is too long")
+	}
+	for _, r := range secret {
+		if r == 127 || (r < 33 && NormalizeProviderID(provider) != "mullvad") {
+			return errors.New("provider secret contains invalid characters")
+		}
+	}
 	switch NormalizeProviderID(provider) {
 	case "nordvpn":
 		return nil
-	case "surfshark", "mullvad":
-		return ValidateSecretFormat(provider, secret)
+	case "surfshark":
+		if err := ValidateWireGuardKey(secret); err != nil {
+			return fmt.Errorf("surfshark secret must be a wireguard private key: %w", err)
+		}
+		return nil
+	case "mullvad":
+		account := normalizeMullvadAccountNumber(secret)
+		if len(account) < 12 || len(account) > 20 {
+			return errors.New("mullvad account number must contain 12 to 20 digits")
+		}
+		for _, r := range account {
+			if r < '0' || r > '9' {
+				return errors.New("mullvad account number must contain only digits")
+			}
+		}
+		return nil
 	default:
 		return fmt.Errorf("provider %q does not support live credentials", provider)
 	}
@@ -605,12 +697,15 @@ func (c *Client) ValidateSecret(ctx context.Context, provider, secret string) er
 	if secret == "" {
 		return errors.New("provider secret is required")
 	}
+	if err := ValidateSecretFormat(provider, secret); err != nil {
+		return err
+	}
 	switch NormalizeProviderID(provider) {
 	case "nordvpn":
 		_, err := c.NordPrivateKey(ctx, secret)
 		return err
 	case "surfshark", "mullvad":
-		return ValidateSecretFormat(provider, secret)
+		return nil
 	default:
 		return fmt.Errorf("provider %q does not support live credentials", provider)
 	}
@@ -620,6 +715,9 @@ func (c *Client) ResolveCredentials(ctx context.Context, provider, secret string
 	secret = strings.TrimSpace(secret)
 	if secret == "" {
 		return "", nil, errors.New("provider secret is required")
+	}
+	if err := ValidateSecretFormat(provider, secret); err != nil {
+		return "", nil, err
 	}
 	switch NormalizeProviderID(provider) {
 	case "nordvpn":

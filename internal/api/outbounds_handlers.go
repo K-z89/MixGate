@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/crypto/curve25519"
 
 	"mixgate/internal/agenthub"
@@ -26,6 +27,7 @@ import (
 	"mixgate/internal/netprobe"
 	"mixgate/internal/netsec"
 	"mixgate/internal/torexit"
+	"mixgate/internal/vpnproviders"
 )
 
 const (
@@ -39,6 +41,65 @@ type outboundMetadata struct {
 	CountryName string `json:"countryName,omitempty"`
 	City        string `json:"city,omitempty"`
 	Source      string `json:"source,omitempty"`
+}
+
+func validateOutboundTag(tag string) error {
+	if tag == "" || len(tag) > 128 {
+		return errors.New("tag must be 1 to 128 characters")
+	}
+	for _, r := range tag {
+		if r < 33 || r == 127 {
+			return errors.New("tag must not contain whitespace or control characters")
+		}
+	}
+	return nil
+}
+
+func validateOutboundTextField(name string, value string, max int) error {
+	if len(value) > max {
+		return fmt.Errorf("%s is too long", name)
+	}
+	for _, r := range value {
+		if r < 32 || r == 127 {
+			return fmt.Errorf("%s contains invalid characters", name)
+		}
+	}
+	return nil
+}
+
+func validateOutboundALPN(values []string) error {
+	if len(values) > 16 {
+		return errors.New("alpn must contain at most 16 values")
+	}
+	for _, value := range values {
+		if value == "" || len(value) > 32 || strings.ContainsAny(value, " \t\r\n,") {
+			return errors.New("alpn values must be 1 to 32 characters without spaces or commas")
+		}
+	}
+	return nil
+}
+
+func (m *outboundMetadata) validate() error {
+	m.normalize()
+	for _, field := range []struct {
+		name  string
+		value string
+		max   int
+	}{
+		{"provider", m.Provider, 64},
+		{"countryCode", m.CountryCode, 2},
+		{"countryName", m.CountryName, 128},
+		{"city", m.City, 128},
+		{"source", m.Source, 64},
+	} {
+		if err := validateOutboundTextField(field.name, field.value, field.max); err != nil {
+			return err
+		}
+	}
+	if m.CountryCode != "" && len(m.CountryCode) != 2 {
+		return errors.New("countryCode must be a 2-letter code")
+	}
+	return nil
 }
 
 func (m *outboundMetadata) normalize() {
@@ -220,11 +281,18 @@ func (s *Server) handleListOutbounds(w http.ResponseWriter, r *http.Request) {
 
 	var nodeID int64
 	if raw := strings.TrimSpace(r.URL.Query().Get("node_id")); raw != "" {
-		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
-			nodeID = parsed
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed <= 0 {
+			writeError(w, http.StatusBadRequest, "node_id must be a positive integer")
+			return
 		}
+		nodeID = parsed
 	}
 	protocol := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("protocol")))
+	if len(protocol) > 32 {
+		writeError(w, http.StatusBadRequest, "protocol is too long")
+		return
+	}
 
 	list, err := s.store.ListOutbounds(r.Context(), nodeID, protocol)
 	if err != nil {
@@ -257,6 +325,14 @@ func (s *Server) handleCreateOutbound(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "node_id and tag are required")
 		return
 	}
+	if err := validateOutboundTag(tag); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(req.SettingsJSON) > 262144 {
+		writeError(w, http.StatusBadRequest, "settings is too large")
+		return
+	}
 
 	node, err := s.store.GetNodeByID(r.Context(), nodeID)
 	if err != nil {
@@ -280,6 +356,12 @@ func (s *Server) handleCreateOutbound(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if protocol == "tor" {
+		if err := s.validateTorOutboundPlacement(r.Context(), nodeID, 0, normalizedJSON); err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 	}
 
 	enabled := true
@@ -345,6 +427,14 @@ func (s *Server) handleUpdateOutbound(w http.ResponseWriter, r *http.Request) {
 	if tag == "" {
 		tag = existing.Tag
 	}
+	if err := validateOutboundTag(tag); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(req.SettingsJSON) > 262144 {
+		writeError(w, http.StatusBadRequest, "settings is too large")
+		return
+	}
 	protocol := strings.TrimSpace(strings.ToLower(req.Protocol))
 	if protocol == "" {
 		protocol = existing.Protocol
@@ -360,6 +450,12 @@ func (s *Server) handleUpdateOutbound(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if protocol == "tor" {
+		if err := s.validateTorOutboundPlacement(r.Context(), existing.NodeID, existing.ID, normalizedJSON); err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 	}
 
 	enabled := existing.Enabled
@@ -425,10 +521,66 @@ func (s *Server) handleDeleteOutbound(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
 }
 
+func (s *Server) validateTorOutboundPlacement(ctx context.Context, nodeID int64, selfID int64, settingsJSON string) error {
+	var cfg TorOutboundSettings
+	if err := json.Unmarshal([]byte(settingsJSON), &cfg); err != nil {
+		return errors.New("invalid tor outbound settings")
+	}
+	effectivePort := cfg.SocksPort
+	if effectivePort == 0 && selfID > 0 {
+		effectivePort = agenthub.TorSocksPort(selfID, 0)
+	}
+	outbounds, err := s.store.ListOutbounds(ctx, nodeID, "")
+	if err != nil {
+		return errors.New("failed to verify tor outbound placement")
+	}
+	for _, outbound := range outbounds {
+		if outbound.ID == selfID || !strings.EqualFold(outbound.Protocol, "tor") {
+			continue
+		}
+		var other TorOutboundSettings
+		_ = json.Unmarshal([]byte(outbound.SettingsJSON), &other)
+		if cfg.ExitCountry != "" && strings.EqualFold(other.ExitCountry, cfg.ExitCountry) {
+			return fmt.Errorf("a tor outbound for exit country %s already exists on this node", cfg.ExitCountry)
+		}
+		if effectivePort > 0 && agenthub.TorSocksPort(outbound.ID, other.SocksPort) == effectivePort {
+			return fmt.Errorf("tor socksPort %d is already in use on this node", effectivePort)
+		}
+	}
+	if effectivePort > 0 {
+		inbounds, err := s.store.ListInbounds(ctx, nodeID)
+		if err != nil {
+			return errors.New("failed to verify tor outbound placement")
+		}
+		for _, inbound := range inbounds {
+			if inbound.ListenPort == effectivePort {
+				return fmt.Errorf("tor socksPort %d conflicts with an inbound listen port on this node", effectivePort)
+			}
+		}
+		tunnels, err := s.store.ListTunnels(ctx, nodeID)
+		if err != nil {
+			return errors.New("failed to verify tor outbound placement")
+		}
+		for _, tunnel := range tunnels {
+			if tunnel.IranNodeID == nodeID && (tunnel.ListenPort == effectivePort || tunnel.TransportPort == effectivePort) {
+				return fmt.Errorf("tor socksPort %d conflicts with a tunnel port on this node", effectivePort)
+			}
+			if tunnel.ForeignNodeID == nodeID && tunnel.TransportPort == effectivePort {
+				return fmt.Errorf("tor socksPort %d conflicts with a tunnel port on this node", effectivePort)
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleParseOutboundURI(w http.ResponseWriter, r *http.Request) {
 	var req parseOutboundURIRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid parse request")
+		return
+	}
+	if len(req.Raw) > 262144 {
+		writeError(w, http.StatusBadRequest, "input is too large")
 		return
 	}
 	parsed, err := ParseOutboundURI(req.Raw)
@@ -441,8 +593,15 @@ func (s *Server) handleParseOutboundURI(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleRegisterWARP(w http.ResponseWriter, r *http.Request) {
 	var req warpRegisterRequest
-	if r.Body != nil {
-		_ = decodeJSON(r, &req)
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid WARP registration payload")
+			return
+		}
+	}
+	if strings.TrimSpace(req.LicenseKey) != "" {
+		writeError(w, http.StatusBadRequest, "licenseKey cannot be applied during WARP registration; register without it or import an existing WARP configuration")
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
@@ -497,7 +656,7 @@ func (s *Server) handleTestOutbound(w http.ResponseWriter, r *http.Request) {
 		if rpcErr == nil {
 			result = res
 		} else {
-			result = netprobe.OutboundProbeResult{Status: "error", Error: rpcErr.Error()}
+			result = netprobe.OutboundProbeResult{Status: "error", Error: "outbound test failed on the target node"}
 		}
 	} else {
 		result = netprobe.OutboundProbeResult{Status: "error", Error: "node offline: outbound test must run on the target node"}
@@ -557,7 +716,9 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return "", errors.New("invalid wireguard outbound settings")
 		}
-		cfg.normalize()
+		if err := cfg.validate(); err != nil {
+			return "", err
+		}
 		cfg.SecretKey = strings.TrimSpace(cfg.SecretKey)
 		cfg.PublicKey = strings.TrimSpace(cfg.PublicKey)
 		cfg.PresharedKey = strings.TrimSpace(cfg.PresharedKey)
@@ -565,6 +726,20 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		cfg.LocalAddresses = cleanStringList(cfg.LocalAddresses)
 		if cfg.SecretKey == "" || cfg.PublicKey == "" {
 			return "", errors.New("wireguard secretKey and publicKey are required")
+		}
+		if err := vpnproviders.ValidateWireGuardKey(cfg.SecretKey); err != nil {
+			return "", fmt.Errorf("wireguard secretKey: %w", err)
+		}
+		if err := vpnproviders.ValidateWireGuardKey(cfg.PublicKey); err != nil {
+			return "", fmt.Errorf("wireguard publicKey: %w", err)
+		}
+		if cfg.PresharedKey != "" {
+			if err := vpnproviders.ValidateWireGuardKey(cfg.PresharedKey); err != nil {
+				return "", fmt.Errorf("wireguard presharedKey: %w", err)
+			}
+		}
+		if len(cfg.LocalAddresses) > 16 {
+			return "", errors.New("wireguard localAddresses must contain at most 16 addresses")
 		}
 		if err := validateHostPort(cfg.Endpoint); err != nil {
 			return "", fmt.Errorf("wireguard endpoint: %w", err)
@@ -599,7 +774,9 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return "", errors.New("invalid warp outbound settings")
 		}
-		cfg.normalize()
+		if err := cfg.validate(); err != nil {
+			return "", err
+		}
 		cfg.SecretKey = strings.TrimSpace(cfg.SecretKey)
 		cfg.PublicKey = strings.TrimSpace(cfg.PublicKey)
 		if cfg.PublicKey == "" {
@@ -613,6 +790,18 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		cfg.LocalAddresses = cleanStringList(cfg.LocalAddresses)
 		if cfg.SecretKey == "" {
 			return "", errors.New("warp secretKey is required")
+		}
+		if err := vpnproviders.ValidateWireGuardKey(cfg.SecretKey); err != nil {
+			return "", fmt.Errorf("warp secretKey: %w", err)
+		}
+		if err := vpnproviders.ValidateWireGuardKey(cfg.PublicKey); err != nil {
+			return "", fmt.Errorf("warp publicKey: %w", err)
+		}
+		if len(cfg.LicenseKey) > 128 {
+			return "", errors.New("warp licenseKey is too long")
+		}
+		if len(cfg.LocalAddresses) > 16 {
+			return "", errors.New("warp localAddresses must contain at most 16 addresses")
 		}
 		if err := validateHostPort(cfg.Endpoint); err != nil {
 			return "", fmt.Errorf("warp endpoint: %w", err)
@@ -670,14 +859,22 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		default:
 			return "", errors.New("vless security must be none, tls, or reality")
 		}
-		if cfg.Address == "" {
-			return "", errors.New("vless address is required")
+		if err := validateOutboundAddress(protocol, cfg.Address); err != nil {
+			return "", err
 		}
 		if cfg.Port < 1 || cfg.Port > 65535 {
 			return "", errors.New("vless port must be between 1 and 65535")
 		}
-		if cfg.UUID == "" {
-			return "", errors.New("vless uuid is required")
+		if _, err := uuid.Parse(cfg.UUID); err != nil {
+			return "", errors.New("vless uuid must be a valid UUID")
+		}
+		switch cfg.Flow {
+		case "", "xtls-rprx-vision", "xtls-rprx-vision-udp443":
+		default:
+			return "", errors.New("vless flow is not supported")
+		}
+		if cfg.Encryption != "none" {
+			return "", errors.New("vless encryption must be none")
 		}
 		if cfg.Security == "reality" && strings.TrimSpace(cfg.PublicKey) == "" {
 			return "", errors.New("vless reality publicKey is required")
@@ -692,6 +889,32 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		cfg.PublicKey = strings.TrimSpace(cfg.PublicKey)
 		cfg.ShortID = strings.TrimSpace(cfg.ShortID)
 		cfg.SpiderX = strings.TrimSpace(cfg.SpiderX)
+		for _, field := range []struct {
+			name  string
+			value string
+			max   int
+		}{{"path", cfg.Path, 2048}, {"host", cfg.Host, 253}, {"serviceName", cfg.ServiceName, 256}, {"mode", cfg.Mode, 64}, {"sni", cfg.SNI, 253}, {"fingerprint", cfg.Fingerprint, 64}, {"publicKey", cfg.PublicKey, 128}, {"shortId", cfg.ShortID, 16}, {"spiderX", cfg.SpiderX, 2048}} {
+			if err := validateOutboundTextField(field.name, field.value, field.max); err != nil {
+				return "", err
+			}
+		}
+		if err := validateOutboundALPN(cfg.ALPN); err != nil {
+			return "", err
+		}
+		if cfg.Security == "reality" {
+			decoded, err := base64.RawURLEncoding.DecodeString(cfg.PublicKey)
+			if err != nil || len(decoded) != 32 {
+				return "", errors.New("vless reality publicKey must be a base64url 32-byte key")
+			}
+			if len(cfg.ShortID)%2 != 0 {
+				return "", errors.New("vless reality shortId must be even-length hex")
+			}
+			for _, r := range cfg.ShortID {
+				if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+					return "", errors.New("vless reality shortId must be hex")
+				}
+			}
+		}
 		b, err := json.Marshal(cfg)
 		return string(b), err
 
@@ -702,14 +925,14 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		}
 		cfg.Address = strings.TrimSpace(cfg.Address)
 		cfg.UUID = strings.TrimSpace(cfg.UUID)
-		if cfg.Address == "" {
-			return "", errors.New("vmess address is required")
+		if err := validateOutboundAddress(protocol, cfg.Address); err != nil {
+			return "", err
 		}
 		if cfg.Port < 1 || cfg.Port > 65535 {
 			return "", errors.New("vmess port must be between 1 and 65535")
 		}
-		if cfg.UUID == "" {
-			return "", errors.New("vmess uuid is required")
+		if _, err := uuid.Parse(cfg.UUID); err != nil {
+			return "", errors.New("vmess uuid must be a valid UUID")
 		}
 		if cfg.AlterID < 0 || cfg.AlterID > 65535 {
 			return "", errors.New("vmess alterId must be between 0 and 65535")
@@ -738,6 +961,18 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		cfg.SNI = strings.TrimSpace(cfg.SNI)
 		cfg.ALPN = cleanStringList(cfg.ALPN)
 		cfg.Fingerprint = strings.TrimSpace(cfg.Fingerprint)
+		for _, field := range []struct {
+			name  string
+			value string
+			max   int
+		}{{"path", cfg.Path, 2048}, {"host", cfg.Host, 253}, {"serviceName", cfg.ServiceName, 256}, {"sni", cfg.SNI, 253}, {"fingerprint", cfg.Fingerprint, 64}} {
+			if err := validateOutboundTextField(field.name, field.value, field.max); err != nil {
+				return "", err
+			}
+		}
+		if err := validateOutboundALPN(cfg.ALPN); err != nil {
+			return "", err
+		}
 		b, err := json.Marshal(cfg)
 		return string(b), err
 
@@ -766,7 +1001,9 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			return "", errors.New("invalid blackhole outbound settings")
 		}
-		cfg.normalize()
+		if err := cfg.validate(); err != nil {
+			return "", err
+		}
 		b, err := json.Marshal(cfg)
 		return string(b), err
 
@@ -786,6 +1023,12 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		if cfg.Password != "" && cfg.Username == "" {
 			return "", fmt.Errorf("%s username is required when password is set", protocol)
 		}
+		if err := validateOutboundTextField("username", cfg.Username, 256); err != nil {
+			return "", err
+		}
+		if len(cfg.Password) > 1024 {
+			return "", fmt.Errorf("%s password is too long", protocol)
+		}
 		b, err := json.Marshal(cfg)
 		return string(b), err
 
@@ -801,8 +1044,8 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		if cfg.Port < 1 || cfg.Port > 65535 {
 			return "", errors.New("trojan port must be between 1 and 65535")
 		}
-		if cfg.Password == "" {
-			return "", errors.New("trojan password is required")
+		if cfg.Password == "" || len(cfg.Password) > 1024 {
+			return "", errors.New("trojan password must be 1 to 1024 characters")
 		}
 		cfg.Transport = strings.ToLower(strings.TrimSpace(cfg.Transport))
 		if cfg.Transport == "" || cfg.Transport == "tcp" {
@@ -828,6 +1071,18 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		cfg.ServiceName = strings.TrimSpace(cfg.ServiceName)
 		cfg.ALPN = stringOrList(cleanStringList([]string(cfg.ALPN)))
 		cfg.Fingerprint = strings.TrimSpace(cfg.Fingerprint)
+		for _, field := range []struct {
+			name  string
+			value string
+			max   int
+		}{{"sni", cfg.SNI, 253}, {"path", cfg.Path, 2048}, {"host", cfg.Host, 253}, {"serviceName", cfg.ServiceName, 256}, {"fingerprint", cfg.Fingerprint, 64}} {
+			if err := validateOutboundTextField(field.name, field.value, field.max); err != nil {
+				return "", err
+			}
+		}
+		if err := validateOutboundALPN([]string(cfg.ALPN)); err != nil {
+			return "", err
+		}
 		b, err := json.Marshal(cfg)
 		return string(b), err
 
@@ -851,8 +1106,8 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 		default:
 			return "", errors.New("shadowsocks method is not supported")
 		}
-		if cfg.Password == "" {
-			return "", errors.New("shadowsocks password is required")
+		if cfg.Password == "" || len(cfg.Password) > 1024 {
+			return "", errors.New("shadowsocks password must be 1 to 1024 characters")
 		}
 		b, err := json.Marshal(cfg)
 		return string(b), err
@@ -886,18 +1141,23 @@ func validateAndNormalizeOutboundSettings(protocol string, raw json.RawMessage) 
 }
 
 func validateOutboundAddress(protocol, address string) error {
-	if address == "" {
-		return fmt.Errorf("%s address is required", protocol)
+	if address == "" || len(address) > 253 {
+		return fmt.Errorf("%s address must be 1 to 253 characters", protocol)
 	}
-	if strings.Contains(address, "://") || strings.ContainsAny(address, " \t\r\n/") {
+	if strings.Contains(address, "://") || strings.ContainsAny(address, " \t\r\n/@#?\\") {
 		return fmt.Errorf("%s address must be a hostname or IP without scheme or path", protocol)
+	}
+	for _, r := range address {
+		if r < 33 || r == 127 {
+			return fmt.Errorf("%s address contains invalid characters", protocol)
+		}
 	}
 	return nil
 }
 
 func validateHostPort(endpoint string) error {
 	host, portStr, err := net.SplitHostPort(strings.TrimSpace(endpoint))
-	if err != nil || strings.TrimSpace(host) == "" {
+	if err != nil || strings.TrimSpace(host) == "" || len(host) > 253 || strings.ContainsAny(host, " \t\r\n/@#?\\") {
 		return errors.New("must be in host:port format")
 	}
 	port, err := strconv.Atoi(portStr)
@@ -1078,8 +1338,14 @@ func parseVLESSURI(uriStr string) (*ParsedOutboundResult, error) {
 		SpiderX:       strings.TrimSpace(q.Get("spx")),
 		AllowInsecure: allowInsecure,
 	}
+	if _, err := validateAndNormalizeOutboundSettings("vless", mustJSON(cfg)); err != nil {
+		return nil, err
+	}
 	tag := strings.TrimSpace(u.Fragment)
 	if tag == "" {
+		tag = "vless-" + host
+	}
+	if err := validateOutboundTag(tag); err != nil {
 		tag = "vless-" + host
 	}
 	return &ParsedOutboundResult{
@@ -1143,7 +1409,14 @@ func parseVMessURI(uriStr string) (*ParsedOutboundResult, error) {
 	if uuidVal == "" {
 		return nil, errors.New("vmess URI missing id")
 	}
-	alterID, _ := strconv.Atoi(getStr("aid", "alterId"))
+	alterID := 0
+	if rawAlterID := getStr("aid", "alterId"); rawAlterID != "" {
+		parsedAlterID, alterErr := strconv.Atoi(rawAlterID)
+		if alterErr != nil {
+			return nil, errors.New("vmess URI has invalid alterId")
+		}
+		alterID = parsedAlterID
+	}
 	security := strings.ToLower(getStr("scy", "security"))
 	if security == "" {
 		security = "auto"
@@ -1187,8 +1460,14 @@ func parseVMessURI(uriStr string) (*ParsedOutboundResult, error) {
 		AllowInsecure: strings.EqualFold(getStr("allowInsecure", "skip-cert-verify"), "true") || getStr("allowInsecure") == "1",
 	}
 
+	if _, err := validateAndNormalizeOutboundSettings("vmess", mustJSON(cfg)); err != nil {
+		return nil, err
+	}
 	tag := getStr("ps", "remark")
 	if tag == "" {
+		tag = "vmess-" + addr
+	}
+	if err := validateOutboundTag(tag); err != nil {
 		tag = "vmess-" + addr
 	}
 
@@ -1199,71 +1478,28 @@ func parseVMessURI(uriStr string) (*ParsedOutboundResult, error) {
 	}, nil
 }
 
+func mustJSON(value any) json.RawMessage {
+	raw, _ := json.Marshal(value)
+	return raw
+}
+
 func parseWireGuardConf(conf string) (*ParsedOutboundResult, error) {
-	var cfg WireGuardOutboundSettings
-	cfg.MTU = 1280
-
-	lines := strings.Split(conf, "\n")
-	for _, rawLine := range lines {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "[") {
-			continue
-		}
-		if idx := strings.IndexAny(line, "#;"); idx >= 0 {
-			line = strings.TrimSpace(line[:idx])
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(k))
-		val := strings.TrimSpace(v)
-		switch key {
-		case "privatekey":
-			cfg.SecretKey = val
-		case "publickey":
-			cfg.PublicKey = val
-		case "presharedkey":
-			cfg.PresharedKey = val
-		case "endpoint":
-			cfg.Endpoint = val
-		case "address":
-			for _, part := range strings.Split(val, ",") {
-				if p := strings.TrimSpace(part); p != "" {
-					cfg.LocalAddresses = append(cfg.LocalAddresses, p)
-				}
-			}
-		case "mtu":
-			if m, err := strconv.Atoi(val); err == nil && m > 0 {
-				cfg.MTU = m
-			}
-		case "reserved":
-			parts := strings.Split(strings.Trim(val, "[]"), ",")
-			if len(parts) == 3 {
-				res := make([]int, 0, 3)
-				valid := true
-				for _, p := range parts {
-					n, err := strconv.Atoi(strings.TrimSpace(p))
-					if err != nil || n < 0 || n > 255 {
-						valid = false
-						break
-					}
-					res = append(res, n)
-				}
-				if valid {
-					cfg.Reserved = res
-				}
-			}
-		}
+	parsed, err := vpnproviders.ParseWireGuardConf([]byte(conf))
+	if err != nil {
+		return nil, err
 	}
-
-	if cfg.SecretKey == "" || cfg.PublicKey == "" || cfg.Endpoint == "" {
-		return nil, errors.New("WireGuard .conf must include PrivateKey, PublicKey, and Endpoint")
+	cfg := WireGuardOutboundSettings{
+		SecretKey:      parsed.SecretKey,
+		PublicKey:      parsed.PublicKey,
+		PresharedKey:   parsed.PresharedKey,
+		Endpoint:       parsed.Endpoint,
+		LocalAddresses: parsed.LocalAddresses,
+		MTU:            parsed.MTU,
+		Reserved:       parsed.Reserved,
 	}
-	if len(cfg.LocalAddresses) == 0 {
-		cfg.LocalAddresses = []string{"10.0.0.2/32"}
+	if _, err := validateAndNormalizeOutboundSettings("wireguard", mustJSON(cfg)); err != nil {
+		return nil, err
 	}
-
 	proto := "wireguard"
 	tag := "wg-outbound"
 	if strings.Contains(strings.ToLower(cfg.Endpoint), "cloudflareclient.com") || cfg.PublicKey == defaultWARPPublicKey {
@@ -1273,25 +1509,20 @@ func parseWireGuardConf(conf string) (*ParsedOutboundResult, error) {
 		if len(reserved) != 3 {
 			reserved = []int{0, 0, 0}
 		}
-		return &ParsedOutboundResult{
-			Protocol: proto,
-			Tag:      tag,
-			Settings: WARPOutboundSettings{
-				SecretKey:      cfg.SecretKey,
-				PublicKey:      cfg.PublicKey,
-				Endpoint:       cfg.Endpoint,
-				LocalAddresses: cfg.LocalAddresses,
-				Reserved:       reserved,
-				MTU:            cfg.MTU,
-			},
-		}, nil
+		warpCfg := WARPOutboundSettings{
+			SecretKey:      cfg.SecretKey,
+			PublicKey:      cfg.PublicKey,
+			Endpoint:       cfg.Endpoint,
+			LocalAddresses: cfg.LocalAddresses,
+			Reserved:       reserved,
+			MTU:            cfg.MTU,
+		}
+		if _, err := validateAndNormalizeOutboundSettings("warp", mustJSON(warpCfg)); err != nil {
+			return nil, err
+		}
+		return &ParsedOutboundResult{Protocol: proto, Tag: tag, Settings: warpCfg}, nil
 	}
-
-	return &ParsedOutboundResult{
-		Protocol: proto,
-		Tag:      tag,
-		Settings: cfg,
-	}, nil
+	return &ParsedOutboundResult{Protocol: proto, Tag: tag, Settings: cfg}, nil
 }
 
 func registerCloudflareWARP(ctx context.Context, licenseKey string) (*WARPOutboundSettings, error) {
@@ -1309,8 +1540,13 @@ func registerCloudflareWARP(ctx context.Context, licenseKey string) (*WARPOutbou
 	privB64 := base64.StdEncoding.EncodeToString(priv)
 	pubB64 := base64.StdEncoding.EncodeToString(pub)
 
+	if strings.TrimSpace(licenseKey) != "" {
+		return nil, errors.New("licenseKey cannot be applied during WARP registration")
+	}
 	installID := make([]byte, 16)
-	_, _ = rand.Read(installID)
+	if _, err := rand.Read(installID); err != nil {
+		return nil, err
+	}
 
 	bodyPayload := map[string]any{
 		"key":           pubB64,
@@ -1341,9 +1577,12 @@ func registerCloudflareWARP(ctx context.Context, licenseKey string) (*WARPOutbou
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(respBytes) > 1<<20 {
+		return nil, errors.New("cloudflare response exceeds maximum allowed size")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("cloudflare API returned status %d", resp.StatusCode)

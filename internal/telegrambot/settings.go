@@ -2,7 +2,10 @@ package telegrambot
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -78,6 +81,9 @@ func parseChatIDs(raw string) []string {
 }
 
 func Load(ctx context.Context, store *database.Store) Settings {
+	if store == nil {
+		return Settings{APIBaseURL: DefaultAPIBaseURL, DailyReportTime: "09:00", DailyReportTimezone: "Asia/Tehran", BackupIntervalHours: 24, BackupTime: DefaultBackupTime, BackupTimezone: DefaultBackupTimezone}
+	}
 	interval, err := strconv.Atoi(store.GetSettingOrDefault(ctx, keyBackupInterval, "24"))
 	if err != nil || interval <= 0 {
 		interval = 24
@@ -161,8 +167,9 @@ func parseOffsetTimezone(raw string) (*time.Location, error) {
 }
 
 func ParseClock(raw string) (int, int, error) {
-	parts := strings.Split(strings.TrimSpace(raw), ":")
-	if len(parts) != 2 {
+	trimmed := strings.TrimSpace(raw)
+	parts := strings.Split(trimmed, ":")
+	if len(parts) != 2 || len(parts[0]) != 2 || len(parts[1]) != 2 {
 		return 0, 0, fmt.Errorf("time must be HH:MM")
 	}
 	h, err1 := strconv.Atoi(parts[0])
@@ -173,7 +180,22 @@ func ParseClock(raw string) (int, int, error) {
 	return h, m, nil
 }
 
+var telegramTokenPattern = regexp.MustCompile(`^[0-9]{5,12}:[A-Za-z0-9_-]{20,}$`)
+var telegramChatIDPattern = regexp.MustCompile(`^-?[0-9]{4,20}$`)
+
 func Validate(s Settings) error {
+	if token := strings.TrimSpace(s.BotToken); token != "" && !telegramTokenPattern.MatchString(token) {
+		return fmt.Errorf("tg_bot_token format is invalid")
+	}
+	chatIDs := parseChatIDs(strings.Join(s.ChatIDs, ","))
+	if len(chatIDs) > 100 {
+		return fmt.Errorf("at most 100 telegram chat ids are allowed")
+	}
+	for _, chatID := range chatIDs {
+		if !telegramChatIDPattern.MatchString(chatID) {
+			return fmt.Errorf("telegram chat ids must be numeric")
+		}
+	}
 	if s.DailyReportTime != "" {
 		if _, _, err := ParseClock(s.DailyReportTime); err != nil {
 			return err
@@ -195,8 +217,17 @@ func Validate(s Settings) error {
 		}
 	}
 	base := strings.TrimSpace(s.APIBaseURL)
-	if base != "" && !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
-		return fmt.Errorf("tg_api_base_url must start with http:// or https://")
+	if base != "" {
+		parsed, err := url.Parse(base)
+		if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || len(base) > 2048 {
+			return fmt.Errorf("tg_api_base_url is invalid")
+		}
+		host := parsed.Hostname()
+		ip := net.ParseIP(host)
+		isLoopback := strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback())
+		if parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopback) {
+			return fmt.Errorf("tg_api_base_url must use https except for loopback testing")
+		}
 	}
 	if s.BackupIntervalHours < 0 || s.BackupIntervalHours > 24*30 {
 		return fmt.Errorf("tg_backup_interval_hours must be between 1 and 720")
@@ -239,13 +270,29 @@ func Save(ctx context.Context, store *database.Store, s Settings) error {
 		keyAlertsSecurity:    strconv.FormatBool(s.AlertsSecurityBan),
 		keyAlertsClients:     strconv.FormatBool(s.AlertsClientLimits),
 	}
+	previous := make(map[string]string, len(plain))
+	for k := range plain {
+		previous[k] = store.GetSettingOrDefault(ctx, k, "")
+	}
+	previousToken, _, previousTokenErr := store.GetSetting(ctx, keyBotToken)
+	if previousTokenErr != nil && !errors.Is(previousTokenErr, database.ErrNotFound) {
+		return previousTokenErr
+	}
+	rollback := func() {
+		for k, v := range previous {
+			_ = store.SetSetting(ctx, k, v, false)
+		}
+		_ = store.SetSetting(ctx, keyBotToken, previousToken, true)
+	}
 	for k, v := range plain {
 		if err := store.SetSetting(ctx, k, v, false); err != nil {
+			rollback()
 			return err
 		}
 	}
 	if strings.TrimSpace(s.BotToken) != "" {
 		if err := store.SetSetting(ctx, keyBotToken, strings.TrimSpace(s.BotToken), true); err != nil {
+			rollback()
 			return err
 		}
 	}

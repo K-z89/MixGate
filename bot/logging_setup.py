@@ -49,8 +49,10 @@ LEGACY_LOG_NAMES = (
 _SENSITIVE_VALUES: set[str] = set()
 _SENSITIVE_LOCK = threading.RLock()
 
-_BOT_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]{20,}")
-_URL_KEY_RE = re.compile(r"([?&]key=)[^&\s\"']+", re.IGNORECASE)
+_BOT_TOKEN_RE = re.compile(r"(?:bot)?\d{5,}:[A-Za-z0-9_-]{20,}")
+_URL_KEY_RE = re.compile(r"([?&](?:key|api_key|token|access_token)=)[^&\s\"']+", re.IGNORECASE)
+_MGAPI_RE = re.compile(r"mgapi_[A-Za-z0-9_\-]+")
+_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9_\-\.]+", re.IGNORECASE)
 
 
 def register_sensitive_values(*values: Optional[str]) -> None:
@@ -70,6 +72,8 @@ def redact_sensitive_text(text: str) -> str:
         return text
     result = _BOT_TOKEN_RE.sub("bot***:REDACTED", str(text))
     result = _URL_KEY_RE.sub(r"\1REDACTED", result)
+    result = _MGAPI_RE.sub("[REDACTED]", result)
+    result = _BEARER_RE.sub(r"\1[REDACTED]", result)
     with _SENSITIVE_LOCK:
         secrets_snapshot = sorted(_SENSITIVE_VALUES, key=len, reverse=True)
     for secret in secrets_snapshot:

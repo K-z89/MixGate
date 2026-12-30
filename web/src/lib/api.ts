@@ -87,7 +87,12 @@ function readCookie(name: string): string {
   for (const part of parts) {
     const [k, ...rest] = part.trim().split('=');
     if (k === name) {
-      return decodeURIComponent(rest.join('='));
+      const raw = rest.join('=');
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
     }
   }
   return '';
@@ -95,6 +100,21 @@ function readCookie(name: string): string {
 
 function getCsrfToken(): string {
   return readCookie('mg_csrf') || cachedCsrfToken;
+}
+
+function errorMessageFrom(data: unknown, fallback: string): string {
+  if (data && typeof data === 'object' && 'error' in data) {
+    const err = (data as { error?: unknown }).error;
+    if (typeof err === 'string' && err.trim()) return err;
+  }
+  return fallback;
+}
+
+function errorFlagFrom(data: unknown, key: string): boolean {
+  if (data && typeof data === 'object' && key in data) {
+    return Boolean((data as Record<string, unknown>)[key]);
+  }
+  return false;
 }
 
 export class ApiError extends Error {
@@ -143,16 +163,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     credentials: 'include',
   });
 
-  const data = await res.json().catch(() => ({}));
+  const data: unknown = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new ApiError(
-      typeof data.error === 'string' ? data.error : `Request failed (${res.status})`,
+      errorMessageFrom(data, `Request failed (${res.status})`),
       res.status,
-      Boolean(data.totp_required),
-      Boolean(data.step_up_required),
+      errorFlagFrom(data, 'totp_required'),
+      errorFlagFrom(data, 'step_up_required'),
     );
   }
-  return data as T;
+  return (data ?? {}) as T;
 }
 
 export const api = {
@@ -335,7 +355,7 @@ export const api = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new ApiError(
-        typeof data.error === 'string' ? data.error : `Template upload failed (${res.status})`,
+        errorMessageFrom(data, `Template upload failed (${res.status})`),
         res.status,
       );
     }
@@ -356,7 +376,7 @@ export const api = {
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new ApiError(
-        typeof data.error === 'string' ? data.error : `Starter download failed (${res.status})`,
+        errorMessageFrom(data, `Starter download failed (${res.status})`),
         res.status,
       );
     }
@@ -382,7 +402,7 @@ export const api = {
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new ApiError(
-        typeof data.error === 'string' ? data.error : `Preview render failed (${res.status})`,
+        errorMessageFrom(data, `Preview render failed (${res.status})`),
         res.status,
       );
     }
@@ -442,7 +462,7 @@ export const api = {
       body: JSON.stringify({ engine }),
     }),
 
-  installNodeEngine: (id: number, engine: 'backhaul' | 'rathole' | 'gost' | 'udp2raw', version = 'latest') =>
+  installNodeEngine: (id: number, engine: 'native' | 'backhaul' | 'rathole' | 'gost' | 'udp2raw', version = 'latest') =>
     request<{ engine: string; installed: boolean; version?: string; path?: string; error?: string }>(
       `/api/nodes/${id}/engines/install`,
       {
@@ -1539,7 +1559,7 @@ export const api = {
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
       throw new ApiError(
-        typeof errData.error === 'string' ? errData.error : `Backup download failed (${res.status})`,
+        errorMessageFrom(errData, `Backup download failed (${res.status})`),
         res.status,
       );
     }
@@ -1575,7 +1595,7 @@ export const api = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new ApiError(
-        typeof data.error === 'string' ? data.error : `Restore failed (${res.status})`,
+        errorMessageFrom(data, `Restore failed (${res.status})`),
         res.status,
       );
     }
@@ -1603,7 +1623,7 @@ export const api = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new ApiError(
-        typeof data.error === 'string' ? data.error : `Preview failed (${res.status})`,
+        errorMessageFrom(data, `Preview failed (${res.status})`),
         res.status,
       );
     }

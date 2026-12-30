@@ -98,6 +98,12 @@ type Result struct {
 }
 
 func deriveKey(enc *crypto.Encryptor, mode byte, passphrase string, salt []byte) ([]byte, error) {
+	if len(passphrase) > 1024 {
+		return nil, errors.New("backup passphrase must be between 8 and 1024 characters")
+	}
+	if mode != modePassphrase && enc == nil {
+		return nil, errors.New("backup encryptor is not initialized")
+	}
 	if mode == modePassphrase {
 		if passphrase == "" {
 			return nil, errors.New("backup passphrase required")
@@ -145,6 +151,9 @@ func Seal(enc *crypto.Encryptor, passphrase string, plain []byte) ([]byte, error
 }
 
 func Open(enc *crypto.Encryptor, passphrase string, data []byte) ([]byte, error) {
+	if len(data) > maxRestoreBytes+headerLength+1024 {
+		return nil, ErrInvalidFormat
+	}
 	if len(data) < headerLength+16 || string(data[:len(magic)]) != magic {
 		return nil, ErrInvalidFormat
 	}

@@ -37,6 +37,7 @@ import type { Icon } from '../components/icons';
 import type { ComponentType } from 'react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { api, ApiError } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import type { StepUpCreds } from '../lib/api';
 import { StepUpModal } from '../components/StepUpModal';
 import { useI18n } from '../i18n/I18nContext';
@@ -429,7 +430,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     } catch (err) {
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Backup download failed',
+        text: err instanceof ApiError ? err.message : t.operationFailed,
       });
     } finally {
       setBackupBusy(false);
@@ -450,7 +451,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     } catch (err) {
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Restore failed',
+        text: err instanceof ApiError ? err.message : t.operationFailed,
       });
     } finally {
       setBackupBusy(false);
@@ -466,7 +467,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     } catch (err) {
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Restart request failed',
+        text: err instanceof ApiError ? err.message : t.operationFailed,
       });
     }
   };
@@ -487,7 +488,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     } catch (err) {
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Failed to change panel version',
+        text: err instanceof ApiError ? err.message : t.operationFailed,
       });
     } finally {
       setVersionApplying(false);
@@ -520,7 +521,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     } catch (err) {
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Failed to change Xray version',
+        text: err instanceof ApiError ? err.message : t.operationFailed,
       });
     } finally {
       setVersionApplying(false);
@@ -536,7 +537,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     onError: (err) =>
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Update dispatch failed',
+        text: err instanceof ApiError ? err.message : t.operationFailed,
       }),
   });
 
@@ -549,7 +550,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     onError: (err) =>
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Restart engine failed',
+        text: err instanceof ApiError ? err.message : t.operationFailed,
       }),
   });
 
@@ -1566,9 +1567,11 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                     disabled={!xrayConfigQuery.data?.config_json}
                     onClick={async () => {
                       if (!xrayConfigQuery.data?.config_json) return;
-                      await navigator.clipboard.writeText(xrayConfigQuery.data.config_json);
-                      setConfigCopied(true);
-                      setTimeout(() => setConfigCopied(false), 1800);
+                      const ok = await copyToClipboard(xrayConfigQuery.data.config_json);
+                      if (ok) {
+                        setConfigCopied(true);
+                        setTimeout(() => setConfigCopied(false), 1800);
+                      }
                     }}
                   >
                     {configCopied ? <Check size={14} /> : <CloneIcon size={14} />}

@@ -274,7 +274,9 @@ export function ClientInfoDrawer({
       .then((url) => {
         if (active) setConfigQRDataUrl(url);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) setConfigQRDataUrl('');
+      });
     return () => {
       active = false;
     };
@@ -290,7 +292,9 @@ export function ClientInfoDrawer({
       .then((url) => {
         if (active) setQrDataUrl(url);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) setQrDataUrl('');
+      });
     return () => {
       active = false;
     };

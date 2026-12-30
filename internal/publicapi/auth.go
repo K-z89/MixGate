@@ -3,6 +3,7 @@ package publicapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -125,8 +126,25 @@ func (r *rateLimiter) allow(keyID int64, rpm int, now time.Time) (bool, time.Dur
 	if rpm <= 0 {
 		rpm = 120
 	}
+	if rpm > 100000 {
+		rpm = 100000
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if len(r.buckets) > 10000 {
+		for id, b := range r.buckets {
+			if now.Sub(b.last) > 10*time.Minute {
+				delete(r.buckets, id)
+			}
+		}
+	}
+	if len(r.touched) > 10000 {
+		for id, touchedAt := range r.touched {
+			if now.Sub(touchedAt) > 10*time.Minute {
+				delete(r.touched, id)
+			}
+		}
+	}
 	b, ok := r.buckets[keyID]
 	capacity := float64(rpm)
 	if !ok {
@@ -134,11 +152,16 @@ func (r *rateLimiter) allow(keyID int64, rpm int, now time.Time) (bool, time.Dur
 		r.buckets[keyID] = b
 	}
 	elapsed := now.Sub(b.last).Seconds()
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	b.tokens += elapsed * capacity / 60.0
 	if b.tokens > capacity {
 		b.tokens = capacity
 	}
-	b.last = now
+	if now.After(b.last) {
+		b.last = now
+	}
 	if b.tokens < 1 {
 		wait := time.Duration((1-b.tokens)/(capacity/60.0)*float64(time.Second)) + time.Second
 		return false, wait
@@ -212,7 +235,7 @@ func (h *Handler) authenticate(scope string, next handlerFunc) http.HandlerFunc 
 		}
 		key, err := h.deps.Store.GetAPIKeyByHash(ctx, crypto.SHA256Hex(raw))
 		if err != nil {
-			if err == database.ErrNotFound {
+			if errors.Is(err, database.ErrNotFound) {
 				writeError(w, http.StatusUnauthorized, "invalid_api_key", "invalid API key")
 				return
 			}
@@ -247,15 +270,6 @@ func (h *Handler) authenticate(scope string, next handlerFunc) http.HandlerFunc 
 				return
 			}
 		}
-		if ok, wait := h.limiter.allow(key.ID, key.RateLimitRPM, now); !ok {
-			secs := int(wait.Seconds())
-			if secs < 1 {
-				secs = 1
-			}
-			w.Header().Set("Retry-After", itoa(secs))
-			writeError(w, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
-			return
-		}
 		p := &principal{key: key, admin: admin}
 		if scope != "" && !p.hasScope(scope) {
 			writeJSON(w, http.StatusForbidden, map[string]any{
@@ -267,6 +281,15 @@ func (h *Handler) authenticate(scope string, next handlerFunc) http.HandlerFunc 
 		}
 		if h.limiter.shouldTouch(key.ID, now) {
 			_ = h.deps.Store.TouchAPIKeyUsed(ctx, key.ID)
+		}
+		if ok, wait := h.limiter.allow(key.ID, key.RateLimitRPM, now); !ok {
+			secs := int(wait.Seconds())
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", itoa(secs))
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
+			return
 		}
 		next(w, r, p)
 	}

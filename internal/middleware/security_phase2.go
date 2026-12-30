@@ -141,12 +141,46 @@ func RedactHeaders(h http.Header) http.Header {
 	return out
 }
 
+func redactSensitivePath(path string) string {
+	if path == "" {
+		return path
+	}
+	segments := strings.Split(path, "/")
+	knownFirst := map[string]bool{"api": true, "sub": true, "assets": true, "static": true, "health": true, "healthz": true, "favicon.ico": true, "robots.txt": true}
+	first := 0
+	if len(segments) > 0 && segments[0] == "" {
+		first = 1
+	}
+	if first < len(segments) && segments[first] != "" && !knownFirst[strings.ToLower(segments[first])] {
+		segments[first] = "[REDACTED]"
+	}
+	for i := 0; i < len(segments); i++ {
+		lower := strings.ToLower(segments[i])
+		if lower == "sub" && i+1 < len(segments) && segments[i+1] != "" {
+			segments[i+1] = "[REDACTED]"
+			i++
+			continue
+		}
+		if lower == "bootstrap" && i+2 < len(segments) && (segments[i+1] == "node" || segments[i+1] == "mixel") && segments[i+2] != "" {
+			segments[i+2] = "[REDACTED]"
+			i += 2
+			continue
+		}
+		if (strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "password") || strings.Contains(lower, "signature") || lower == "key" || lower == "auth") && i+1 < len(segments) && segments[i+1] != "" {
+			segments[i+1] = "[REDACTED]"
+			i++
+		}
+	}
+	return strings.Join(segments, "/")
+}
+
 func RedactPath(u *url.URL) string {
 	if u == nil {
 		return ""
 	}
+	path := redactSensitivePath(u.Path)
 	if u.RawQuery == "" {
-		return u.Path
+		return path
 	}
 	q := u.Query()
 	keys := make([]string, 0, len(q))
@@ -165,7 +199,7 @@ func RedactPath(u *url.URL) string {
 			parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v))
 		}
 	}
-	return u.Path + "?" + strings.Join(parts, "&")
+	return path + "?" + strings.Join(parts, "&")
 }
 
 func AccessLog(next http.Handler) http.Handler {

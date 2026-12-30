@@ -752,8 +752,16 @@ async def increase_balance(callback: CallbackQuery):
 
     lang = _main.get_user(user_id).get('lang', 'fa')
     settings = _main.configs_pool.get('price_settings', {})
-    min_charge = settings.get('min_charge', 10000)
-    max_charge = settings.get('max_charge', 5000000)
+    try:
+        min_charge = int(settings.get('min_charge', 10000) or 10000)
+    except (TypeError, ValueError):
+        min_charge = 10000
+    try:
+        max_charge = int(settings.get('max_charge', 5000000) or 5000000)
+    except (TypeError, ValueError):
+        max_charge = 5000000
+    min_charge = max(0, min_charge)
+    max_charge = max(min_charge, max_charge)
 
     quick_amounts = get_balance_quick_amounts(user_id=user_id, user_state=user_state)
     max_package_amount = get_most_expensive_package_amount(user_id=user_id, user_state=user_state)
@@ -926,8 +934,16 @@ async def quick_amount_selected(callback: CallbackQuery):
 
     lang = _main.get_user(user_id).get('lang', 'fa')
     settings = _main.configs_pool.get('price_settings', {})
-    min_charge = settings.get('min_charge', 10000)
-    max_charge = settings.get('max_charge', 5000000)
+    try:
+        min_charge = int(settings.get('min_charge', 10000) or 10000)
+    except (TypeError, ValueError):
+        min_charge = 10000
+    try:
+        max_charge = int(settings.get('max_charge', 5000000) or 5000000)
+    except (TypeError, ValueError):
+        max_charge = 5000000
+    min_charge = max(0, min_charge)
+    max_charge = max(min_charge, max_charge)
 
     if amount < min_charge or amount > max_charge:
         await callback.answer(
@@ -1281,8 +1297,16 @@ async def custom_amount_input(callback: CallbackQuery):
 
     lang = _main.get_user(user_id).get('lang', 'fa')
     settings = _main.configs_pool.get('price_settings', {})
-    min_charge = settings.get('min_charge', 10000)
-    max_charge = settings.get('max_charge', 5000000)
+    try:
+        min_charge = int(settings.get('min_charge', 10000) or 10000)
+    except (TypeError, ValueError):
+        min_charge = 10000
+    try:
+        max_charge = int(settings.get('max_charge', 5000000) or 5000000)
+    except (TypeError, ValueError):
+        max_charge = 5000000
+    min_charge = max(0, min_charge)
+    max_charge = max(min_charge, max_charge)
 
     user_state = _main.user_states.get(user_id, {})
     coupon_code = user_state.get('coupon_code')
@@ -1374,8 +1398,16 @@ async def process_balance_amount(message: Message):
     lang = _main.get_user(user_id).get('lang', 'fa')
 
     settings = _main.configs_pool.get('price_settings', {})
-    min_charge = settings.get('min_charge', 10000)
-    max_charge = settings.get('max_charge', 5000000)
+    try:
+        min_charge = int(settings.get('min_charge', 10000) or 10000)
+    except (TypeError, ValueError):
+        min_charge = 10000
+    try:
+        max_charge = int(settings.get('max_charge', 5000000) or 5000000)
+    except (TypeError, ValueError):
+        max_charge = 5000000
+    min_charge = max(0, min_charge)
+    max_charge = max(min_charge, max_charge)
 
     user_state = _main.user_states.get(user_id, {})
     coupon_code = user_state.get('coupon_code')

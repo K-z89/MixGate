@@ -1,14 +1,18 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"mixgate/internal/agenthub"
 	"mixgate/internal/middleware"
 	"mixgate/internal/models"
+	"mixgate/internal/nodeagent/tor"
 	"mixgate/internal/torexit"
 	"mixgate/internal/vpnproviders"
 )
@@ -19,7 +23,16 @@ const (
 	torBulkLastPort     = 65535
 )
 
-var torBulkMu sync.Mutex
+var torBulkLocks sync.Map
+
+func acquireTorBulkLock(nodeID int64) (*sync.Mutex, bool) {
+	lockAny, _ := torBulkLocks.LoadOrStore(nodeID, &sync.Mutex{})
+	lock := lockAny.(*sync.Mutex)
+	if !lock.TryLock() {
+		return nil, false
+	}
+	return lock, true
+}
 
 type torBulkRequest struct {
 	NodeID        flexInt64 `json:"node_id"`
@@ -93,16 +106,45 @@ func (s *Server) handleCreateTorOutboundsBulk(w http.ResponseWriter, r *http.Req
 		enabled = *req.Enabled
 	}
 
-	torBulkMu.Lock()
-	defer torBulkMu.Unlock()
+	lock, acquired := acquireTorBulkLock(nodeID)
+	if !acquired {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusConflict, "tor bulk create already in progress for this node; wait for it to finish and retry")
+		return
+	}
+	defer lock.Unlock()
 
-	existing, err := s.store.ListOutbounds(r.Context(), nodeID, "")
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	defer cancel()
+	existing, err := s.store.ListOutbounds(ctx, nodeID, "")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load existing outbounds")
 		return
 	}
+	inbounds, err := s.store.ListInbounds(r.Context(), nodeID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load existing inbounds")
+		return
+	}
+	tunnels, err := s.store.ListTunnels(r.Context(), nodeID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load existing tunnels")
+		return
+	}
 	takenTags := make(map[string]bool, len(existing))
 	usedPorts := make(map[int]bool)
+	for _, inbound := range inbounds {
+		usedPorts[inbound.ListenPort] = true
+	}
+	for _, tunnel := range tunnels {
+		if tunnel.IranNodeID == nodeID {
+			usedPorts[tunnel.ListenPort] = true
+			usedPorts[tunnel.TransportPort] = true
+		}
+		if tunnel.ForeignNodeID == nodeID {
+			usedPorts[tunnel.TransportPort] = true
+		}
+	}
 	existingByCountry := make(map[string]torBulkResult)
 	for _, outbound := range existing {
 		takenTags[outbound.Tag] = true
@@ -127,6 +169,13 @@ func (s *Server) handleCreateTorOutboundsBulk(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	type torBulkPlanned struct {
+		code       string
+		port       int
+		resultSlot int
+		outbound   *models.Outbound
+	}
+	planned := make([]torBulkPlanned, 0, len(requested))
 	created := make([]models.Outbound, 0, len(requested))
 	results := make([]torBulkResult, 0, len(requested))
 	skipped := make([]torBulkResult, 0)
@@ -196,56 +245,73 @@ func (s *Server) handleCreateTorOutboundsBulk(w http.ResponseWriter, r *http.Req
 			continue
 		}
 		tag := vpnproviders.DedupeTag(torBulkTag(prefix, code), takenTags)
-		outbound, createErr := s.store.CreateOutbound(r.Context(), &models.Outbound{
-			NodeID:       nodeID,
-			Tag:          tag,
-			Protocol:     "tor",
-			SettingsJSON: normalizedJSON,
-			Enabled:      enabled,
+		planned = append(planned, torBulkPlanned{
+			code:       code,
+			port:       port,
+			resultSlot: len(results),
+			outbound: &models.Outbound{
+				NodeID:       nodeID,
+				Tag:          tag,
+				Protocol:     "tor",
+				SettingsJSON: normalizedJSON,
+				Enabled:      enabled,
+			},
 		})
-		if createErr != nil {
-			result := torBulkResult{ExitCountry: code, Status: "error", Tag: tag, SocksPort: port, Error: "failed to create outbound"}
-			if strings.Contains(strings.ToLower(createErr.Error()), "unique") {
-				result.Error = "outbound tag already exists on this node"
+		results = append(results, torBulkResult{ExitCountry: code, Status: "created", Tag: tag, SocksPort: port})
+		existingByCountry[code] = torBulkResult{ExitCountry: code, Status: "skipped", Tag: tag, SocksPort: port, Error: "already_exists"}
+	}
+
+	if len(planned) > 0 {
+		outs := make([]*models.Outbound, len(planned))
+		for i, item := range planned {
+			outs[i] = item.outbound
+		}
+		stored, createErrs := s.store.CreateOutboundsBulk(ctx, outs)
+		for i, item := range planned {
+			if createErrs[i] != nil || stored[i] == nil {
+				result := torBulkResult{ExitCountry: item.code, Status: "error", Tag: item.outbound.Tag, SocksPort: item.port, Error: "failed to create outbound"}
+				if createErrs[i] != nil && strings.Contains(strings.ToLower(createErrs[i].Error()), "unique") {
+					result.Error = "outbound tag already exists on this node"
+				}
+				results[item.resultSlot] = result
+				itemErrors = append(itemErrors, result)
+				delete(existingByCountry, item.code)
+				continue
 			}
-			results = append(results, result)
-			itemErrors = append(itemErrors, result)
-			continue
-		}
-		created = append(created, redactOutboundForResponse(outbound))
-		result := torBulkResult{
-			ExitCountry: code,
-			Status:      "created",
-			OutboundID:  outbound.ID,
-			Tag:         outbound.Tag,
-			SocksPort:   port,
-		}
-		results = append(results, result)
-		existingByCountry[code] = torBulkResult{
-			ExitCountry: code,
-			Status:      "skipped",
-			OutboundID:  outbound.ID,
-			Tag:         outbound.Tag,
-			SocksPort:   port,
-			Error:       "already_exists",
+			outbound := stored[i]
+			created = append(created, redactOutboundForResponse(outbound))
+			results[item.resultSlot].OutboundID = outbound.ID
+			results[item.resultSlot].Tag = outbound.Tag
+			prior := existingByCountry[item.code]
+			prior.OutboundID = outbound.ID
+			prior.Tag = outbound.Tag
+			existingByCountry[item.code] = prior
 		}
 	}
 
 	if len(created) > 0 {
-		s.pushNodeSync(r.Context(), nodeID)
+		syncCtx, syncCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+		s.pushNodeSync(syncCtx, nodeID)
+		syncCancel()
 	}
 	status := http.StatusOK
 	if len(created) > 0 {
 		status = http.StatusCreated
 	}
 	writeJSON(w, status, map[string]any{
-		"created":       created,
-		"results":       results,
-		"skipped":       skipped,
-		"errors":        itemErrors,
-		"count":         len(created),
-		"created_count": len(created),
-		"skipped_count": len(skipped),
-		"error_count":   len(itemErrors),
+		"created":        created,
+		"results":        results,
+		"skipped":        skipped,
+		"errors":         itemErrors,
+		"count":          len(created),
+		"created_count":  len(created),
+		"skipped_count":  len(skipped),
+		"error_count":    len(itemErrors),
+		"sync_coalesced": true,
+		"tor_capacity": map[string]any{
+			"max_running_instances": tor.DefaultMaxInstances,
+			"env":                   "MIXGATE_TOR_MAX_INSTANCES",
+			"note":                  "created locations beyond the node tor capacity stay queued and start automatically when a slot frees; routed locations take priority; raise MIXGATE_TOR_MAX_INSTANCES on the node only if it has enough RAM (roughly 30-80 MB per running tor instance, so " + strconv.Itoa(tor.DefaultMaxInstances) + " running instances need about 1-2.5 GB)",
+		},
 	})
 }

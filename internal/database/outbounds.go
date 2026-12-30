@@ -41,6 +41,90 @@ func (s *Store) CreateOutbound(ctx context.Context, out *models.Outbound) (*mode
 	return s.GetOutboundByID(ctx, id)
 }
 
+const outboundBulkChunkSize = 50
+
+func (s *Store) CreateOutboundsBulk(ctx context.Context, outs []*models.Outbound) ([]*models.Outbound, []error) {
+	created := make([]*models.Outbound, len(outs))
+	errs := make([]error, len(outs))
+	for start := 0; start < len(outs); start += outboundBulkChunkSize {
+		end := start + outboundBulkChunkSize
+		if end > len(outs) {
+			end = len(outs)
+		}
+		if err := ctx.Err(); err != nil {
+			for i := start; i < len(outs); i++ {
+				errs[i] = err
+			}
+			break
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			for i := start; i < end; i++ {
+				errs[i] = fmt.Errorf("begin outbound bulk transaction: %w", err)
+			}
+			continue
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		for i := start; i < end; i++ {
+			out := outs[i]
+			encSettings, encErr := s.enc.Encrypt(out.SettingsJSON)
+			if encErr != nil {
+				errs[i] = fmt.Errorf("encrypt outbound settings: %w", encErr)
+				continue
+			}
+			if _, spErr := s.txExec(ctx, tx, "SAVEPOINT sp_outbound_bulk"); spErr != nil {
+				errs[i] = fmt.Errorf("outbound bulk savepoint: %w", spErr)
+				continue
+			}
+			query := `
+				INSERT INTO outbounds (node_id, tag, protocol, settings_enc, enabled, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
+			`
+			args := []any{out.NodeID, out.Tag, out.Protocol, encSettings, boolToInt(out.Enabled), now, now}
+			var id int64
+			var insertErr error
+			if s.engine == EnginePostgres {
+				insertErr = s.txQueryRow(ctx, tx, query+" RETURNING id", args...).Scan(&id)
+			} else {
+				var res sql.Result
+				res, insertErr = s.txExec(ctx, tx, query, args...)
+				if insertErr == nil {
+					id, insertErr = res.LastInsertId()
+				}
+			}
+			if insertErr != nil {
+				_, _ = s.txExec(ctx, tx, "ROLLBACK TO SAVEPOINT sp_outbound_bulk")
+				_, _ = s.txExec(ctx, tx, "RELEASE SAVEPOINT sp_outbound_bulk")
+				errs[i] = fmt.Errorf("insert outbound: %w", insertErr)
+				continue
+			}
+			_, _ = s.txExec(ctx, tx, "RELEASE SAVEPOINT sp_outbound_bulk")
+			stored := *out
+			stored.ID = id
+			stored.CreatedAt = parseSQLiteTime(now)
+			stored.UpdatedAt = stored.CreatedAt
+			created[i] = &stored
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			for i := start; i < end; i++ {
+				if errs[i] == nil {
+					errs[i] = fmt.Errorf("commit outbound bulk transaction: %w", commitErr)
+					created[i] = nil
+				}
+			}
+		}
+	}
+	for i, out := range created {
+		if out == nil {
+			continue
+		}
+		if full, err := s.GetOutboundByID(ctx, out.ID); err == nil {
+			created[i] = full
+		}
+	}
+	return created, errs
+}
+
 func (s *Store) GetOutboundByID(ctx context.Context, id int64) (*models.Outbound, error) {
 	row := s.queryRow(ctx, outboundSelectQuery+" WHERE o.id = ?", id)
 	return s.scanOutbound(row)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -432,11 +433,15 @@ func (h *Handler) clientInScope(ctx context.Context, p *principal, c *models.Cli
 }
 
 func checkPrincipalClientExpiry(p *principal, expiry *time.Time, onHold bool, onHoldDurationSec int64, firstConnectedAt *time.Time) error {
-	if p.isSuper() || p.admin.ExpiresAt == nil {
+	if p == nil || p.admin == nil || p.isSuper() || p.admin.ExpiresAt == nil {
 		return nil
 	}
 	if onHold && firstConnectedAt == nil {
-		if onHoldDurationSec <= 0 || time.Now().UTC().Add(time.Duration(onHoldDurationSec)*time.Second).After(*p.admin.ExpiresAt) {
+		if onHoldDurationSec <= 0 {
+			return errors.New("client expiry exceeds the reseller expiry limit")
+		}
+		remaining := time.Until(*p.admin.ExpiresAt)
+		if remaining < 0 || onHoldDurationSec > int64(remaining/time.Second) {
 			return errors.New("client expiry exceeds the reseller expiry limit")
 		}
 		return nil
@@ -445,6 +450,35 @@ func checkPrincipalClientExpiry(p *principal, expiry *time.Time, onHold bool, on
 		return errors.New("client expiry exceeds the reseller expiry limit")
 	}
 	return nil
+}
+
+func cleanPublicClientName(raw string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(raw))
+}
+
+func (h *Handler) pushSyncForClient(ctx context.Context, clientID int64, fallbackNodeID int64) {
+	if h.deps.PushSync == nil {
+		return
+	}
+	nodeIDs, err := h.deps.Store.ListNodeIDsForClient(ctx, clientID)
+	if err == nil && len(nodeIDs) > 0 {
+		seen := make(map[int64]bool, len(nodeIDs))
+		for _, nodeID := range nodeIDs {
+			if nodeID > 0 && !seen[nodeID] {
+				seen[nodeID] = true
+				h.deps.PushSync(ctx, nodeID)
+			}
+		}
+		return
+	}
+	if fallbackNodeID > 0 {
+		h.deps.PushSync(ctx, fallbackNodeID)
+	}
 }
 
 func (h *Handler) loadOwnedClient(w http.ResponseWriter, r *http.Request, p *principal) (*models.Client, bool) {
@@ -475,6 +509,10 @@ func (h *Handler) loadOwnedClient(w http.ResponseWriter, r *http.Request, p *pri
 
 func (h *Handler) handleListClients(w http.ResponseWriter, r *http.Request, p *principal) {
 	q := r.URL.Query()
+	if len(q.Get("status")) > 32 || len(q.Get("search")) > 128 {
+		writeError(w, http.StatusBadRequest, "invalid_query", "status or search is too long")
+		return
+	}
 	filter := database.ClientFilter{Status: q.Get("status"), Search: q.Get("search")}
 	if raw := q.Get("node_id"); raw != "" {
 		v, err := strconv.ParseInt(raw, 10, 64)
@@ -511,10 +549,20 @@ func (h *Handler) handleListClients(w http.ResponseWriter, r *http.Request, p *p
 	}
 	total := len(list)
 	limit, offset := 100, 0
-	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 && v <= 1000 {
+	if raw := q.Get("limit"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 1000 {
+			writeError(w, http.StatusBadRequest, "invalid_query", "limit must be between 1 and 1000")
+			return
+		}
 		limit = v
 	}
-	if v, err := strconv.Atoi(q.Get("offset")); err == nil && v > 0 {
+	if raw := q.Get("offset"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_query", "offset must be 0 or positive")
+			return
+		}
 		offset = v
 	}
 	if offset > total {
@@ -705,9 +753,21 @@ func (h *Handler) handleCreateClient(w http.ResponseWriter, r *http.Request, p *
 			return
 		}
 	}
-	req.Name = strings.TrimSpace(req.Name)
+	req.Name = cleanPublicClientName(req.Name)
 	if req.Name == "" {
-		req.Name = strings.TrimSpace(req.EmailOrName)
+		req.Name = cleanPublicClientName(req.EmailOrName)
+	}
+	if len(req.Name) > 128 || len(req.Note) > 1024 || len(req.InboundIDs) > 100 {
+		writeError(w, http.StatusBadRequest, "invalid_body", "name, note, or inbound_ids is too large")
+		return
+	}
+	if req.GroupID != nil && *req.GroupID < 0 {
+		writeError(w, http.StatusBadRequest, "invalid_body", "group_id must be positive")
+		return
+	}
+	if req.OnHoldDurationSec < 0 || req.OnHoldDurationSec > 3153600000 {
+		writeError(w, http.StatusBadRequest, "invalid_body", "on_hold_duration_sec is out of range")
+		return
 	}
 	targetInboundIDs := make([]int64, 0, len(req.InboundIDs)+1)
 	seenInb := make(map[int64]bool)
@@ -756,12 +816,13 @@ func (h *Handler) handleCreateClient(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusBadRequest, "invalid_body", "traffic_limit_bytes must be 0 or positive")
 		return
 	}
-	maxDevices := req.MaxDevices
-	if maxDevices <= 0 {
-		maxDevices = 1
+	if req.MaxDevices < 0 || req.MaxDevices > 10 {
+		writeError(w, http.StatusBadRequest, "invalid_body", "max_devices must be between 1 and 10")
+		return
 	}
-	if maxDevices > 10 {
-		maxDevices = 10
+	maxDevices := req.MaxDevices
+	if maxDevices == 0 {
+		maxDevices = 1
 	}
 	var expiry *time.Time
 	if !req.OnHold && strings.TrimSpace(req.ExpiryTime) != "" {
@@ -781,11 +842,29 @@ func (h *Handler) handleCreateClient(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusInternalServerError, "internal_error", "client generation is unavailable")
 		return
 	}
-	existing, _ := h.deps.Store.ListClients(ctx, database.ClientFilter{InboundID: inb.ID})
+	existing, err := h.deps.Store.ListClients(ctx, database.ClientFilter{InboundID: inb.ID})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load existing clients")
+		return
+	}
 	cfgJSON, err := h.deps.GenerateClientConfig(inb, req.Name, maxDevices, existing)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to generate client credentials")
 		return
+	}
+	extraConfigs := make([]string, 0, len(inboundsList)-1)
+	for _, extraInb := range inboundsList[1:] {
+		extraExisting, listErr := h.deps.Store.ListClients(ctx, database.ClientFilter{InboundID: extraInb.ID})
+		if listErr != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to load existing clients")
+			return
+		}
+		extraCfg, genErr := h.deps.GenerateClientConfig(extraInb, req.Name, maxDevices, extraExisting)
+		if genErr != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to generate client credentials")
+			return
+		}
+		extraConfigs = append(extraConfigs, extraCfg)
 	}
 	token, err := crypto.RandomTokenHex(16)
 	if err != nil {
@@ -820,20 +899,24 @@ func (h *Handler) handleCreateClient(w http.ResponseWriter, r *http.Request, p *
 		return
 	}
 	syncedNodes := map[int64]bool{inb.NodeID: true}
-	for _, extraInb := range inboundsList[1:] {
-		extraExisting, _ := h.deps.Store.ListClients(ctx, database.ClientFilter{InboundID: extraInb.ID})
-		extraCfg, gErr := h.deps.GenerateClientConfig(extraInb, req.Name, maxDevices, extraExisting)
-		if gErr != nil {
-			continue
-		}
+	for idx, extraInb := range inboundsList[1:] {
 		if _, uErr := h.deps.Store.UpsertClientInbound(ctx, &models.ClientInbound{
 			ClientID:   id,
 			InboundID:  extraInb.ID,
-			ConfigJSON: extraCfg,
+			ConfigJSON: extraConfigs[idx],
 			Enabled:    enabled,
-		}); uErr == nil {
-			syncedNodes[extraInb.NodeID] = true
+		}); uErr != nil {
+			_ = h.deps.Store.SoftDeleteClient(ctx, id)
+			if h.deps.PushSync != nil {
+				for nodeID := range syncedNodes {
+					h.deps.PushSync(ctx, nodeID)
+				}
+				h.deps.PushSync(ctx, extraInb.NodeID)
+			}
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to attach all requested inbounds")
+			return
 		}
+		syncedNodes[extraInb.NodeID] = true
 	}
 	created, err := h.deps.Store.GetClientByID(ctx, id)
 	if err != nil {
@@ -922,8 +1005,13 @@ func (h *Handler) handleUpdateClient(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusBadRequest, "invalid_body", "invalid request body")
 		return
 	}
-	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-		c.EmailOrName = strings.TrimSpace(*req.Name)
+	if req.Name != nil {
+		name := cleanPublicClientName(*req.Name)
+		if name == "" || len(name) > 128 {
+			writeError(w, http.StatusBadRequest, "invalid_body", "name must be 1 to 128 characters")
+			return
+		}
+		c.EmailOrName = name
 	}
 	if req.TrafficLimitBytes != nil {
 		if *req.TrafficLimitBytes < 0 {
@@ -954,9 +1042,17 @@ func (h *Handler) handleUpdateClient(w http.ResponseWriter, r *http.Request, p *
 		c.OnHold = *req.OnHold
 	}
 	if req.OnHoldDurationSec != nil {
+		if *req.OnHoldDurationSec < 0 || *req.OnHoldDurationSec > 3153600000 {
+			writeError(w, http.StatusBadRequest, "invalid_body", "on_hold_duration_sec is out of range")
+			return
+		}
 		c.OnHoldDurationSec = *req.OnHoldDurationSec
 	}
-	if req.MaxDevices != nil && *req.MaxDevices > 0 && *req.MaxDevices <= 10 {
+	if req.MaxDevices != nil {
+		if *req.MaxDevices < 1 || *req.MaxDevices > 10 {
+			writeError(w, http.StatusBadRequest, "invalid_body", "max_devices must be between 1 and 10")
+			return
+		}
 		c.MaxDevices = *req.MaxDevices
 	}
 	if req.Enabled != nil {
@@ -982,9 +1078,7 @@ func (h *Handler) handleUpdateClient(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to reload client")
 		return
 	}
-	if h.deps.PushSync != nil {
-		h.deps.PushSync(r.Context(), updated.NodeID)
-	}
+	h.pushSyncForClient(r.Context(), updated.ID, updated.NodeID)
 	writeJSON(w, http.StatusOK, map[string]any{"client": h.toClientView(r.Context(), updated)})
 }
 
@@ -1010,8 +1104,8 @@ func (h *Handler) handleRenewClient(w http.ResponseWriter, r *http.Request, p *p
 		writeError(w, http.StatusBadRequest, "invalid_body", "invalid request body")
 		return
 	}
-	if req.AddTrafficBytes < 0 || req.AddDays < 0 {
-		writeError(w, http.StatusBadRequest, "invalid_body", "add_traffic_bytes and add_days must be non-negative")
+	if req.AddTrafficBytes < 0 || req.AddDays < 0 || req.AddDays > 36500 {
+		writeError(w, http.StatusBadRequest, "invalid_body", "add_traffic_bytes and add_days are out of range")
 		return
 	}
 	if req.TrafficLimitBytes != nil {
@@ -1021,6 +1115,10 @@ func (h *Handler) handleRenewClient(w http.ResponseWriter, r *http.Request, p *p
 		}
 		c.TrafficLimitBytes = *req.TrafficLimitBytes
 	} else if req.AddTrafficBytes > 0 {
+		if c.TrafficLimitBytes > math.MaxInt64-req.AddTrafficBytes {
+			writeError(w, http.StatusBadRequest, "invalid_body", "traffic limit would overflow")
+			return
+		}
 		if c.TrafficLimitBytes > 0 {
 			c.TrafficLimitBytes += req.AddTrafficBytes
 		} else {
@@ -1047,7 +1145,12 @@ func (h *Handler) handleRenewClient(w http.ResponseWriter, r *http.Request, p *p
 		}
 	} else if req.AddDays > 0 {
 		if c.OnHold && c.FirstConnectedAt == nil {
-			c.OnHoldDurationSec += int64(req.AddDays) * 86400
+			addSec := int64(req.AddDays) * 86400
+			if c.OnHoldDurationSec < 0 || c.OnHoldDurationSec > 3153600000-addSec {
+				writeError(w, http.StatusBadRequest, "invalid_body", "on-hold duration would overflow")
+				return
+			}
+			c.OnHoldDurationSec += addSec
 		} else {
 			base := now
 			if c.ExpiryTime != nil && c.ExpiryTime.After(now) {
@@ -1100,17 +1203,7 @@ func (h *Handler) handleRenewClient(w http.ResponseWriter, r *http.Request, p *p
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to reload client")
 		return
 	}
-	if h.deps.PushSync != nil {
-		if nodeIDs, nErr := h.deps.Store.ListNodeIDsForClient(ctx, updated.ID); nErr == nil && len(nodeIDs) > 0 {
-			for _, nid := range nodeIDs {
-				if nid > 0 {
-					h.deps.PushSync(ctx, nid)
-				}
-			}
-		} else {
-			h.deps.PushSync(ctx, updated.NodeID)
-		}
-	}
+	h.pushSyncForClient(ctx, updated.ID, updated.NodeID)
 	writeJSON(w, http.StatusOK, map[string]any{"client": h.toClientView(ctx, updated)})
 }
 
@@ -1130,9 +1223,7 @@ func (h *Handler) handleResetTraffic(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to reset traffic")
 		return
 	}
-	if h.deps.PushSync != nil {
-		h.deps.PushSync(r.Context(), c.NodeID)
-	}
+	h.pushSyncForClient(r.Context(), c.ID, c.NodeID)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "reset"})
 }
 
@@ -1158,9 +1249,7 @@ func (h *Handler) handleToggleClient(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to toggle client")
 		return
 	}
-	if h.deps.PushSync != nil {
-		h.deps.PushSync(r.Context(), c.NodeID)
-	}
+	h.pushSyncForClient(r.Context(), c.ID, c.NodeID)
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": next})
 }
 
@@ -1176,9 +1265,7 @@ func (h *Handler) handleDeleteClient(w http.ResponseWriter, r *http.Request, p *
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to delete client")
 		return
 	}
-	if h.deps.PushSync != nil {
-		h.deps.PushSync(r.Context(), c.NodeID)
-	}
+	h.pushSyncForClient(r.Context(), c.ID, c.NodeID)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
 }
 
@@ -1370,6 +1457,19 @@ func (h *Handler) handleUpdateAdmin(w http.ResponseWriter, r *http.Request, p *p
 	if req.Enabled != nil {
 		admin.Enabled = *req.Enabled
 	}
+	var passwordHash string
+	if req.Password != nil {
+		if *req.Password == "" {
+			writeError(w, http.StatusBadRequest, "invalid_body", "password must not be empty")
+			return
+		}
+		hash, err := crypto.HashPassword(*req.Password)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
+			return
+		}
+		passwordHash = hash
+	}
 	if err := h.deps.Store.UpdateAdmin(r.Context(), admin); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			writeError(w, http.StatusConflict, "conflict", "custom path already exists")
@@ -1378,13 +1478,8 @@ func (h *Handler) handleUpdateAdmin(w http.ResponseWriter, r *http.Request, p *p
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to update admin")
 		return
 	}
-	if req.Password != nil && *req.Password != "" {
-		hash, err := crypto.HashPassword(*req.Password)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_body", err.Error())
-			return
-		}
-		if err := h.deps.Store.UpdateAdminPassword(r.Context(), admin.ID, hash); err != nil {
+	if passwordHash != "" {
+		if err := h.deps.Store.UpdateAdminPassword(r.Context(), admin.ID, passwordHash); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to update password")
 			return
 		}

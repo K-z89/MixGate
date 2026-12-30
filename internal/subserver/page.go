@@ -309,7 +309,9 @@ func kindLabel(kind string) string {
 
 func newNonce() string {
 	buf := make([]byte, 16)
-	_, _ = rand.Read(buf)
+	if _, err := rand.Read(buf); err != nil {
+		panic("crypto/rand unavailable")
+	}
 	return base64.RawURLEncoding.EncodeToString(buf)
 }
 

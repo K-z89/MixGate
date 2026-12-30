@@ -84,7 +84,7 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['admins'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to create admin'),
+    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
   });
 
   const updateMutation = useMutation({
@@ -94,7 +94,7 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['admins'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to update admin'),
+    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
   });
 
   const deleteMutation = useMutation({
@@ -109,7 +109,7 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
       setResetTarget(null);
       setResetPasswordVal('');
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to reset password'),
+    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
   });
 
   const openCreate = () => {
@@ -343,6 +343,7 @@ export function AdminsPage({ currentAdmin }: AdminsPageProps) {
               <Input
                 required
                 minLength={3}
+                maxLength={64}
                 value={form.username}
                 onChange={(e) => setForm({ ...form, username: e.target.value })}
               />

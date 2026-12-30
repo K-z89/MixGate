@@ -15,7 +15,7 @@ import {
   Trash,
   X,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api } from '../lib/api';
 import { useI18n } from '../i18n/I18nContext';
 import type { Admin, RoutingRule, WARPMode, WhitelistMode } from '../types';
 import { Badge, Button, Card, Input, Modal } from '../components/ui/Primitives';
@@ -56,6 +56,7 @@ function isValidIPOrCIDR(raw: string): boolean {
   const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
   if (ipv4Match) {
     for (let i = 1; i <= 4; i++) {
+      if (ipv4Match[i].length > 1 && ipv4Match[i].startsWith('0')) return false;
       const octet = Number.parseInt(ipv4Match[i], 10);
       if (octet < 0 || octet > 255) return false;
     }
@@ -68,7 +69,11 @@ function isValidIPOrCIDR(raw: string): boolean {
   }
 
   if (ip.includes(':')) {
-    if (!/^[0-9a-fA-F:]+$/.test(ip)) return false;
+    try {
+      new URL(`http://[${ip}]`);
+    } catch {
+      return false;
+    }
     if (prefixRaw !== undefined) {
       if (!/^\d{1,3}$/.test(prefixRaw)) return false;
       const p = Number.parseInt(prefixRaw, 10);
@@ -234,6 +239,15 @@ export function RoutingPage({ currentAdmin }: RoutingPageProps) {
 
   const saveMutation = useMutation({
     mutationFn: async () => {
+      const pendingDomain = domainInput.trim();
+      const pendingBlacklist = blacklistInput.trim();
+      const pendingWhitelist = whitelistInput.trim();
+      if (pendingBlacklist && !isValidIPOrCIDR(pendingBlacklist)) {
+        throw new Error(t.routing.invalidCidr);
+      }
+      if (pendingWhitelist && !isValidIPOrCIDR(pendingWhitelist)) {
+        throw new Error(t.routing.invalidCidr);
+      }
       const payload = {
         node_id: Number(form.nodeId),
         inbound_id: Number(form.inboundId),
@@ -242,9 +256,18 @@ export function RoutingPage({ currentAdmin }: RoutingPageProps) {
         warp_outbound_id:
           form.useWarp && form.warpOutboundId ? Number(form.warpOutboundId) : null,
         warp_mode: form.warpMode,
-        warp_domains: form.warpDomains,
-        ip_blacklist: form.ipBlacklist,
-        ip_whitelist: form.ipWhitelist,
+        warp_domains:
+          pendingDomain && !form.warpDomains.includes(pendingDomain)
+            ? [...form.warpDomains, pendingDomain]
+            : form.warpDomains,
+        ip_blacklist:
+          pendingBlacklist && !form.ipBlacklist.includes(pendingBlacklist)
+            ? [...form.ipBlacklist, pendingBlacklist]
+            : form.ipBlacklist,
+        ip_whitelist:
+          pendingWhitelist && !form.ipWhitelist.includes(pendingWhitelist)
+            ? [...form.ipWhitelist, pendingWhitelist]
+            : form.ipWhitelist,
         whitelist_mode: form.whitelistMode,
         block_private_ips: form.blockPrivateIps,
         enabled: form.enabled,
@@ -262,7 +285,7 @@ export function RoutingPage({ currentAdmin }: RoutingPageProps) {
       setFormError('');
     },
     onError: (err) => {
-      setFormError(err instanceof ApiError ? err.message : 'Failed to save routing rule');
+      setFormError(err instanceof Error ? err.message : t.operationFailed);
     },
   });
 

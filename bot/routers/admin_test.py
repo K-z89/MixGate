@@ -128,31 +128,6 @@ def get_bot() -> Optional[Bot]:
         return None
 
 
-class _LogSystemProxy:
-    def __bool__(self):
-        try:
-            import main
-            return bool(getattr(main, "log_system", None))
-        except Exception:
-            return False
-
-    def __getattr__(self, name):
-        import main
-        ls = getattr(main, "log_system", None)
-        if ls is not None:
-            return getattr(ls, name)
-        raise AttributeError(name)
-
-
-log_system = _LogSystemProxy()
-
-def create_order(*args, **kwargs):
-    import main
-    if hasattr(main, "create_order"):
-        return main.create_order(*args, **kwargs)
-
-
-
 from services.panel_api import panel_get_inbounds
 
 

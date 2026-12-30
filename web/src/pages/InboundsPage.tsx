@@ -383,7 +383,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['inbounds'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to create inbound'),
+    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
   });
 
   const updateMutation = useMutation({
@@ -393,7 +393,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['inbounds'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to update inbound'),
+    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
   });
 
   const deleteMutation = useMutation({
@@ -415,7 +415,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       setModalOpen(false);
       setActionBanner({ type: 'ok', text: t.inbounds.remoteInboundSaved });
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to create remote inbound'),
+    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
   });
 
   const updateRemoteMutation = useMutation({
@@ -434,7 +434,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       setEditingRemote(null);
       setActionBanner({ type: 'ok', text: t.inbounds.remoteInboundSaved });
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to update remote inbound'),
+    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
   });
 
   const toggleRemoteMutation = useMutation({
@@ -444,7 +444,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['remote-inbounds', vars.panelId] });
     },
     onError: (err) =>
-      setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : 'Failed to toggle remote inbound' }),
+      setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : t.operationFailed }),
   });
 
   const deleteRemoteMutation = useMutation({
@@ -455,7 +455,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['node-panels'] });
     },
     onError: (err) =>
-      setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : 'Failed to delete remote inbound' }),
+      setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : t.operationFailed }),
   });
 
   const resetTrafficMutation = useMutation({
@@ -470,7 +470,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       setActionBanner({ type: 'ok', text: t.inbounds.clonedOk });
     },
     onError: (err) =>
-      setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : 'Failed to clone inbound' }),
+      setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : t.operationFailed }),
   });
 
   const bulkMutation = useMutation({
@@ -483,7 +483,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       });
     },
     onError: (err) =>
-      setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : 'Bulk action failed' }),
+      setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : t.operationFailed }),
   });
 
   const applyAmneziaPreset = (mode: 'recommended' | 'stealth' | 'random') => {
@@ -610,7 +610,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       }
       return res.results;
     } catch (err) {
-      setFormError(err instanceof ApiError ? err.message : 'REALITY probe failed');
+      setFormError(err instanceof ApiError ? err.message : t.operationFailed);
       return [];
     } finally {
       setProbing(false);
@@ -971,7 +971,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
         setListenPort(String(res.port ?? '20443'));
       }
     } catch (err) {
-      setFormError(err instanceof ApiError ? err.message : 'Keygen failed');
+      setFormError(err instanceof ApiError ? err.message : t.operationFailed);
     }
   };
 
@@ -1151,18 +1151,24 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
     e.preventDefault();
     setFormError('');
     if (!editing && !nodeId) {
-      setFormError('Target node is required');
+      setFormError(t.requiredField.replace('{field}', t.node));
       setActiveTab('basic');
       return;
     }
     if (!tag.trim()) {
-      setFormError('Remark / Tag is required');
+      setFormError(t.requiredField.replace('{field}', t.inbounds.tag));
       setActiveTab('basic');
       return;
     }
     if (protocol === 'amneziawg' && awgErrors.length > 0) {
       setFormError(awgErrors[0]);
       setActiveTab('security');
+      return;
+    }
+    const listenPortNum = Number(listenPort);
+    if (!Number.isInteger(listenPortNum) || listenPortNum < 1 || listenPortNum > 65535) {
+      setFormError(t.invalidPort);
+      setActiveTab('basic');
       return;
     }
     const coefficientNum = Number(trafficCoefficient);
@@ -1190,7 +1196,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
           tag: tag.trim(),
           remark: remark.trim(),
           protocol,
-          listen_port: Number(listenPort),
+          listen_port: listenPortNum,
           settings,
           enabled,
         },
@@ -1202,7 +1208,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
           tag: tag.trim(),
           remark: remark.trim(),
           protocol,
-          listen_port: Number(listenPort),
+          listen_port: listenPortNum,
           sub_order: subOrderNum,
           settings,
           accept_proxy_protocol: acceptProxyProto,
@@ -1217,7 +1223,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
       const panelId = Number(nodeId.slice(6));
       const targetPanel = (nodePanelsQuery.data?.panels ?? []).find((p) => p.id === panelId);
       if (!targetPanel) {
-        setFormError('Target panel not found');
+        setFormError(t.noData);
         setActiveTab('basic');
         return;
       }
@@ -1245,7 +1251,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
           tag: tag.trim(),
           remark: remark.trim() || undefined,
           protocol,
-          listen_port: Number(listenPort),
+          listen_port: listenPortNum,
           settings,
           enabled,
         },
@@ -1256,7 +1262,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
         tag: tag.trim(),
         remark: remark.trim(),
         protocol,
-        listen_port: Number(listenPort),
+        listen_port: listenPortNum,
         sub_order: subOrderNum,
         settings,
         accept_proxy_protocol: acceptProxyProto,
@@ -1430,7 +1436,7 @@ export function InboundsPage({ currentAdmin }: InboundsPageProps) {
         setExportedLinks(res.links ?? []);
         setExportModalOpen(true);
       } catch (err) {
-        setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : 'Export failed' });
+        setActionBanner({ type: 'err', text: err instanceof ApiError ? err.message : t.operationFailed });
       } finally {
         setExportingLinks(false);
       }

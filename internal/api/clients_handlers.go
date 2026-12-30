@@ -69,8 +69,8 @@ func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(searchQuery) == "" {
 		searchQuery = r.URL.Query().Get("search")
 	}
-	if len(searchQuery) > 128 {
-		searchQuery = searchQuery[:128]
+	if len([]rune(searchQuery)) > 128 {
+		searchQuery = string([]rune(searchQuery)[:128])
 	}
 
 	filter := database.ClientFilter{
@@ -171,14 +171,17 @@ func (s *Server) handleGetClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "access denied")
 		return
 	}
-	if attached, aErr := s.store.ListClientInboundsByClient(r.Context(), client.ID); aErr == nil {
-		client.AttachedInbounds = attached
-		ids := make([]int64, 0, len(attached))
-		for _, ci := range attached {
-			ids = append(ids, ci.InboundID)
-		}
-		client.InboundIDs = ids
+	attached, aErr := s.store.ListClientInboundsByClient(r.Context(), client.ID)
+	if aErr != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load client inbounds")
+		return
 	}
+	client.AttachedInbounds = attached
+	ids := make([]int64, 0, len(attached))
+	for _, ci := range attached {
+		ids = append(ids, ci.InboundID)
+	}
+	client.InboundIDs = ids
 	s.enrichClientOnlineState(client)
 	writeJSON(w, http.StatusOK, map[string]any{"client": client})
 }
@@ -210,6 +213,14 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(targetInboundIDs) == 0 || req.EmailOrName == "" {
 		writeError(w, http.StatusBadRequest, "at least one inbound_id (or inbound_ids) and email_or_name are required")
+		return
+	}
+	if len(req.EmailOrName) > 128 || len(req.Note) > 1024 || len(targetInboundIDs) > 100 {
+		writeError(w, http.StatusBadRequest, "email_or_name, note, or inbound_ids is too large")
+		return
+	}
+	if req.GroupID != nil && *req.GroupID < 0 {
+		writeError(w, http.StatusBadRequest, "group_id must be positive")
 		return
 	}
 
@@ -244,16 +255,17 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if req.TrafficLimitBytes < 0 || req.OnHoldDurationSec < 0 {
-		writeError(w, http.StatusBadRequest, "traffic_limit_bytes and on_hold_duration_sec cannot be negative")
+	if req.TrafficLimitBytes < 0 || req.OnHoldDurationSec < 0 || req.OnHoldDurationSec > 3153600000 {
+		writeError(w, http.StatusBadRequest, "traffic_limit_bytes or on_hold_duration_sec is out of range")
+		return
+	}
+	if req.MaxDevices < 0 || req.MaxDevices > 10 {
+		writeError(w, http.StatusBadRequest, "max_devices must be between 1 and 10")
 		return
 	}
 	maxDevices := req.MaxDevices
-	if maxDevices <= 0 {
+	if maxDevices == 0 {
 		maxDevices = 1
-	}
-	if maxDevices > 10 {
-		maxDevices = 10
 	}
 
 	perInboundCfg := make([]string, len(inboundsList))
@@ -337,7 +349,10 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 			ConfigJSON: perInboundCfg[idx],
 			Enabled:    enabled,
 		}); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to attach inbound: "+err.Error())
+			_ = s.store.SoftDeleteClient(r.Context(), id)
+			nodesToSync[inb.NodeID] = true
+			s.syncNodeSet(r.Context(), nodesToSync)
+			writeError(w, http.StatusInternalServerError, "failed to attach all requested inbounds")
 			return
 		}
 		nodesToSync[inb.NodeID] = true
@@ -398,9 +413,23 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 
 	nodesToSync := make(map[int64]bool)
 	s.collectClientNodes(r.Context(), existing.ID, nodesToSync)
+	original := *existing
+	if existing.GroupID != nil {
+		groupID := *existing.GroupID
+		original.GroupID = &groupID
+	}
+	if existing.ExpiryTime != nil {
+		expiry := *existing.ExpiryTime
+		original.ExpiryTime = &expiry
+	}
 
 	if strings.TrimSpace(req.EmailOrName) != "" {
-		existing.EmailOrName = strings.TrimSpace(req.EmailOrName)
+		name := stripControlChars(req.EmailOrName)
+		if name == "" || len(name) > 128 {
+			writeError(w, http.StatusBadRequest, "email_or_name must be 1 to 128 characters")
+			return
+		}
+		existing.EmailOrName = name
 	}
 	if req.GroupID != nil {
 		if *req.GroupID <= 0 {
@@ -415,6 +444,10 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.Note != nil {
+		if len(*req.Note) > 1024 {
+			writeError(w, http.StatusBadRequest, "note must be 1024 characters or fewer")
+			return
+		}
 		existing.Note = strings.TrimSpace(*req.Note)
 	}
 	if req.TrafficLimitBytes != nil {
@@ -428,8 +461,8 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		existing.OnHold = *req.OnHold
 	}
 	if req.OnHoldDurationSec != nil {
-		if *req.OnHoldDurationSec < 0 {
-			writeError(w, http.StatusBadRequest, "on_hold_duration_sec cannot be negative")
+		if *req.OnHoldDurationSec < 0 || *req.OnHoldDurationSec > 3153600000 {
+			writeError(w, http.StatusBadRequest, "on_hold_duration_sec is out of range")
 			return
 		}
 		existing.OnHoldDurationSec = *req.OnHoldDurationSec
@@ -448,12 +481,12 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 			existing.ExpiryTime = &utc
 		}
 	}
-	if req.MaxDevices != nil && *req.MaxDevices > 0 {
-		if *req.MaxDevices > 10 {
-			existing.MaxDevices = 10
-		} else {
-			existing.MaxDevices = *req.MaxDevices
+	if req.MaxDevices != nil {
+		if *req.MaxDevices < 1 || *req.MaxDevices > 10 {
+			writeError(w, http.StatusBadRequest, "max_devices must be between 1 and 10")
+			return
 		}
+		existing.MaxDevices = *req.MaxDevices
 	}
 	if req.Enabled != nil {
 		if *req.Enabled && admin.Role != models.RoleSuperAdmin {
@@ -461,13 +494,23 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusForbidden, err.Error())
 				return
 			}
+			if err := checkResellerClientExpiry(admin, existing.ExpiryTime, existing.OnHold, existing.OnHoldDurationSec, existing.FirstConnectedAt); err != nil {
+				writeError(w, http.StatusForbidden, err.Error())
+				return
+			}
 		}
 		existing.Enabled = *req.Enabled
 	}
 
+	type pendingClientAttachment struct {
+		inbound *models.Inbound
+		config  string
+	}
+	pendingAttachments := make([]pendingClientAttachment, 0)
+	detachments := make([]models.ClientInbound, 0)
 	if req.InboundIDs != nil {
-		if len(req.InboundIDs) == 0 {
-			writeError(w, http.StatusBadRequest, "at least one inbound must remain attached")
+		if len(req.InboundIDs) == 0 || len(req.InboundIDs) > 100 {
+			writeError(w, http.StatusBadRequest, "inbound_ids must contain 1 to 100 inbounds")
 			return
 		}
 		desiredSet := make(map[int64]bool, len(req.InboundIDs))
@@ -478,7 +521,6 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		for _, ai := range existing.AttachedInbounds {
 			existingByInbound[ai.InboundID] = ai
 		}
-
 		for _, inbID := range req.InboundIDs {
 			if _, already := existingByInbound[inbID]; already {
 				continue
@@ -496,35 +538,27 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 			}
 			cfgJSON, err := s.generateConfigForInbound(r.Context(), inb, existing.EmailOrName, existing.MaxDevices)
 			if err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to provision inbound credentials: "+err.Error())
+				writeError(w, http.StatusInternalServerError, "failed to provision inbound credentials")
 				return
 			}
-			if _, err := s.store.UpsertClientInbound(r.Context(), &models.ClientInbound{
-				ClientID:   existing.ID,
-				InboundID:  inb.ID,
-				ConfigJSON: cfgJSON,
-				Enabled:    true,
-			}); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to attach inbound: "+err.Error())
-				return
-			}
+			pendingAttachments = append(pendingAttachments, pendingClientAttachment{inbound: inb, config: cfgJSON})
 			nodesToSync[inb.NodeID] = true
 		}
-
 		for oldInbID, oldCI := range existingByInbound {
 			if !desiredSet[oldInbID] {
-				_ = s.store.DeleteClientInbound(r.Context(), existing.ID, oldInbID)
+				detachments = append(detachments, oldCI)
 				nodesToSync[oldCI.NodeID] = true
 			}
 		}
-
 		if !desiredSet[existing.InboundID] {
 			newPrimaryID := req.InboundIDs[0]
 			existing.InboundID = newPrimaryID
-			if ciList, listErr := s.store.ListClientInboundsByClient(r.Context(), existing.ID); listErr == nil {
-				for _, ci := range ciList {
-					if ci.InboundID == newPrimaryID {
-						existing.ConfigJSON = ci.ConfigJSON
+			if ci, ok := existingByInbound[newPrimaryID]; ok {
+				existing.ConfigJSON = ci.ConfigJSON
+			} else {
+				for _, pending := range pendingAttachments {
+					if pending.inbound.ID == newPrimaryID {
+						existing.ConfigJSON = pending.config
 						break
 					}
 				}
@@ -539,6 +573,34 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "failed to update client")
 		return
+	}
+	attachedNow := make([]models.ClientInbound, 0, len(pendingAttachments))
+	detachedNow := make([]models.ClientInbound, 0, len(detachments))
+	rollbackAttachments := func() {
+		for _, attached := range attachedNow {
+			_ = s.store.DeleteClientInbound(r.Context(), existing.ID, attached.InboundID)
+		}
+		for _, detached := range detachedNow {
+			_, _ = s.store.UpsertClientInbound(r.Context(), &models.ClientInbound{ClientID: existing.ID, InboundID: detached.InboundID, ConfigJSON: detached.ConfigJSON, Enabled: detached.Enabled})
+		}
+		_ = s.store.UpdateClient(r.Context(), &original)
+		s.syncNodeSet(r.Context(), nodesToSync)
+	}
+	for _, pending := range pendingAttachments {
+		if _, err := s.store.UpsertClientInbound(r.Context(), &models.ClientInbound{ClientID: existing.ID, InboundID: pending.inbound.ID, ConfigJSON: pending.config, Enabled: existing.Enabled}); err != nil {
+			rollbackAttachments()
+			writeError(w, http.StatusInternalServerError, "failed to attach all requested inbounds")
+			return
+		}
+		attachedNow = append(attachedNow, models.ClientInbound{ClientID: existing.ID, InboundID: pending.inbound.ID, ConfigJSON: pending.config, Enabled: existing.Enabled})
+	}
+	for _, detached := range detachments {
+		if err := s.store.DeleteClientInbound(r.Context(), existing.ID, detached.InboundID); err != nil {
+			rollbackAttachments()
+			writeError(w, http.StatusInternalServerError, "failed to detach all requested inbounds")
+			return
+		}
+		detachedNow = append(detachedNow, detached)
 	}
 	updated, err := s.store.GetClientByID(r.Context(), id)
 	if err != nil {
@@ -678,7 +740,10 @@ type fullClientExport struct {
 }
 
 func (s *Server) buildFullClientExport(ctx context.Context, client *models.Client) (*fullClientExport, error) {
-	attached, _ := s.store.ListClientInboundsByClient(ctx, client.ID)
+	attached, err := s.store.ListClientInboundsByClient(ctx, client.ID)
+	if err != nil {
+		return nil, err
+	}
 	if len(attached) == 0 {
 		attached = []models.ClientInbound{{
 			ClientID:   client.ID,
@@ -704,7 +769,7 @@ func (s *Server) buildFullClientExport(ctx context.Context, client *models.Clien
 		}
 		inb, err := s.store.GetInboundByID(ctx, ci.InboundID)
 		if err != nil || inb == nil {
-			continue
+			return nil, fmt.Errorf("load attached inbound %d: %w", ci.InboundID, err)
 		}
 		resolved = append(resolved, resolvedAttachment{ci: ci, inb: inb})
 	}
@@ -743,7 +808,10 @@ func (s *Server) buildFullClientExport(ctx context.Context, client *models.Clien
 			clientCopy.ConfigJSON = ci.ConfigJSON
 		}
 
-		hosts, _ := s.store.ListEnabledInboundHosts(ctx, inb.ID)
+		hosts, hostErr := s.store.ListEnabledInboundHosts(ctx, inb.ID)
+		if hostErr != nil {
+			return nil, hostErr
+		}
 		inbItems, pURI, qPayload := buildClientExportsWithHostsAndRemark(&clientCopy, inb, host, globalDNS, hosts, remarkSettings)
 		for idx := range inbItems {
 			inbItems[idx].InboundID = inb.ID
@@ -765,7 +833,10 @@ func (s *Server) buildFullClientExport(ctx context.Context, client *models.Clien
 		}
 	}
 
-	bindings, _ := s.store.ListRemoteClientBindingsByClient(ctx, client.ID)
+	bindings, err := s.store.ListRemoteClientBindingsByClient(ctx, client.ID)
+	if err != nil {
+		return nil, err
+	}
 	for _, b := range bindings {
 		if !b.Enabled {
 			continue
@@ -945,7 +1016,11 @@ func checkResellerClientExpiry(admin *models.Admin, expiry *time.Time, onHold bo
 		return nil
 	}
 	if onHold && firstConnectedAt == nil {
-		if onHoldDurationSec <= 0 || time.Now().UTC().Add(time.Duration(onHoldDurationSec)*time.Second).After(*admin.ExpiresAt) {
+		if onHoldDurationSec <= 0 {
+			return errors.New("client expiry exceeds the reseller expiry limit")
+		}
+		remaining := time.Until(*admin.ExpiresAt)
+		if remaining < 0 || onHoldDurationSec > int64(remaining/time.Second) {
 			return errors.New("client expiry exceeds the reseller expiry limit")
 		}
 		return nil
@@ -1009,7 +1084,10 @@ func generateClientConfigJSON(inb *models.Inbound, name string, maxDevices int, 
 		return string(raw), err
 
 	case "vless", "vmess":
-		inbSettings, _ := xray.ParseInboundSettings([]byte(inb.SettingsJSON))
+		inbSettings, parseErr := xray.ParseInboundSettings([]byte(inb.SettingsJSON))
+		if parseErr != nil {
+			return "", fmt.Errorf("parse xray inbound settings: %w", parseErr)
+		}
 		flow := ""
 		if inb.Protocol == "vless" {
 			flow = xray.EffectiveFlowWithSecurity("vless", inbSettings.Stream.Network, inbSettings.Stream.Security, inbSettings.Flow)
@@ -1029,7 +1107,11 @@ func generateClientConfigJSON(inb *models.Inbound, name string, maxDevices int, 
 
 	case "shadowsocks":
 		var inbSettings xray.InboundSettings
-		_ = json.Unmarshal([]byte(inb.SettingsJSON), &inbSettings)
+		if strings.TrimSpace(inb.SettingsJSON) != "" {
+			if err := json.Unmarshal([]byte(inb.SettingsJSON), &inbSettings); err != nil {
+				return "", fmt.Errorf("parse shadowsocks inbound settings: %w", err)
+			}
+		}
 		var pass string
 		if strings.HasPrefix(inbSettings.SSMethod, "2022-blake3-") {
 			size := 16
@@ -1037,7 +1119,9 @@ func generateClientConfigJSON(inb *models.Inbound, name string, maxDevices int, 
 				size = 32
 			}
 			buf := make([]byte, size)
-			_, _ = rand.Read(buf)
+			if _, err := rand.Read(buf); err != nil {
+				return "", err
+			}
 			pass = base64.StdEncoding.EncodeToString(buf)
 		} else {
 			var err error
@@ -1056,13 +1140,35 @@ func generateClientConfigJSON(inb *models.Inbound, name string, maxDevices int, 
 			return "", err
 		}
 		safeUser := sanitizeFilename(strings.ToLower(name))
+		if strings.Trim(safeUser, "_-.") == "" || safeUser == "config" {
+			suffix, suffixErr := crypto.RandomTokenHex(4)
+			if suffixErr != nil {
+				return "", suffixErr
+			}
+			safeUser = "user-" + suffix
+		}
+		for _, existingClient := range existing {
+			var existingCfg classicvpn.ClientConfig
+			if json.Unmarshal([]byte(existingClient.ConfigJSON), &existingCfg) == nil && strings.EqualFold(existingCfg.Username, safeUser) {
+				suffix, suffixErr := crypto.RandomTokenHex(3)
+				if suffixErr != nil {
+					return "", suffixErr
+				}
+				safeUser = safeUser + "-" + suffix
+				break
+			}
+		}
 		cfg := classicvpn.ClientConfig{Username: safeUser, Password: pass}
 		raw, err := json.Marshal(cfg)
 		return string(raw), err
 
 	case "mtproto":
 		var settings mtproto.InboundSettings
-		_ = json.Unmarshal([]byte(inb.SettingsJSON), &settings)
+		if strings.TrimSpace(inb.SettingsJSON) != "" {
+			if err := json.Unmarshal([]byte(inb.SettingsJSON), &settings); err != nil {
+				return "", fmt.Errorf("parse mtproto inbound settings: %w", err)
+			}
+		}
 		cfg := mtproto.ClientConfig{
 			BareSecret: settings.BareSecret,
 			Secret:     settings.Secret,
@@ -1071,8 +1177,10 @@ func generateClientConfigJSON(inb *models.Inbound, name string, maxDevices int, 
 		raw, err := json.Marshal(cfg)
 		return string(raw), err
 
-	default:
+	case "dokodemo":
 		return "{}", nil
+	default:
+		return "", fmt.Errorf("unsupported client protocol: %s", inb.Protocol)
 	}
 }
 
