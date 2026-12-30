@@ -171,8 +171,13 @@ func (s *Server) handleInstallNodeEngine(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusForbidden, "node is outside your allowed scope")
 		return
 	}
-	if s.hub == nil {
-		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable")
+	node, nodeErr := s.store.GetNodeByID(r.Context(), id)
+	if nodeErr != nil {
+		if errors.Is(nodeErr, database.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load node")
 		return
 	}
 	var req struct {
@@ -184,17 +189,38 @@ func (s *Server) handleInstallNodeEngine(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	eng := strings.ToLower(strings.TrimSpace(req.Engine))
+	if eng == "native" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"engine":    "native",
+			"installed": true,
+			"version":   node.AgentVersion,
+			"path":      "built-in",
+		})
+		return
+	}
 	if eng != "backhaul" && eng != "rathole" && eng != "gost" && eng != "udp2raw" {
-		writeError(w, http.StatusBadRequest, "engine must be backhaul, rathole, gost, or udp2raw")
+		writeError(w, http.StatusBadRequest, "engine must be native, backhaul, rathole, gost, or udp2raw")
 		return
 	}
 	if err := validateEngineVersion(req.Version); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if s.hub == nil {
+		writeError(w, http.StatusServiceUnavailable, "control plane hub unavailable; retry once the panel control plane is up")
+		return
+	}
+	if !s.hub.IsNodeConnected(id) {
+		writeError(w, http.StatusConflict, fmt.Sprintf("node %q is offline (agent not connected); bring the agent online, then retry installing %s", node.Name, eng))
+		return
+	}
 	resp, err := s.hub.InstallEngineOnNode(r.Context(), id, eng, strings.TrimSpace(req.Version))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		if strings.Contains(err.Error(), "not connected") {
+			writeError(w, http.StatusConflict, fmt.Sprintf("node %q went offline during install; bring the agent online, then retry installing %s", node.Name, eng))
+			return
+		}
+		writeError(w, http.StatusBadGateway, fmt.Sprintf("failed to install %s on node %q: %s", eng, node.Name, err.Error()))
 		return
 	}
 	if resp.Error != "" {

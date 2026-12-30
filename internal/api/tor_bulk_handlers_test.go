@@ -5,21 +5,29 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"mixgate/internal/models"
 	"mixgate/internal/torexit"
 )
 
 type torBulkResponse struct {
-	Created  []models.Outbound `json:"created"`
-	Results  []torBulkResult   `json:"results"`
-	Skipped  []torBulkResult   `json:"skipped"`
-	Errors   []torBulkResult   `json:"errors"`
-	Count    int               `json:"count"`
-	CreatedN int               `json:"created_count"`
-	SkippedN int               `json:"skipped_count"`
-	ErrorN   int               `json:"error_count"`
+	Created       []models.Outbound `json:"created"`
+	Results       []torBulkResult   `json:"results"`
+	Skipped       []torBulkResult   `json:"skipped"`
+	Errors        []torBulkResult   `json:"errors"`
+	Count         int               `json:"count"`
+	CreatedN      int               `json:"created_count"`
+	SkippedN      int               `json:"skipped_count"`
+	ErrorN        int               `json:"error_count"`
+	SyncCoalesced bool              `json:"sync_coalesced"`
+	TorCapacity   *struct {
+		MaxRunningInstances int    `json:"max_running_instances"`
+		Env                 string `json:"env"`
+		Note                string `json:"note"`
+	} `json:"tor_capacity"`
 }
 
 func torBulkSetup(t *testing.T) (http.Handler, string, []*http.Cookie, string, int64, interface {
@@ -197,10 +205,17 @@ func TestTorBulkDuplicatesAndExistingAreSkipped(t *testing.T) {
 
 func TestTorBulkAllCreatesEveryCountry(t *testing.T) {
 	handler, superPath, cookies, csrf, nodeID, store := torBulkSetup(t)
+	started := time.Now()
 	rec, resp := torBulkPost(t, handler, superPath, cookies, csrf, map[string]any{
 		"node_id": nodeID,
 		"all":     true,
 	})
+	if elapsed := time.Since(started); elapsed > 30*time.Second {
+		t.Fatalf("bulk all took %s; panel creation must stay fast and DB-only", elapsed)
+	}
+	if !resp.SyncCoalesced || resp.TorCapacity == nil || resp.TorCapacity.MaxRunningInstances <= 0 || resp.TorCapacity.Env != "MIXGATE_TOR_MAX_INSTANCES" || resp.TorCapacity.Note == "" {
+		t.Fatalf("bulk all must report coalesced sync and tor capacity guidance: %+v", resp.TorCapacity)
+	}
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("bulk all: %d %s", rec.Code, rec.Body.String())
 	}
@@ -240,5 +255,50 @@ func TestTorBulkValidation(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("%s: got %d %s, want 400", name, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestTorBulkConcurrentRequestsDoNotDuplicateOrCrash(t *testing.T) {
+	handler, superPath, cookies, csrf, nodeID, store := torBulkSetup(t)
+	payload := map[string]any{"node_id": nodeID, "all": true}
+	codes := make([]int, 4)
+	created := make([]int, 4)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			rec := doAuthedJSON(handler, http.MethodPost, superPath+"/api/outbounds/tor-bulk", cookies, csrf, payload)
+			codes[i] = rec.Code
+			if rec.Code == http.StatusOK || rec.Code == http.StatusCreated {
+				var resp torBulkResponse
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err == nil {
+					created[i] = resp.CreatedN
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	totalCreated := 0
+	for i, code := range codes {
+		if code != http.StatusOK && code != http.StatusCreated && code != http.StatusConflict {
+			t.Fatalf("concurrent bulk %d status = %d, want 200/201/409", i, code)
+		}
+		totalCreated += created[i]
+	}
+	want := len(torexit.Codes())
+	if totalCreated != want {
+		t.Fatalf("concurrent bulk created total = %d, want %d exactly once", totalCreated, want)
+	}
+	stored, err := store.ListOutbounds(context.Background(), nodeID, "tor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != want {
+		t.Fatalf("stored tor outbounds = %d, want %d without duplicates", len(stored), want)
+	}
+	rec, resp := torBulkPost(t, handler, superPath, cookies, csrf, payload)
+	if rec.Code != http.StatusOK || resp.CreatedN != 0 || resp.SkippedN != want {
+		t.Fatalf("idempotent re-run after concurrency: %d %+v", rec.Code, resp)
 	}
 }

@@ -71,7 +71,7 @@ func TestValidateNewOutboundProtocols(t *testing.T) {
 
 func TestValidateWireGuardPreservesProviderMetadata(t *testing.T) {
 	normalized, err := validateAndNormalizeOutboundSettings("wireguard", json.RawMessage(`{
-		"secretKey":"secret","publicKey":"public","presharedKey":"psk",
+		"secretKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","publicKey":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","presharedKey":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
 		"endpoint":"nl.example.com:51820","localAddresses":["10.0.0.2/32"],
 		"provider":"nordvpn","countryCode":"nl","countryName":"Netherlands","city":"Amsterdam","source":"api"
 	}`))
@@ -83,7 +83,7 @@ func TestValidateWireGuardPreservesProviderMetadata(t *testing.T) {
 			t.Fatalf("normalized %s missing %s", normalized, want)
 		}
 	}
-	warp, err := validateAndNormalizeOutboundSettings("warp", json.RawMessage(`{"secretKey":"secret","provider":"warp","countryCode":"de","source":"register"}`))
+	warp, err := validateAndNormalizeOutboundSettings("warp", json.RawMessage(`{"secretKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","provider":"warp","countryCode":"de","source":"register"}`))
 	if err != nil {
 		t.Fatal(err)
 	}

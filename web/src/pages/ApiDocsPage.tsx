@@ -109,7 +109,12 @@ function readCsrfCookie(): string {
   for (const part of parts) {
     const [k, ...rest] = part.trim().split('=');
     if (k === 'mg_csrf') {
-      return decodeURIComponent(rest.join('='));
+      const raw = rest.join('=');
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
     }
   }
   return '';
@@ -219,7 +224,7 @@ function buildResolvedPath(
     const val = (values[p.name] ?? '').trim();
     if (p.in === 'path') {
       const replacement = val || `{${p.name}}`;
-      finalPath = finalPath.replace(`{${p.name}}`, encodeURIComponent(replacement));
+      finalPath = finalPath.split(`{${p.name}}`).join(encodeURIComponent(replacement));
     } else if (p.in === 'query' && val !== '') {
       query.set(p.name, val);
     }
@@ -249,10 +254,12 @@ function generateCodeSnippet(
   const authHeaderName = botApi && token.startsWith('mgapi_') ? 'X-API-Key' : 'Authorization';
   const authHeaderVal = authHeaderName === 'X-API-Key' ? token : `Bearer ${token}`;
 
+  const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+  const jsonQuote = (value: string) => JSON.stringify(value);
   if (lang === 'curl') {
-    const lines = [`curl -X ${upper} "${fullUrl}" \\`];
+    const lines = [`curl -X ${upper} ${shellQuote(fullUrl)} \\`];
     if (useBearer) {
-      lines.push(`  -H "${authHeaderName}: ${authHeaderVal}"`);
+      lines.push(`  -H ${shellQuote(`${authHeaderName}: ${authHeaderVal}`)}`);
     } else {
       lines.push('  -b "mg_session=<session_cookie>" \\');
       lines.push('  -H "X-CSRF-Token: <csrf_cookie>"');
@@ -260,21 +267,21 @@ function generateCodeSnippet(
     if (hasBody && cleanBody) {
       lines[lines.length - 1] += ' \\';
       lines.push('  -H "Content-Type: application/json" \\');
-      lines.push(`  -d '${cleanBody.replace(/'/g, "'\\''")}'`);
+      lines.push(`  -d ${shellQuote(cleanBody)}`);
     }
     return lines.join('\n');
   }
 
   if (lang === 'python') {
-    const lines = ['import requests', '', `url = "${fullUrl}"`];
+    const lines = ['import json', 'import requests', '', `url = ${jsonQuote(fullUrl)}`];
     if (useBearer) {
-      lines.push(`headers = {"${authHeaderName}": "${authHeaderVal}"}`);
+      lines.push(`headers = {${jsonQuote(authHeaderName)}: ${jsonQuote(authHeaderVal)}}`);
     } else {
       lines.push('headers = {"X-CSRF-Token": "<csrf_cookie>"}');
       lines.push('cookies = {"mg_session": "<session_cookie>"}');
     }
     if (hasBody && cleanBody) {
-      lines.push(`payload = ${cleanBody}`);
+      lines.push(`payload = json.loads(${jsonQuote(cleanBody)})`);
       lines.push(
         useBearer
           ? `resp = requests.request("${upper}", url, headers=headers, json=payload, timeout=15)`
@@ -293,16 +300,27 @@ function generateCodeSnippet(
 
   if (lang === 'node') {
     const lines = [
-      `const res = await fetch("${fullUrl}", {`,
+      `const res = await fetch(${jsonQuote(fullUrl)}, {`,
       `  method: "${upper}",`,
       '  headers: {',
       ...(useBearer
-        ? [`    "${authHeaderName}": "${authHeaderVal}",`]
+        ? [`    ${jsonQuote(authHeaderName)}: ${jsonQuote(authHeaderVal)},`]
         : ['    "X-CSRF-Token": "<csrf_cookie>",']),
       ...(hasBody && cleanBody ? ['    "Content-Type": "application/json",'] : []),
       '  },',
       ...(!useBearer ? ['  credentials: "include",'] : []),
-      ...(hasBody && cleanBody ? [`  body: JSON.stringify(${cleanBody}),`] : []),
+      ...(hasBody && cleanBody
+        ? [
+            (() => {
+              try {
+                JSON.parse(cleanBody);
+                return `  body: JSON.stringify(${cleanBody}),`;
+              } catch {
+                return `  body: ${jsonQuote(cleanBody)},`;
+              }
+            })(),
+          ]
+        : []),
       '});',
       'const data = await res.json();',
       'console.log(res.status, data);',
@@ -324,13 +342,13 @@ function generateCodeSnippet(
   ];
   if (hasBody && cleanBody) {
     goLines.push(`\tbody := strings.NewReader(${JSON.stringify(cleanBody)})`);
-    goLines.push(`\treq, _ := http.NewRequest("${upper}", "${fullUrl}", body)`);
+    goLines.push(`\treq, _ := http.NewRequest(${jsonQuote(upper)}, ${jsonQuote(fullUrl)}, body)`);
     goLines.push('\treq.Header.Set("Content-Type", "application/json")');
   } else {
-    goLines.push(`\treq, _ := http.NewRequest("${upper}", "${fullUrl}", nil)`);
+    goLines.push(`\treq, _ := http.NewRequest(${jsonQuote(upper)}, ${jsonQuote(fullUrl)}, nil)`);
   }
   if (useBearer) {
-    goLines.push(`\treq.Header.Set("${authHeaderName}", "${authHeaderVal}")`);
+    goLines.push(`\treq.Header.Set(${jsonQuote(authHeaderName)}, ${jsonQuote(authHeaderVal)})`);
   } else {
     goLines.push('\treq.Header.Set("X-CSRF-Token", "<csrf_cookie>")');
     goLines.push('\treq.Header.Set("Cookie", "mg_session=<session_cookie>")');
@@ -588,7 +606,35 @@ export function ApiDocsPage() {
   };
 
   const handleRunLive = async (ep: EndpointEntry) => {
+    if (runners[ep.id]?.pending) return;
     const params = ep.op.parameters ?? [];
+    const missingRequired = params.filter(
+      (param) => param.required && !(paramDrafts[ep.id]?.[param.name] ?? '').trim(),
+    );
+    if (missingRequired.length > 0) {
+      setRunners((prev) => ({
+        ...prev,
+        [ep.id]: {
+          pending: false,
+          status: 0,
+          latencyMs: 0,
+          body: t.requiredField.replace('{field}', missingRequired.map((param) => param.name).join(', ')),
+        },
+      }));
+      return;
+    }
+    const draftBody = bodyDrafts[ep.id] ?? '';
+    if (draftBody.trim()) {
+      try {
+        JSON.parse(draftBody);
+      } catch {
+        setRunners((prev) => ({
+          ...prev,
+          [ep.id]: { pending: false, status: 0, latencyMs: 0, body: t.invalidJson },
+        }));
+        return;
+      }
+    }
     const currentParams = paramDrafts[ep.id] ?? {};
     const targetPath = buildResolvedPath(ep.path, params, currentParams);
     const method = ep.method.toUpperCase();
@@ -650,7 +696,7 @@ export function ApiDocsPage() {
           pending: false,
           status: 0,
           latencyMs: elapsed,
-          body: err instanceof Error ? err.message : 'Network error',
+          body: err instanceof Error ? err.message : t.operationFailed,
         },
       }));
     }
@@ -996,8 +1042,19 @@ export function ApiDocsPage() {
         })}
 
         {visibleEndpoints.length === 0 && (
-          <Card className="p-8 text-center text-xs text-inkMuted">
-            {t.apiDocs.noRoutesInCategory}
+          <Card className="space-y-3 p-8 text-center text-xs text-inkMuted">
+            <p>
+              {specQuery.isLoading
+                ? t.loading
+                : specQuery.isError
+                  ? t.loadFailed
+                  : t.apiDocs.noRoutesInCategory}
+            </p>
+            {specQuery.isError && (
+              <Button size="sm" variant="secondary" onClick={() => void specQuery.refetch()}>
+                {t.refresh}
+              </Button>
+            )}
           </Card>
         )}
       </div>

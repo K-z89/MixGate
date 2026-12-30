@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowsClockwise, Check, Eye, EyeSlash, Lightning, PaperPlaneTilt } from './icons';
 import { api, ApiError } from '../lib/api';
@@ -56,6 +56,7 @@ export function NotificationsSettingsPanel({
   const [showSmtpPass, setShowSmtpPass] = useState(false);
   const [showDiscordUrl, setShowDiscordUrl] = useState(false);
   const [geoSource, setGeoSource] = useState<'loyalsoldier' | 'iran'>('loyalsoldier');
+  const hydratedRef = useRef(false);
 
   const cfgQuery = useQuery({
     queryKey: ['settings-notify-config'],
@@ -63,7 +64,8 @@ export function NotificationsSettingsPanel({
   });
 
   useEffect(() => {
-    if (cfgQuery.data?.config) {
+    if (cfgQuery.data?.config && !hydratedRef.current) {
+      hydratedRef.current = true;
       setForm({
         ...cfgQuery.data.config,
         smtp: { ...cfgQuery.data.config.smtp, password: '' },
@@ -75,22 +77,23 @@ export function NotificationsSettingsPanel({
   const saveMutation = useMutation({
     mutationFn: api.updateNotifyConfig,
     onSuccess: () => {
+      hydratedRef.current = false;
       queryClient.invalidateQueries({ queryKey: ['settings-notify-config'] });
       onNotice(t.settings.notifySaved);
     },
-    onError: (err) => onError(err, 'Failed to save notification settings'),
+    onError: (err) => onError(err, t.operationFailed),
   });
 
   const testEmailMutation = useMutation({
     mutationFn: () => api.testEmailNotification(form.smtp),
     onSuccess: () => onNotice(t.settings.smtpTestOk),
-    onError: (err) => onError(err, 'Failed to send test email'),
+    onError: (err) => onError(err, t.operationFailed),
   });
 
   const testDiscordMutation = useMutation({
     mutationFn: () => api.testDiscordNotification(form.discord.webhook_url || undefined),
     onSuccess: () => onNotice(t.settings.discordTestOk),
-    onError: (err) => onError(err, 'Failed to send test Discord alert'),
+    onError: (err) => onError(err, t.operationFailed),
   });
 
   const geoMutation = useMutation({
@@ -99,7 +102,7 @@ export function NotificationsSettingsPanel({
       const msg = t.settings.geoUpdateOk.replace('{nodes}', String(res.reloaded_nodes));
       onNotice(res.local_warning ? `${msg} (${res.local_warning})` : msg);
     },
-    onError: (err) => onError(err, err instanceof ApiError ? err.message : 'Failed to update Geo files'),
+    onError: (err) => onError(err, err instanceof ApiError ? err.message : t.operationFailed),
   });
 
   return (
@@ -137,9 +140,9 @@ export function NotificationsSettingsPanel({
               <Input
                 dir="ltr"
                 type="number"
-                value={String(form.smtp.port)}
+                value={form.smtp.port ? String(form.smtp.port) : ''}
                 onChange={(e) =>
-                  setForm((prev) => ({ ...prev, smtp: { ...prev.smtp, port: Number(e.target.value) || 587 } }))
+                  setForm((prev) => ({ ...prev, smtp: { ...prev.smtp, port: Math.min(65535, Math.max(0, Math.trunc(Number(e.target.value) || 0))) } }))
                 }
               />
             </div>
@@ -334,11 +337,11 @@ export function NotificationsSettingsPanel({
                   type="number"
                   step="0.5"
                   min={0.5}
-                  value={String(form.traffic_spike.threshold_gb)}
+                  value={form.traffic_spike.threshold_gb ? String(form.traffic_spike.threshold_gb) : ''}
                   onChange={(e) =>
                     setForm((prev) => ({
                       ...prev,
-                      traffic_spike: { ...prev.traffic_spike, threshold_gb: Number(e.target.value) || 10 },
+                      traffic_spike: { ...prev.traffic_spike, threshold_gb: Math.max(0, Number(e.target.value) || 0) },
                     }))
                   }
                 />
@@ -352,11 +355,11 @@ export function NotificationsSettingsPanel({
                   type="number"
                   min={5}
                   max={1440}
-                  value={String(form.traffic_spike.window_minutes)}
+                  value={form.traffic_spike.window_minutes ? String(form.traffic_spike.window_minutes) : ''}
                   onChange={(e) =>
                     setForm((prev) => ({
                       ...prev,
-                      traffic_spike: { ...prev.traffic_spike, window_minutes: Number(e.target.value) || 60 },
+                      traffic_spike: { ...prev.traffic_spike, window_minutes: Math.max(0, Math.trunc(Number(e.target.value) || 0)) },
                     }))
                   }
                 />
@@ -370,11 +373,11 @@ export function NotificationsSettingsPanel({
                   type="number"
                   min={5}
                   max={1440}
-                  value={String(form.traffic_spike.cooldown_minutes)}
+                  value={form.traffic_spike.cooldown_minutes ? String(form.traffic_spike.cooldown_minutes) : ''}
                   onChange={(e) =>
                     setForm((prev) => ({
                       ...prev,
-                      traffic_spike: { ...prev.traffic_spike, cooldown_minutes: Number(e.target.value) || 60 },
+                      traffic_spike: { ...prev.traffic_spike, cooldown_minutes: Math.max(0, Math.trunc(Number(e.target.value) || 0)) },
                     }))
                   }
                 />

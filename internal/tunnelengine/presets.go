@@ -200,6 +200,14 @@ func resolveTargetHost(cfg agenthub.SyncTunnelItem) string {
 	return h
 }
 
+func peerHostOrRaw(raw string) string {
+	h, err := resolvePeerHost(raw)
+	if err != nil {
+		return strings.TrimSpace(raw)
+	}
+	return h
+}
+
 func resolvePeerHost(raw string) (string, error) {
 	h := strings.TrimSpace(raw)
 	if h == "" {
@@ -333,31 +341,33 @@ func loadOrGenerateTLSConfig(certPath, keyPath, sni string, alpn []string) (*tls
 }
 
 func loadOrGenerateTLSConfigWithPEM(certPEM, keyPEM, certPath, keyPath, sni string, alpn []string) (*tls.Config, error) {
-	if strings.TrimSpace(certPEM) != "" && strings.TrimSpace(keyPEM) != "" {
+	if strings.TrimSpace(certPEM) != "" || strings.TrimSpace(keyPEM) != "" {
 		cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
-		if err == nil {
-			cfg := &tls.Config{
-				MinVersion:   tls.VersionTLS13,
-				Certificates: []tls.Certificate{cert},
-			}
-			if len(alpn) > 0 {
-				cfg.NextProtos = alpn
-			}
-			return cfg, nil
+		if err != nil {
+			return nil, fmt.Errorf("invalid tunnel tls cert/key PEM: %w", err)
 		}
+		cfg := &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+		}
+		if len(alpn) > 0 {
+			cfg.NextProtos = alpn
+		}
+		return cfg, nil
 	}
-	if strings.TrimSpace(certPath) != "" && strings.TrimSpace(keyPath) != "" {
+	if strings.TrimSpace(certPath) != "" || strings.TrimSpace(keyPath) != "" {
 		cert, err := tls.LoadX509KeyPair(strings.TrimSpace(certPath), strings.TrimSpace(keyPath))
-		if err == nil {
-			cfg := &tls.Config{
-				MinVersion:   tls.VersionTLS12,
-				Certificates: []tls.Certificate{cert},
-			}
-			if len(alpn) > 0 {
-				cfg.NextProtos = alpn
-			}
-			return cfg, nil
+		if err != nil {
+			return nil, fmt.Errorf("load tunnel tls cert/key from %q/%q: %w", certPath, keyPath, err)
 		}
+		cfg := &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{cert},
+		}
+		if len(alpn) > 0 {
+			cfg.NextProtos = alpn
+		}
+		return cfg, nil
 	}
 	return generateEphemeralTLSConfigWithALPN(alpn, sni)
 }

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Key, Lock, User } from '../components/icons';
 import { MixGateLogo } from '../components/MixGateLogo';
 import { GithubIcon } from '../components/icons';
@@ -20,9 +20,12 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
   const [requiresTotp, setRequiresTotp] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const submittingRef = useRef(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setError('');
     setLoading(true);
     try {
@@ -44,6 +47,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
         setError(t.login.serverUnreachable);
       }
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   };

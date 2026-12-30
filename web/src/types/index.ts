@@ -93,6 +93,12 @@ export interface NodeEngineStatus {
   wg_error?: string;
   mtproto_running?: boolean;
   mtproto_error?: string;
+  tor_running?: boolean;
+  tor_error?: string;
+  tor_instances?: number;
+  tor_desired?: number;
+  tor_queued?: number;
+  tor_capacity?: number;
   active_inbounds: number;
   uptime_sec: number;
   os_uptime_sec?: number;
@@ -788,6 +794,12 @@ export interface TorBulkCreateResponse {
   created_count: number;
   skipped_count: number;
   error_count: number;
+  sync_coalesced?: boolean;
+  tor_capacity?: {
+    max_running_instances: number;
+    env: string;
+    note: string;
+  };
 }
 
 export type WARPMode = 'all' | 'domains_only';

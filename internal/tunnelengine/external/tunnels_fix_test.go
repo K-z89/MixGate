@@ -105,7 +105,7 @@ func TestWriteAtomicExecutableConcurrentSameDestination(t *testing.T) {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
-			errs <- writeAtomicExecutable(strings.NewReader(fmt.Sprintf("binary-%d", n)), dst)
+			errs <- writeAtomicExecutable(strings.NewReader(fmt.Sprintf("\x7fELFbinary-%d", n)), dst)
 		}(i)
 	}
 	wg.Wait()
@@ -119,7 +119,7 @@ func TestWriteAtomicExecutableConcurrentSameDestination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read dst: %v", err)
 	}
-	if !strings.HasPrefix(string(raw), "binary-") {
+	if !strings.HasPrefix(string(raw), "\x7fELFbinary-") {
 		t.Fatalf("unexpected dst content %q", string(raw))
 	}
 }

@@ -225,7 +225,7 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['hosts'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to create host'),
+    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
   });
 
   const updateMutation = useMutation({
@@ -235,7 +235,7 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['hosts'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to update host'),
+    onError: (err) => setFormError(err instanceof ApiError ? err.message : t.operationFailed),
   });
 
   const toggleMutation = useMutation({
@@ -357,18 +357,23 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
     e.preventDefault();
     setFormError('');
     if (!inboundId) {
-      setFormError('Target inbound is required');
+      setFormError(t.requiredField.replace('{field}', t.inbound));
       return;
     }
     if (!address.trim()) {
-      setFormError('Connection address is required');
+      setFormError(t.requiredField.replace('{field}', t.hosts.address));
+      return;
+    }
+    const portNum = port.trim() === '' ? 0 : Number(port);
+    if (!Number.isInteger(portNum) || portNum < 0 || portNum > 65535) {
+      setFormError(t.invalidPort);
       return;
     }
     if (xhttpExtraJson.trim()) {
       try {
         JSON.parse(xhttpExtraJson.trim());
       } catch {
-        setFormError('XHTTP Extra JSON must be valid JSON');
+        setFormError(t.invalidJson);
         return;
       }
     }
@@ -377,7 +382,7 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
       inbound_id: Number(inboundId),
       remark: remark.trim(),
       address: address.trim(),
-      port: Number(port) || 0,
+      port: portNum,
       security,
       sni: sni.trim(),
       http_host: httpHost.trim(),

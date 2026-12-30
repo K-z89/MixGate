@@ -127,6 +127,7 @@ export function Select({ value, onChange, options, placeholder, disabled, classN
       {open && (
         <div
           role="listbox"
+          data-mg-popover="true"
           className="mg-glass absolute start-0 top-[calc(100%+6px)] z-50 max-h-60 min-w-full overflow-y-auto rounded-[16px] p-1.5"
         >
           {options.map((opt) => {
@@ -203,6 +204,81 @@ export function StatusDot({ tone, className }: { tone: 'ok' | 'warn' | 'bad' | '
   return <span className={cn('status-dot', map[tone], className)} />;
 }
 
+const overlayStack: number[] = [];
+let overlaySeq = 0;
+let scrollLockCount = 0;
+let savedBodyOverflow = '';
+
+function useOverlay(open: boolean, onClose: () => void) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    overlaySeq += 1;
+    const id = overlaySeq;
+    overlayStack.push(id);
+    if (scrollLockCount === 0) {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+    }
+    scrollLockCount += 1;
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    const panel = panelRef.current;
+    const focusTarget =
+      panel?.querySelector<HTMLElement>('input:not([disabled]), textarea:not([disabled]), [data-autofocus]') ??
+      panel;
+    focusTarget?.focus({ preventScroll: true });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (overlayStack[overlayStack.length - 1] !== id) return;
+      if ((e.key === 'Escape' || e.key === 'Tab') && document.querySelector('[data-mg-popover]')) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeRef.current();
+        return;
+      }
+      if (e.key !== 'Tab' || !panelRef.current) return;
+      const focusables = Array.from(
+        panelRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        panelRef.current.focus({ preventScroll: true });
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === panelRef.current)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      const idx = overlayStack.indexOf(id);
+      if (idx >= 0) overlayStack.splice(idx, 1);
+      scrollLockCount = Math.max(0, scrollLockCount - 1);
+      if (scrollLockCount === 0) {
+        document.body.style.overflow = savedBodyOverflow;
+      }
+      if (previouslyFocused && document.contains(previouslyFocused)) {
+        previouslyFocused.focus({ preventScroll: true });
+      }
+    };
+  }, [open]);
+
+  return panelRef;
+}
+
 interface ModalProps {
   open: boolean;
   title: string;
@@ -228,6 +304,7 @@ export function Modal({
   noBodyPadding = false,
   children,
 }: ModalProps) {
+  const panelRef = useOverlay(open, onClose);
   if (!open) return null;
   const widths = {
     md: 'max-w-xl',
@@ -236,8 +313,18 @@ export function Modal({
     xl: 'max-w-4xl',
   };
   return (
-    <div className="backdrop-fade fixed inset-0 z-50 flex items-center justify-center bg-[var(--overlay)] p-3 sm:p-4">
+    <div
+      className="backdrop-fade fixed inset-0 z-50 flex items-center justify-center bg-[var(--overlay)] p-3 sm:p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        tabIndex={-1}
         className={cn(
           'glass-modal flex w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[24px] sm:w-full',
           fixedHeight ? 'h-[min(86dvh,760px)]' : 'max-h-[90dvh]',
@@ -251,6 +338,7 @@ export function Modal({
           </div>
           <button
             type="button"
+            aria-label="Close"
             onClick={onClose}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] text-inkMuted transition-colors hover:bg-subtle hover:text-ink"
           >
@@ -287,15 +375,24 @@ interface DrawerProps {
 }
 
 export function Drawer({ open, title, onClose, footer, children }: DrawerProps) {
+  const panelRef = useOverlay(open, onClose);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex justify-end">
       <div className="backdrop-fade absolute inset-0 bg-[var(--overlay)]" onClick={onClose} />
-      <div className="mg-glass sheet-slide relative flex m-3 h-[calc(100%-24px)] w-[min(480px,100vw-24px)] flex-col overflow-hidden rounded-[24px]">
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        tabIndex={-1}
+        className="mg-glass sheet-slide relative flex m-3 h-[calc(100%-24px)] w-[min(480px,100vw-24px)] flex-col overflow-hidden rounded-[24px]"
+      >
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-glass)] px-5 py-3">
           <h3 className="truncate text-[15px] font-semibold text-ink">{title}</h3>
           <button
             type="button"
+            aria-label="Close"
             onClick={onClose}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] text-inkMuted transition-colors hover:bg-subtle hover:text-ink"
           >

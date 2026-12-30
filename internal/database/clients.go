@@ -798,6 +798,8 @@ func (s *Store) ApplyClientTelemetry(
 	return deltaBytes, autoDisabled, err
 }
 
+var errTelemetryConflict = errors.New("telemetry counter conflict")
+
 func (s *Store) ApplyClientTelemetryDetailed(
 	ctx context.Context,
 	clientID int64,
@@ -805,6 +807,24 @@ func (s *Store) ApplyClientTelemetryDetailed(
 	online bool,
 	handshake *time.Time,
 ) (deltaBytes int64, autoDisabled bool, disableReason string, clientName string, err error) {
+	for attempt := 0; attempt < 8; attempt++ {
+		deltaBytes, autoDisabled, disableReason, clientName, err = s.applyClientTelemetryDetailedOnce(ctx, clientID, rxBytes, txBytes, online, handshake)
+		if !errors.Is(err, errTelemetryConflict) {
+			return deltaBytes, autoDisabled, disableReason, clientName, err
+		}
+	}
+	return 0, false, "", clientName, errTelemetryConflict
+}
+
+func (s *Store) applyClientTelemetryDetailedOnce(
+	ctx context.Context,
+	clientID int64,
+	rxBytes, txBytes int64,
+	online bool,
+	handshake *time.Time,
+) (deltaBytes int64, autoDisabled bool, disableReason string, clientName string, err error) {
+	rxBytes = clampCounter(rxBytes)
+	txBytes = clampCounter(txBytes)
 	c, err := s.GetClientByID(ctx, clientID)
 	if err != nil {
 		return 0, false, "", "", err
@@ -828,12 +848,12 @@ func (s *Store) ApplyClientTelemetryDetailed(
 	if deltaTx < 0 {
 		deltaTx = 0
 	}
-	rawDeltaBytes := deltaRx + deltaTx
+	rawDeltaBytes := saturatingAddInt64(deltaRx, deltaTx)
 	effCoeff, _ := s.EffectiveCoefficientForInbound(ctx, c.InboundID)
 	scaledRx := scaleBytesByCoefficient(deltaRx, effCoeff)
 	scaledTx := scaleBytesByCoefficient(deltaTx, effCoeff)
-	deltaBytes = scaledRx + scaledTx
-	newUsed := c.TrafficUsedBytes + deltaBytes
+	deltaBytes = saturatingAddInt64(scaledRx, scaledTx)
+	newUsed := saturatingAddInt64(c.TrafficUsedBytes, deltaBytes)
 
 	now := time.Now().UTC()
 	firstConn := c.FirstConnectedAt
@@ -877,7 +897,12 @@ func (s *Store) ApplyClientTelemetryDetailed(
 		lastOnlineVal = c.LastOnlineAt.UTC().Format(time.RFC3339)
 	}
 
-	_, err = s.exec(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, "", clientName, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := s.txExec(ctx, tx, `
 		UPDATE clients
 		SET traffic_used_bytes = traffic_used_bytes + ?,
 			upload_bytes = upload_bytes + ?,
@@ -890,18 +915,34 @@ func (s *Store) ApplyClientTelemetryDetailed(
 			first_connected_at = ?,
 			expiry_time = ?,
 			enabled = ?
-		WHERE id = ?
-	`, deltaBytes, scaledTx, scaledRx, rxBytes, txBytes, boolToInt(online), lastOnlineVal, handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
+		WHERE id = ? AND last_rx_bytes = ? AND last_tx_bytes = ? AND enabled = ?
+	`, deltaBytes, scaledTx, scaledRx, rxBytes, txBytes, boolToInt(online), lastOnlineVal, handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID, c.LastRxBytes, c.LastTxBytes, boolToInt(c.Enabled))
 	if err != nil {
 		return 0, false, "", clientName, err
 	}
-
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, false, "", clientName, err
+	}
+	if affected == 0 {
+		return 0, false, "", clientName, errTelemetryConflict
+	}
 	if deltaBytes > 0 {
-		_, _ = s.exec(ctx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID)
-		if s.enforceResellerTrafficCap(ctx, c.AdminID) && enabled {
-			autoDisabled = true
-			disableReason = "quota_reached"
+		if _, err := s.txExec(ctx, tx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID); err != nil {
+			return 0, false, "", clientName, err
 		}
+		if c.InboundID > 0 {
+			if _, err := s.txExec(ctx, tx, "UPDATE inbounds SET used_bytes = used_bytes + ? WHERE id = ?", deltaBytes, c.InboundID); err != nil {
+				return 0, false, "", clientName, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, "", clientName, err
+	}
+	if deltaBytes > 0 && s.enforceResellerTrafficCap(ctx, c.AdminID) && enabled {
+		autoDisabled = true
+		disableReason = "quota_reached"
 	}
 	return deltaBytes, autoDisabled, disableReason, clientName, nil
 }

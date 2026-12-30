@@ -21,6 +21,7 @@ type wsNetConn struct {
 	readMu  sync.Mutex
 	writeMu sync.Mutex
 	reader  io.Reader
+	readErr error
 }
 
 func newWSNetConn(ws *websocket.Conn) net.Conn {
@@ -30,10 +31,14 @@ func newWSNetConn(ws *websocket.Conn) net.Conn {
 func (c *wsNetConn) Read(p []byte) (int, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
+	if c.readErr != nil {
+		return 0, c.readErr
+	}
 	for {
 		if c.reader == nil {
 			mt, r, err := c.ws.NextReader()
 			if err != nil {
+				c.readErr = err
 				return 0, err
 			}
 			if mt != websocket.BinaryMessage && mt != websocket.TextMessage {
@@ -42,6 +47,10 @@ func (c *wsNetConn) Read(p []byte) (int, error) {
 			c.reader = r
 		}
 		n, err := c.reader.Read(p)
+		if err != nil && err != io.EOF {
+			c.readErr = err
+			return n, err
+		}
 		if err == io.EOF {
 			c.reader = nil
 			if n > 0 {

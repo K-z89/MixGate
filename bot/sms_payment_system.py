@@ -250,7 +250,7 @@ class BlubankSMSParser:
         invalid_rial_reason: Optional[str] = None
         nonpositive_seen = False
 
-        for m in re.finditer(r"([0-9]{1,3}(?:[,.\s][0-9]{3})+|[0-9]+)\s*(ریال|تومان|تومن)", text_without_balance):
+        for m in re.finditer(r"(?<![0-9.,\-])([0-9]{1,3}(?:[,.\s][0-9]{3})+|[0-9]+)\s*(ریال|تومان|تومن)", text_without_balance):
             raw_num = re.sub(r"[,.\s]", "", m.group(1))
             unit = m.group(2)
             try:

@@ -1,4 +1,9 @@
-type ToastListener = (message?: string) => void;
+export interface ToastEvent {
+  message?: string;
+  kind: 'ok' | 'error';
+}
+
+type ToastListener = (event: ToastEvent) => void;
 
 const listeners = new Set<ToastListener>();
 
@@ -10,7 +15,12 @@ export function subscribeCopyToast(listener: ToastListener): () => void {
 }
 
 export function emitCopyToast(message?: string): void {
-  listeners.forEach((fn) => fn(message));
+  listeners.forEach((fn) => fn({ message, kind: 'ok' }));
+}
+
+export function emitErrorToast(message: string): void {
+  if (!message.trim()) return;
+  listeners.forEach((fn) => fn({ message, kind: 'error' }));
 }
 
 function fallbackCopy(text: string): boolean {

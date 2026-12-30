@@ -42,9 +42,10 @@ type ProcessRunner struct {
 	wg         sync.WaitGroup
 	httpClient *http.Client
 
-	binPath    string
-	configPath string
-	statsPort  int
+	binPath        string
+	configPath     string
+	statsPort      int
+	allocatedPorts []int
 	ppShim     *ProxyProtoShim
 	ppShims    []*ProxyProtoShim
 	dupShim    *DupShim
@@ -138,6 +139,7 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 					cancel()
 					return nil, fmt.Errorf("allocate rathole proxyproto internal port failed")
 				}
+				r.allocatedPorts = append(r.allocatedPorts, internalPort)
 				bindOverride := fmt.Sprintf("127.0.0.1:%d", internalPort)
 				shim, sErr := StartProxyProtoShim(ctx, fmt.Sprintf("0.0.0.0:%d", fwd.ListenPort), bindOverride, cfg.ProxyProtocolVersion)
 				if sErr != nil {
@@ -239,8 +241,9 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 		return nil, err
 	}
 
-	r.configPath = filepath.Join(cfgDir, fmt.Sprintf("%s_%d_%s.%s", cfg.Engine, cfg.TunnelID, cfg.Role, ext))
+	r.configPath = filepath.Join(cfgDir, fmt.Sprintf("%s_%d_%s_%d.%s", cfg.Engine, cfg.TunnelID, cfg.Role, time.Now().UnixNano(), ext))
 	if err := os.WriteFile(r.configPath, []byte(cfgContent), 0o600); err != nil {
+		r.stopShims()
 		cancel()
 		return nil, err
 	}
@@ -277,6 +280,10 @@ func (r *ProcessRunner) stopShims() {
 
 func (r *ProcessRunner) Stop() {
 	r.cancel()
+	releaseStatsPort(r.statsPort)
+	for _, p := range r.allocatedPorts {
+		releaseStatsPort(p)
+	}
 	r.stopShims()
 	done := make(chan struct{})
 	go func() {
@@ -345,7 +352,7 @@ func (r *ProcessRunner) superviseLoop() {
 		if r.sink != nil {
 			r.sink.SetError("")
 		}
-		backoff = 1 * time.Second
+		startedAt := time.Now()
 
 		var logWG sync.WaitGroup
 		capturePipe := func(pipe io.ReadCloser) {
@@ -375,6 +382,9 @@ func (r *ProcessRunner) superviseLoop() {
 
 		if r.ctx.Err() != nil {
 			return
+		}
+		if time.Since(startedAt) > 30*time.Second {
+			backoff = 1 * time.Second
 		}
 		r.restartCnt.Add(1)
 		tail := r.getLastLog()
@@ -624,8 +634,14 @@ func sumPrometheusMetric(text, metricPrefix string) int64 {
 		if len(fields) < 2 {
 			continue
 		}
-		if v, err := strconv.ParseFloat(fields[len(fields)-1], 64); err == nil && v > 0 {
+		if v, err := strconv.ParseFloat(fields[len(fields)-1], 64); err == nil && v > 0 && !math.IsInf(v, 0) && !math.IsNaN(v) {
+			if v >= float64(math.MaxInt64) {
+				return math.MaxInt64
+			}
 			total += int64(v)
+			if total < 0 {
+				return math.MaxInt64
+			}
 		}
 	}
 	return total
@@ -654,6 +670,12 @@ func extractInt64Any(vals ...any) int64 {
 	for _, v := range vals {
 		switch n := v.(type) {
 		case float64:
+			if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+				return 0
+			}
+			if n >= float64(math.MaxInt64) {
+				return math.MaxInt64
+			}
 			return int64(n)
 		case int64:
 			return n
@@ -805,14 +827,37 @@ func allocateEphemeralUDPPort() int {
 	return port
 }
 
+var statsPortRegistry = struct {
+	mu    sync.Mutex
+	ports map[int]bool
+}{ports: make(map[int]bool)}
+
 func allocateEphemeralLoopbackPort() int {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0
+	for attempt := 0; attempt < 16; attempt++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		statsPortRegistry.mu.Lock()
+		if !statsPortRegistry.ports[port] {
+			statsPortRegistry.ports[port] = true
+			statsPortRegistry.mu.Unlock()
+			return port
+		}
+		statsPortRegistry.mu.Unlock()
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	return 0
+}
+
+func releaseStatsPort(port int) {
+	if port <= 0 {
+		return
+	}
+	statsPortRegistry.mu.Lock()
+	delete(statsPortRegistry.ports, port)
+	statsPortRegistry.mu.Unlock()
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {

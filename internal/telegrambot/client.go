@@ -30,14 +30,17 @@ func endpoint(s Settings, method string) (string, error) {
 		base = DefaultAPIBaseURL
 	}
 	parsed, err := url.Parse(base)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", fmt.Errorf("invalid telegram api base url")
 	}
-	return base + "/bot" + s.BotToken + "/" + method, nil
+	return base + "/bot" + url.PathEscape(strings.TrimSpace(s.BotToken)) + "/" + method, nil
 }
 
 func decodeAPIResponse(resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if readErr != nil {
+		return fmt.Errorf("telegram api response could not be read")
+	}
 	var parsed apiResponse
 	_ = json.Unmarshal(body, &parsed)
 	if resp.StatusCode >= 300 || !parsed.OK {
@@ -45,8 +48,14 @@ func decodeAPIResponse(resp *http.Response) error {
 		if desc == "" {
 			desc = strings.TrimSpace(string(body))
 		}
-		if len(desc) > 200 {
-			desc = desc[:200]
+		desc = strings.Map(func(r rune) rune {
+			if r < 32 || r == 127 {
+				return ' '
+			}
+			return r
+		}, desc)
+		if len([]rune(desc)) > 200 {
+			desc = string([]rune(desc)[:200])
 		}
 		return fmt.Errorf("telegram api status %d: %s", resp.StatusCode, desc)
 	}
@@ -63,6 +72,9 @@ func newHTTPClient() *http.Client {
 }
 
 func sendMessage(ctx context.Context, hc *http.Client, s Settings, text string) error {
+	if len([]rune(text)) > 4096 {
+		text = string([]rune(text)[:4096])
+	}
 	target, err := endpoint(s, "sendMessage")
 	if err != nil {
 		return err
@@ -96,6 +108,21 @@ func sendMessage(ctx context.Context, hc *http.Client, s Settings, text string) 
 }
 
 func sendDocument(ctx context.Context, hc *http.Client, s Settings, filename string, data []byte, caption string) error {
+	if len(data) > 50<<20 {
+		return fmt.Errorf("telegram document exceeds 50 MiB limit")
+	}
+	if len([]rune(caption)) > 1024 {
+		caption = string([]rune(caption)[:1024])
+	}
+	filename = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 || r == '/' || r == '\\' || r == '"' {
+			return '_'
+		}
+		return r
+	}, strings.TrimSpace(filename))
+	if filename == "" {
+		filename = "backup.bin"
+	}
 	target, err := endpoint(s, "sendDocument")
 	if err != nil {
 		return err

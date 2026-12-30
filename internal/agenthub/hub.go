@@ -3,8 +3,12 @@ package agenthub
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -216,6 +220,9 @@ type Hub struct {
 	mu          sync.RWMutex
 	conns       map[int64]*agentConn
 	syncBuildMu sync.Mutex
+	syncPushMu  sync.Mutex
+	syncPushing map[int64]bool
+	syncDirty   map[int64]bool
 	statusMu    sync.Mutex
 
 	metricsMu        sync.RWMutex
@@ -1224,7 +1231,7 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 		tlsKeyPEM := ""
 		tlsFingerprint := strings.ToLower(strings.TrimSpace(t.Config.TLSCertFingerprint))
 		if strings.TrimSpace(t.Config.TLSCertPath) == "" {
-			if t.Config.TLSCertPEM == "" || t.Config.TLSKeyPEM == "" || tlsFingerprint == "" {
+			if !tunnelCertUsable(t.Config.TLSCertPEM, t.Config.TLSKeyPEM, tlsFingerprint) {
 				cPEM, kPEM, fp, gErr := pki.GenerateSelfSignedTunnelCert(t.Config.SNI)
 				if gErr != nil {
 					return nil, fmt.Errorf("generate tunnel %d tls cert: %w", t.ID, gErr)
@@ -1233,7 +1240,7 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 				t.Config.TLSKeyPEM = kPEM
 				t.Config.TLSCertFingerprint = fp
 				tlsFingerprint = fp
-				if _, uErr := h.store.UpdateTunnel(ctx, &t); uErr != nil {
+				if uErr := h.store.UpdateTunnelConfig(ctx, t.ID, t.Config); uErr != nil {
 					return nil, fmt.Errorf("persist tunnel %d tls cert: %w", t.ID, uErr)
 				}
 			}
@@ -1300,7 +1307,7 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 			WSPath:                    t.Config.WSPath,
 			TrafficLimitBytes:         t.TrafficLimitBytes,
 			FallbackMode:              t.Config.FallbackMode,
-			NoisePrivateKey:           t.Config.NoisePrivateKey,
+			NoisePrivateKey:           noisePrivateKeyForRole(role, t.Config.NoisePrivateKey),
 			NoisePublicKey:            t.Config.NoisePublicKey,
 			TLSCertPath:               t.Config.TLSCertPath,
 			TLSKeyPath:                t.Config.TLSKeyPath,
@@ -1337,13 +1344,54 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 }
 
 func (h *Hub) PushSyncState(ctx context.Context, nodeID int64) error {
+	h.syncPushMu.Lock()
+	if h.syncPushing == nil {
+		h.syncPushing = make(map[int64]bool)
+		h.syncDirty = make(map[int64]bool)
+	}
+	if h.syncPushing[nodeID] {
+		h.syncDirty[nodeID] = true
+		h.syncPushMu.Unlock()
+		return nil
+	}
+	h.syncPushing[nodeID] = true
+	h.syncPushMu.Unlock()
+	defer func() {
+		h.syncPushMu.Lock()
+		delete(h.syncPushing, nodeID)
+		delete(h.syncDirty, nodeID)
+		h.syncPushMu.Unlock()
+	}()
+	for {
+		err := h.pushSyncStateOnce(ctx, nodeID)
+		h.syncPushMu.Lock()
+		dirty := h.syncDirty[nodeID]
+		h.syncDirty[nodeID] = false
+		h.syncPushMu.Unlock()
+		if !dirty {
+			return err
+		}
+		trailingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		err = h.pushSyncStateOnce(trailingCtx, nodeID)
+		cancel()
+		h.syncPushMu.Lock()
+		dirty = h.syncDirty[nodeID]
+		h.syncDirty[nodeID] = false
+		h.syncPushMu.Unlock()
+		if !dirty {
+			return err
+		}
+		ctx = context.WithoutCancel(ctx)
+	}
+}
+
+func (h *Hub) pushSyncStateOnce(ctx context.Context, nodeID int64) error {
 	h.mu.RLock()
 	c, ok := h.conns[nodeID]
 	h.mu.RUnlock()
 	if !ok || c == nil {
 		return nil
 	}
-
 	payload, err := h.BuildSyncState(ctx, nodeID)
 	if err != nil {
 		return err
@@ -1573,7 +1621,7 @@ func (h *Hub) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		log.Printf("agent hub node %d control ping write failed, closing dead connection: %v", node.ID, err)
 		ac.close()
 	})
-	heartbeatQueue := make(chan HeartbeatPayload, 8)
+	heartbeatQueue := make(chan HeartbeatPayload, 32)
 	defer close(heartbeatQueue)
 	go func() {
 		for hb := range heartbeatQueue {
@@ -2262,7 +2310,15 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 	peerInboundTxDelta := make(map[int64]int64)
 
 	nodesToResync := make(map[int64]bool)
+	seenDeltaStats := make(map[string]bool)
 	for _, stat := range hb.PeerStats {
+		if stat.IsDelta {
+			dedupeKey := fmt.Sprintf("%d|%d|%d|%d", stat.ClientID, stat.InboundID, stat.RxBytes, stat.TxBytes)
+			if seenDeltaStats[dedupeKey] {
+				continue
+			}
+			seenDeltaStats[dedupeKey] = true
+		}
 		if !h.validatePeerStatForNode(ctx, nodeID, stat.ClientID, stat.InboundID) {
 			log.Printf("telemetry rejected: client %d inbound %d does not belong to authenticated node %d", stat.ClientID, stat.InboundID, nodeID)
 			continue
@@ -2580,4 +2636,37 @@ func (h *Hub) sweepStaleNodes() {
 			})
 		}
 	}
+}
+
+func noisePrivateKeyForRole(role, key string) string {
+	if role == "iran" {
+		return key
+	}
+	return ""
+}
+
+func tunnelCertUsable(certPEM, keyPEM, fingerprint string) bool {
+	if strings.TrimSpace(certPEM) == "" || strings.TrimSpace(keyPEM) == "" || fingerprint == "" {
+		return false
+	}
+	if _, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM)); err != nil {
+		return false
+	}
+	block, _ := pem.Decode([]byte(certPEM))
+	if block == nil {
+		return false
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return false
+	}
+	sum := sha256.Sum256(block.Bytes)
+	if hex.EncodeToString(sum[:]) != fingerprint {
+		return false
+	}
+	now := time.Now().UTC()
+	if now.Before(leaf.NotBefore) || now.AddDate(0, 0, 30).After(leaf.NotAfter) {
+		return false
+	}
+	return true
 }

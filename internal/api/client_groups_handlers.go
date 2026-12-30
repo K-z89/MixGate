@@ -26,25 +26,34 @@ import (
 type flexibleInt64List []int64
 
 func (f *flexibleInt64List) UnmarshalJSON(data []byte) error {
-	var rawList []any
+	var rawList []json.RawMessage
 	if err := json.Unmarshal(data, &rawList); err != nil {
 		return err
 	}
+	if len(rawList) > 10000 {
+		return errors.New("id list is too large")
+	}
 	out := make([]int64, 0, len(rawList))
 	seen := make(map[int64]bool, len(rawList))
-	for _, item := range rawList {
+	for _, raw := range rawList {
+		trimmed := strings.TrimSpace(string(raw))
 		var v int64
-		switch t := item.(type) {
-		case float64:
-			v = int64(t)
-		case string:
-			parsed, err := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+		if strings.HasPrefix(trimmed, "\"") {
+			var text string
+			if err := json.Unmarshal(raw, &text); err != nil {
+				return errors.New("invalid id")
+			}
+			parsed, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
 			if err != nil {
-				return fmt.Errorf("invalid id %q", t)
+				return fmt.Errorf("invalid id %q", text)
 			}
 			v = parsed
-		default:
-			return errors.New("invalid id type")
+		} else {
+			parsed, err := strconv.ParseInt(trimmed, 10, 64)
+			if err != nil {
+				return fmt.Errorf("invalid id %s", trimmed)
+			}
+			v = parsed
 		}
 		if v > 0 && !seen[v] {
 			seen[v] = true
@@ -310,6 +319,26 @@ func (s *Server) handleBulkCreateClients(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "prefix must be 48 characters or fewer")
 		return
 	}
+	if req.StartNumber < 0 || req.StartNumber > 1000000000 {
+		writeError(w, http.StatusBadRequest, "start_number is out of range")
+		return
+	}
+	if len(req.Note) > 1024 {
+		writeError(w, http.StatusBadRequest, "note must be 1024 characters or fewer")
+		return
+	}
+	if len(req.InboundIDs) > 100 {
+		writeError(w, http.StatusBadRequest, "inbound_ids must contain at most 100 inbounds")
+		return
+	}
+	if req.ExpiryDays < 0 || req.ExpiryDays > 36500 || req.OnHoldDurationSec < 0 || req.OnHoldDurationSec > 3153600000 {
+		writeError(w, http.StatusBadRequest, "expiry is out of range")
+		return
+	}
+	if math.IsNaN(req.TrafficLimitGB) || math.IsInf(req.TrafficLimitGB, 0) || req.TrafficLimitGB < 0 || req.TrafficLimitGB > 1048576 {
+		writeError(w, http.StatusBadRequest, "traffic_limit_gb is out of range")
+		return
+	}
 	startNum := req.StartNumber
 	if startNum <= 0 {
 		startNum = 1
@@ -371,6 +400,10 @@ func (s *Server) handleBulkCreateClients(w http.ResponseWriter, r *http.Request)
 	}
 
 	trafficLimit := req.TrafficLimitBytes
+	if trafficLimit < 0 {
+		writeError(w, http.StatusBadRequest, "traffic limit cannot be negative")
+		return
+	}
 	if trafficLimit == 0 && req.TrafficLimitGB > 0 {
 		trafficLimit = int64(math.Round(req.TrafficLimitGB * 1024 * 1024 * 1024))
 	}
@@ -441,7 +474,11 @@ func (s *Server) handleBulkCreateClients(w http.ResponseWriter, r *http.Request)
 
 	existingPerInbound := make([][]models.Client, len(inboundsList))
 	for idx, inb := range inboundsList {
-		existingJoin, _ := s.store.ListClientInboundsByInbound(ctx, inb.ID)
+		existingJoin, listErr := s.store.ListClientInboundsByInbound(ctx, inb.ID)
+		if listErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load existing clients")
+			return
+		}
 		cur := make([]models.Client, 0, len(existingJoin)+req.Count)
 		for _, ci := range existingJoin {
 			cur = append(cur, models.Client{ConfigJSON: ci.ConfigJSON})
@@ -532,7 +569,14 @@ func (s *Server) handleBulkCreateClients(w http.ResponseWriter, r *http.Request)
 				ConfigJSON: extraConfigs[i][idx],
 				Enabled:    enabled,
 			}); upErr != nil {
-				writeError(w, http.StatusInternalServerError, "failed to attach inbound: "+upErr.Error())
+				for _, createdID := range ids {
+					_ = s.store.SoftDeleteClient(ctx, createdID)
+				}
+				for _, syncInbound := range inboundsList {
+					nodesToSync[syncInbound.NodeID] = true
+				}
+				s.syncNodeSet(ctx, nodesToSync)
+				writeError(w, http.StatusInternalServerError, "failed to attach all requested inbounds")
 				return
 			}
 			nodesToSync[inb.NodeID] = true
@@ -758,20 +802,35 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 				skipped++
 				continue
 			}
+			detachFailed := false
 			for _, rm := range toRemove {
-				_ = s.store.DeleteClientInbound(ctx, cl.ID, rm.InboundID)
+				if err := s.store.DeleteClientInbound(ctx, cl.ID, rm.InboundID); err != nil {
+					detachFailed = true
+					continue
+				}
 				nodesToSync[rm.NodeID] = true
+			}
+			if detachFailed {
+				skipped++
+				continue
 			}
 			if detachSet[cl.InboundID] {
 				cl.InboundID = remaining[0].InboundID
 				cl.ConfigJSON = remaining[0].ConfigJSON
-				_ = s.store.UpdateClient(ctx, cl)
+				if err := s.store.UpdateClient(ctx, cl); err != nil {
+					skipped++
+					continue
+				}
 				nodesToSync[remaining[0].NodeID] = true
 			}
 			affected++
 		}
 
 	case "adjust_expiry":
+		if req.Days < -36500 || req.Days > 36500 || req.Hours < -876000 || req.Hours > 876000 {
+			writeError(w, http.StatusBadRequest, "days or hours is out of range")
+			return
+		}
 		totalSec := int64(req.Days)*86400 + int64(req.Hours)*3600
 		if totalSec == 0 {
 			writeError(w, http.StatusBadRequest, "days or hours must be non-zero")
@@ -782,9 +841,17 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 			cl := &targets[i]
 			if cl.ExpiryTime == nil {
 				if cl.OnHold && cl.FirstConnectedAt == nil && cl.OnHoldDurationSec > 0 {
+					if totalSec > 0 && cl.OnHoldDurationSec > 3153600000-totalSec {
+						skipped++
+						continue
+					}
 					nextSec := cl.OnHoldDurationSec + totalSec
 					if nextSec < 0 {
 						nextSec = 0
+					}
+					if nextSec > 3153600000 {
+						skipped++
+						continue
 					}
 					cl.OnHoldDurationSec = nextSec
 					if err := s.store.UpdateClientWithQuotaCheck(ctx, cl, admin.Role != models.RoleSuperAdmin); err == nil {
@@ -805,6 +872,10 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 		}
 
 	case "adjust_traffic":
+		if math.IsNaN(req.TrafficGB) || math.IsInf(req.TrafficGB, 0) || math.IsNaN(req.TrafficMB) || math.IsInf(req.TrafficMB, 0) || req.TrafficGB < -1048576 || req.TrafficGB > 1048576 || req.TrafficMB < -1073741824 || req.TrafficMB > 1073741824 {
+			writeError(w, http.StatusBadRequest, "traffic adjustment is out of range")
+			return
+		}
 		addBytes := req.TrafficBytes
 		if addBytes == 0 && req.TrafficGB != 0 {
 			addBytes = int64(math.Round(req.TrafficGB * 1024 * 1024 * 1024))
@@ -819,6 +890,10 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 		for i := range targets {
 			cl := &targets[i]
 			if cl.TrafficLimitBytes == 0 && addBytes < 0 {
+				skipped++
+				continue
+			}
+			if addBytes > 0 && cl.TrafficLimitBytes > 9223372036854775807-addBytes {
 				skipped++
 				continue
 			}
@@ -861,6 +936,12 @@ func (s *Server) handleBulkClientAction(w http.ResponseWriter, r *http.Request) 
 		}
 		for i := range targets {
 			cl := &targets[i]
+			if nextEnabled && admin.Role != models.RoleSuperAdmin {
+				if err := checkResellerClientExpiry(admin, cl.ExpiryTime, cl.OnHold, cl.OnHoldDurationSec, cl.FirstConnectedAt); err != nil {
+					skipped++
+					continue
+				}
+			}
 			if err := s.store.SetClientEnabled(ctx, cl.ID, nextEnabled); err == nil {
 				affected++
 				s.collectClientNodes(ctx, cl.ID, nodesToSync)
@@ -948,7 +1029,10 @@ func (s *Server) checkResellerCanUseInbound(admin *models.Admin, inb *models.Inb
 }
 
 func (s *Server) generateConfigForInbound(ctx context.Context, inb *models.Inbound, emailOrName string, maxDevices int) (string, error) {
-	existingJoin, _ := s.store.ListClientInboundsByInbound(ctx, inb.ID)
+	existingJoin, err := s.store.ListClientInboundsByInbound(ctx, inb.ID)
+	if err != nil {
+		return "", err
+	}
 	existingClients := make([]models.Client, 0, len(existingJoin))
 	for _, ci := range existingJoin {
 		existingClients = append(existingClients, models.Client{ConfigJSON: ci.ConfigJSON})

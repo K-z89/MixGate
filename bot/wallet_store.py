@@ -238,6 +238,9 @@ class WalletStore:
         amount = int(amount)
         if amount < 0:
             raise ValueError("credit amount must not be negative")
+        if amount == 0:
+            balance = self.get_balance(user_id, seed_balance=seed_balance)
+            return int(balance or 0), False
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -293,6 +296,9 @@ class WalletStore:
             self._seed_balance(conn, user_id, seed_balance)
             current = self._balance_in_txn(conn, user_id)
             delta = -min(amount, max(0, current))
+            if delta == 0:
+                conn.commit()
+                return int(current)
             balance, _applied = self._apply_delta_in_txn(
                 conn, user_id, delta, reason, None, seed_balance=seed_balance
             )
@@ -304,17 +310,29 @@ class WalletStore:
     def set_balance(
         self, user_id: int, balance: int, reason: str = "set_balance"
     ) -> int:
+        target = int(balance)
+        if target < 0:
+            raise ValueError("balance must not be negative")
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             self._seed_balance(conn, user_id, 0)
             current = self._balance_in_txn(conn, user_id)
-            delta = int(balance) - current
-            result, _applied = self._apply_delta_in_txn(
-                conn, user_id, delta, reason, None
+            delta = target - current
+            if delta == 0:
+                conn.commit()
+                return current
+            conn.execute(
+                "UPDATE wallet_balances SET balance = ?, updated_at = ? WHERE user_id = ?",
+                (target, _now_iso(), int(user_id)),
+            )
+            conn.execute(
+                "INSERT INTO wallet_ledger(user_id, delta, balance_after, reason, ref_key, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (int(user_id), delta, target, str(reason or ""), None, _now_iso()),
             )
             conn.commit()
-            return int(result or 0)
+            return target
         finally:
             conn.close()
 
@@ -342,6 +360,10 @@ class WalletStore:
         order_id: Optional[int] = None,
         seed_balance: int = 0,
     ) -> Tuple[Optional[int], bool]:
+        if int(amount) <= 0:
+            raise ValueError("referral amount must be positive")
+        if int(referrer_id) == int(buyer_id):
+            raise ValueError("referral referrer and buyer must differ")
         payout_key = "referral:{}:{}".format(int(referrer_id), int(buyer_id))
         conn = self._connect()
         try:

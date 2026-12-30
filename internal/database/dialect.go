@@ -21,6 +21,7 @@ var (
 	reInsertOrIgnore = regexp.MustCompile(`(?i)^\s*INSERT\s+OR\s+IGNORE\s+INTO\b`)
 	reInsertOrRepl   = regexp.MustCompile(`(?i)^\s*INSERT\s+OR\s+REPLACE\s+INTO\b`)
 	rePragmaStmt     = regexp.MustCompile(`(?i)^\s*PRAGMA\b`)
+	reAddColumn      = regexp.MustCompile(`(?i)^(ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN\s+)`)
 )
 
 func NormalizeEngine(raw string) string {
@@ -181,6 +182,9 @@ func TranslateDDLToPostgres(raw string) []string {
 		s = reDefaultCurTS.ReplaceAllString(s, `DEFAULT (TO_CHAR(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))`)
 		s = reDateTimeType.ReplaceAllString(s, "TEXT")
 		s = reRealType.ReplaceAllString(s, "DOUBLE PRECISION")
+		if !strings.Contains(strings.ToUpper(s), "ADD COLUMN IF NOT EXISTS") {
+			s = reAddColumn.ReplaceAllString(s, "${1}IF NOT EXISTS ")
+		}
 		if reInsertOrIgnore.MatchString(s) {
 			s = reInsertOrIgnore.ReplaceAllString(s, "INSERT INTO")
 			if !strings.Contains(strings.ToUpper(s), "ON CONFLICT") {
@@ -229,4 +233,23 @@ func (s *Store) txExec(ctx context.Context, tx *sql.Tx, query string, args ...an
 
 func (s *Store) txQueryRow(ctx context.Context, tx *sql.Tx, query string, args ...any) *sql.Row {
 	return tx.QueryRowContext(ctx, TranslateQuery(s.engine, query), args...)
+}
+
+func (s *Store) txInsertID(ctx context.Context, tx *sql.Tx, query string, args ...any) (int64, error) {
+	if s.engine == EnginePostgres {
+		q := strings.TrimRight(strings.TrimSpace(TranslateQuery(s.engine, query)), ";")
+		if !strings.Contains(strings.ToUpper(q), "RETURNING") {
+			q += " RETURNING id"
+		}
+		var id int64
+		if err := tx.QueryRowContext(ctx, q, args...).Scan(&id); err != nil {
+			return 0, err
+		}
+		return id, nil
+	}
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
 }

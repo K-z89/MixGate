@@ -399,6 +399,12 @@ func (r *quicReverseRunner) startIranUDPListenerFor(fwd agenthub.SyncTunnelForwa
 			sessMu.RUnlock()
 
 			if !ok {
+				sessMu.RLock()
+				sessionCount := len(sessions)
+				sessMu.RUnlock()
+				if sessionCount >= maxUDPSessions {
+					continue
+				}
 				st, aErr := r.acquireIranStreamFor(r.ctx, streamUDP, fwd.TargetPort)
 				if aErr != nil {
 					r.stats.setError(aErr.Error())

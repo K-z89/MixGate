@@ -134,7 +134,7 @@ export function AutoConfigModal({ open, onClose }: AutoConfigModalProps) {
       setError('');
       setStep('review');
     },
-    onError: (err) => setError(err instanceof ApiError ? err.message : 'Failed to analyze setup'),
+    onError: (err) => setError(err instanceof ApiError ? err.message : t.operationFailed),
   });
 
   const applyMutation = useMutation({
@@ -148,7 +148,7 @@ export function AutoConfigModal({ open, onClose }: AutoConfigModalProps) {
       queryClient.invalidateQueries({ queryKey: ['hosts'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
     },
-    onError: (err) => setError(err instanceof ApiError ? err.message : 'Failed to apply configuration'),
+    onError: (err) => setError(err instanceof ApiError ? err.message : t.operationFailed),
   });
 
   const profiles: { id: AutoConfigProfile; title: string; desc: string; icon: Icon }[] = [
@@ -180,7 +180,7 @@ export function AutoConfigModal({ open, onClose }: AutoConfigModalProps) {
 
   const handleAnalyze = () => {
     if (!foreignNodeId) {
-      setError('Please select a Foreign VPN Server');
+      setError(t.requiredField.replace('{field}', t.autoconfig.foreignNode));
       return;
     }
     setError('');
@@ -193,6 +193,22 @@ export function AutoConfigModal({ open, onClose }: AutoConfigModalProps) {
 
   const handleApply = () => {
     if (!foreignNodeId) return;
+    const optionalPorts = [primaryPort, secondaryPort, tunnelListenPort];
+    for (const raw of optionalPorts) {
+      if (!raw) continue;
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+        setError(t.invalidPort);
+        return;
+      }
+    }
+    if (mtu) {
+      const parsedMtu = Number(mtu);
+      if (!Number.isInteger(parsedMtu) || parsedMtu < 68 || parsedMtu > 65535) {
+        setError(t.invalidValue);
+        return;
+      }
+    }
     setError('');
     applyMutation.mutate({
       foreign_node_id: Number(foreignNodeId),

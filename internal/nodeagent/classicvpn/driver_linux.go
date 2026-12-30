@@ -36,6 +36,7 @@ func (d *LinuxDriver) ApplyFiles(files []RenderedFile) error {
 		snap := previous{path: f.Path, existed: err == nil}
 		if err == nil {
 			snap.content = content
+			snap.perm = 0o600
 			if info, statErr := os.Stat(f.Path); statErr == nil {
 				snap.perm = info.Mode().Perm()
 			}
@@ -45,7 +46,7 @@ func (d *LinuxDriver) ApplyFiles(files []RenderedFile) error {
 	for i, f := range files {
 		if err := writeFileAtomic(f.Path, f.Content, f.Perm); err != nil {
 			var rollbackErrs []error
-			for j := i - 1; j >= 0; j-- {
+			for j := i; j >= 0; j-- {
 				snap := snapshots[j]
 				if snap.existed {
 					if rbErr := writeFileAtomic(snap.path, snap.content, snap.perm); rbErr != nil {

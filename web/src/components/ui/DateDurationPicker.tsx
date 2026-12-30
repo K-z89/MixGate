@@ -26,6 +26,7 @@ function parseDateISO(val: string): Date | null {
   const [y, m, d] = val.split('-').map(Number);
   const dt = new Date(y, m - 1, d);
   if (Number.isNaN(dt.getTime())) return null;
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
   return dt;
 }
 
@@ -58,7 +59,7 @@ export function DateDurationPicker({
   showPresets = true,
   className,
 }: DateDurationPickerProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
 
@@ -186,25 +187,23 @@ export function DateDurationPicker({
               <span className="text-xs text-inkMuted">{placeholder ?? t.unlimited}</span>
             )}
           </span>
-          {value && !disabled && (
-            <span
-              role="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.stopPropagation();
-                onChange('');
-              }}
-              className="rounded p-0.5 text-inkMuted hover:bg-panel hover:text-ink"
-            >
-              <X size={12} />
-            </span>
-          )}
         </button>
+        {value && !disabled && (
+          <button
+            type="button"
+            aria-label={t.close}
+            onClick={() => onChange('')}
+            className="absolute end-2 rounded p-0.5 text-inkMuted hover:bg-panel hover:text-ink"
+          >
+            <X size={12} />
+          </button>
+        )}
       </div>
 
       {open && !disabled && (
         <div
           dir="ltr"
+          data-mg-popover="true"
           className="mg-glass absolute start-0 z-50 mt-1.5 w-64 rounded-[18px] p-3"
         >
           <div className="mb-2 flex items-center justify-between">
@@ -216,7 +215,12 @@ export function DateDurationPicker({
               <CaretLeft size={14} />
             </button>
             <div className="text-xs font-semibold text-ink">
-              {MONTHS_EN[viewMonth]} {viewYear}
+              {lang === 'fa'
+                ? new Intl.DateTimeFormat('fa-IR-u-ca-gregory', { month: 'long' }).format(
+                    new Date(viewYear, viewMonth, 1),
+                  )
+                : MONTHS_EN[viewMonth]}{' '}
+              {viewYear}
             </div>
             <button
               type="button"
@@ -228,9 +232,13 @@ export function DateDurationPicker({
           </div>
 
           <div className="mb-1 grid grid-cols-7 gap-0.5 text-center text-[10px] font-medium text-inkMuted">
-            {WEEKDAYS_EN.map((wd) => (
+            {WEEKDAYS_EN.map((wd, idx) => (
               <div key={wd} className="py-1">
-                {wd}
+                {lang === 'fa'
+                  ? new Intl.DateTimeFormat('fa-IR-u-ca-gregory', { weekday: 'narrow' }).format(
+                      new Date(2024, 0, 7 + idx),
+                    )
+                  : wd}
               </div>
             ))}
           </div>

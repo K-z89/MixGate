@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowsClockwise,
@@ -502,6 +502,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
   const { t, lang } = useI18n();
   const queryClient = useQueryClient();
 
+  const [visibleCount, setVisibleCount] = useState(60);
   const [nodeFilter, setNodeFilter] = useState<string>('all');
   const [protocolFilter, setProtocolFilter] = useState<string>('all');
   const [modalOpen, setModalOpen] = useState(false);
@@ -534,6 +535,11 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
 
   const nodes = nodesQuery.data?.nodes ?? [];
   const outbounds = outboundsQuery.data?.outbounds ?? [];
+  const visibleOutbounds = outbounds.slice(0, visibleCount);
+
+  useEffect(() => {
+    setVisibleCount(60);
+  }, [nodeFilter, protocolFilter]);
 
   const nodeOptions = useMemo<SelectOption[]>(
     () => [
@@ -559,6 +565,31 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
 
   const saveMutation = useMutation({
     mutationFn: async () => {
+      const needsPort = !['wireguard', 'warp', 'freedom', 'blackhole', 'tor'].includes(form.protocol);
+      if (needsPort && form.port.trim()) {
+        const parsedPort = Number(form.port);
+        if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+          throw new Error(t.invalidPort);
+        }
+      }
+      if ((form.protocol === 'wireguard' || form.protocol === 'warp') && form.mtu.trim()) {
+        const parsedMtu = Number(form.mtu);
+        if (!Number.isInteger(parsedMtu) || parsedMtu < 68 || parsedMtu > 65535) {
+          throw new Error(t.invalidValue);
+        }
+      }
+      if (form.protocol === 'wireguard' && form.workers.trim()) {
+        const parsedWorkers = Number(form.workers);
+        if (!Number.isInteger(parsedWorkers) || parsedWorkers < 0 || parsedWorkers > 1024) {
+          throw new Error(t.invalidValue);
+        }
+      }
+      if (form.alterId.trim()) {
+        const parsedAlter = Number(form.alterId);
+        if (!Number.isInteger(parsedAlter) || parsedAlter < 0) {
+          throw new Error(t.invalidValue);
+        }
+      }
       const settings = buildSettingsPayload(form);
       if (editing) {
         return api.updateOutbound(editing.id, {
@@ -583,7 +614,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
       setFormError('');
     },
     onError: (err) => {
-      setFormError(err instanceof ApiError ? err.message : 'Failed to save outbound');
+      setFormError(err instanceof Error ? err.message : t.operationFailed);
     },
   });
 
@@ -609,7 +640,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
       setFormError('');
     },
     onError: (err) => {
-      setFormError(err instanceof ApiError ? err.message : 'Failed to parse input');
+      setFormError(err instanceof ApiError ? err.message : t.operationFailed);
       setImportNotice('');
     },
   });
@@ -628,7 +659,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
       setFormError('');
     },
     onError: (err) => {
-      setFormError(err instanceof ApiError ? err.message : 'WARP registration failed');
+      setFormError(err instanceof ApiError ? err.message : t.operationFailed);
       setImportNotice('');
     },
   });
@@ -789,7 +820,7 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
         </Card>
       ) : (
         <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
-          {outbounds.map((ob) => {
+          {visibleOutbounds.map((ob) => {
             const settings = parseOutboundSettings(ob);
             const metaProvider = String(settings.provider ?? '');
             const metaCountryCode = String(settings.countryCode ?? '');
@@ -948,6 +979,18 @@ export function OutboundsPage({ currentAdmin }: OutboundsPageProps) {
               </Card>
             );
           })}
+        </div>
+      )}
+      {outbounds.length > visibleOutbounds.length && (
+        <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+          <span className="text-xs text-inkMuted">
+            {t.outbounds.showingOutbounds
+              .replace('{shown}', String(visibleOutbounds.length))
+              .replace('{total}', String(outbounds.length))}
+          </span>
+          <Button variant="secondary" size="sm" onClick={() => setVisibleCount((count) => count + 60)}>
+            {t.outbounds.showMoreOutbounds}
+          </Button>
         </div>
       )}
 

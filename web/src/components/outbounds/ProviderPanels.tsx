@@ -750,6 +750,7 @@ export function TorOutboundPanel({ nodeOptions, defaultNodeId }: ProviderPanelsP
     created: number;
     skipped: string[];
     errors: string[];
+    capacity: number | null;
   } | null>(null);
 
   const sortedCountries = useMemo(
@@ -809,6 +810,7 @@ export function TorOutboundPanel({ nodeOptions, defaultNodeId }: ProviderPanelsP
         errors: (res.errors ?? []).map(
           (item) => `${item.exit_country || 'ANY'}: ${item.error || 'failed'}`,
         ),
+        capacity: res.tor_capacity?.max_running_instances ?? null,
       });
       setBulkError('');
       setSelectedCountries([]);
@@ -934,6 +936,14 @@ export function TorOutboundPanel({ nodeOptions, defaultNodeId }: ProviderPanelsP
             })
           )}
         </div>
+        {bulkMutation.isPending && (
+          <div className="mg-sharp space-y-2 bg-subtle/50 px-3 py-2.5">
+            <div className="h-1.5 overflow-hidden rounded-full bg-inset">
+              <div className="h-full w-1/2 animate-pulse rounded-full bg-accent" />
+            </div>
+            <p className="text-[11px] leading-relaxed text-inkMuted">{t.outbounds.torBulkProgressNote}</p>
+          </div>
+        )}
         {bulkError && (
           <div className="mg-sharp border-bad/35 bg-bad/10 px-3 py-2 text-xs text-bad">
             {bulkError}
@@ -960,6 +970,11 @@ export function TorOutboundPanel({ nodeOptions, defaultNodeId }: ProviderPanelsP
                   ))}
                 </ul>
               </div>
+            )}
+            {bulkResult.capacity !== null && (
+              <p className="text-[11px] leading-relaxed text-inkMuted">
+                {t.outbounds.torBulkCapacityNote.replace('{count}', String(bulkResult.capacity))}
+              </p>
             )}
             {bulkResult.errors.length > 0 && (
               <div className="mg-sharp border-bad/35 bg-bad/10 px-3 py-2 text-xs text-bad">

@@ -299,13 +299,21 @@ func (m *Manager) isPortReserved(port int) bool {
 }
 
 func (m *Manager) EnqueueReconcile(items []agenthub.SyncTunnelItem, onDone func(error)) {
+	m.enqueueReconcile(items, onDone, -1)
+}
+
+func (m *Manager) enqueueReconcile(items []agenthub.SyncTunnelItem, onDone func(error), expectedGen int64) {
 	copied := make([]agenthub.SyncTunnelItem, len(items))
 	copy(copied, items)
 
 	m.ensureReconcileWorker()
 
-	gen := m.enqueueGen.Add(1)
 	m.pendingMu.Lock()
+	if expectedGen >= 0 && m.enqueueGen.Load() != expectedGen {
+		m.pendingMu.Unlock()
+		return
+	}
+	gen := m.enqueueGen.Add(1)
 	if m.pending == nil {
 		m.pending = &pendingReconcile{items: copied, gen: gen}
 	} else {
@@ -718,7 +726,7 @@ func (m *Manager) retryDueFailedTunnels() {
 	copy(desired, m.desired)
 	m.mu.RUnlock()
 	if due && len(desired) > 0 && m.enqueueGen.Load() == m.appliedGen.Load() {
-		m.EnqueueReconcile(desired, nil)
+		m.enqueueReconcile(desired, nil, m.appliedGen.Load())
 	}
 }
 

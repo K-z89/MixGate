@@ -139,5 +139,26 @@ func scaleBytesByCoefficient(raw int64, coefficient float64) int64 {
 	if math.IsNaN(eff) || math.IsInf(eff, 0) || eff <= 0 {
 		eff = 1
 	}
-	return int64(math.Round(float64(raw) * eff))
+	scaled := math.Round(float64(raw) * eff)
+	if scaled >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(scaled)
+}
+
+func saturatingAddInt64(a, b int64) int64 {
+	if a > 0 && b > math.MaxInt64-a {
+		return math.MaxInt64
+	}
+	if a < 0 && b < math.MinInt64-a {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func clampCounter(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	return v
 }

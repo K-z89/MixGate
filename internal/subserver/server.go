@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -324,8 +325,21 @@ func (s *Server) loadClient(w http.ResponseWriter, r *http.Request) (*models.Cli
 		http.NotFound(w, r)
 		return nil, false
 	}
+	if s.store == nil {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return nil, false
+	}
 	client, err := s.store.GetClientBySubToken(r.Context(), token)
 	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			s.misses.record(ip)
+			http.NotFound(w, r)
+			return nil, false
+		}
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return nil, false
+	}
+	if client == nil {
 		s.misses.record(ip)
 		http.NotFound(w, r)
 		return nil, false
@@ -334,14 +348,27 @@ func (s *Server) loadClient(w http.ResponseWriter, r *http.Request) (*models.Cli
 }
 
 func (s *Server) exportItems(r *http.Request, client *models.Client) []models.ExportedConfigItem {
-	if s.exporter == nil {
-		return nil
-	}
-	items, err := s.exporter.ExportClient(r.Context(), client)
-	if err != nil {
-		return nil
-	}
+	items, _ := s.exportItemsWithError(r, client)
 	return items
+}
+
+func (s *Server) exportItemsWithError(r *http.Request, client *models.Client) ([]models.ExportedConfigItem, error) {
+	if s.exporter == nil {
+		return nil, errors.New("subscription exporter unavailable")
+	}
+	return s.exporter.ExportClient(r.Context(), client)
+}
+
+func safeSupportHeader(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) > 2048 || strings.ContainsAny(trimmed, " \t\r\n") {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "tg://") {
+		return trimmed
+	}
+	return ""
 }
 
 func serveable(status string) bool {
@@ -377,13 +404,20 @@ func (s *Server) handleSubscription(w http.ResponseWriter, r *http.Request) {
 	h.Set("Subscription-Userinfo", userInfoHeader(client))
 	h.Set("Profile-Title", "base64:"+base64.StdEncoding.EncodeToString([]byte(title)))
 	h.Set("Profile-Update-Interval", "12")
-	h.Set("Support-Url", view.SupportURL)
+	if supportURL := safeSupportHeader(view.SupportURL); supportURL != "" {
+		h.Set("Support-Url", supportURL)
+	}
 	h.Set("Content-Type", "text/plain; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 
 	lines := make([]string, 0)
 	if serveable(client.Status(time.Now().UTC())) {
-		for _, item := range s.exportItems(r, client) {
+		items, exportErr := s.exportItemsWithError(r, client)
+		if exportErr != nil {
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		for _, item := range items {
 			if strings.TrimSpace(item.ShareURI) != "" {
 				lines = append(lines, strings.TrimSpace(item.ShareURI))
 			} else if isWireGuardItem(item) {
@@ -411,7 +445,12 @@ func (s *Server) activeItems(w http.ResponseWriter, r *http.Request) (*models.Cl
 		http.Error(w, "subscription is not active", http.StatusForbidden)
 		return nil, nil, false
 	}
-	return client, s.exportItems(r, client), true
+	items, err := s.exportItemsWithError(r, client)
+	if err != nil {
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return nil, nil, false
+	}
+	return client, items, true
 }
 
 func isWireGuardItem(item models.ExportedConfigItem) bool {
@@ -546,7 +585,15 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 		sendWireGuardAttachment(w, item, client.ID)
 		return
 	}
-	sendAttachment(w, item.Filename, "application/octet-stream", item.Content)
+	content := item.Content
+	if strings.TrimSpace(content) == "" {
+		content = strings.TrimSpace(item.ShareURI)
+	}
+	if content == "" {
+		http.NotFound(w, r)
+		return
+	}
+	sendAttachment(w, item.Filename, "application/octet-stream", content)
 }
 
 func (s *Server) handleJSON(w http.ResponseWriter, r *http.Request) {
@@ -562,7 +609,11 @@ func (s *Server) handleJSON(w http.ResponseWriter, r *http.Request) {
 
 	configs := make([]map[string]any, 0)
 	if serveable(status) {
-		items := s.exportItems(r, client)
+		items, exportErr := s.exportItemsWithError(r, client)
+		if exportErr != nil {
+			http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		wgIndex := 0
 		for i, item := range items {
 			entry := map[string]any{
@@ -587,7 +638,7 @@ func (s *Server) handleJSON(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var expire int64
-	if client.ExpiryTime != nil {
+	if client.ExpiryTime != nil && !(client.OnHold && client.FirstConnectedAt == nil) {
 		expire = client.ExpiryTime.Unix()
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -605,7 +656,7 @@ func (s *Server) handleJSON(w http.ResponseWriter, r *http.Request) {
 		"on_hold":         client.OnHold && client.FirstConnectedAt == nil,
 		"max_devices":     client.MaxDevices,
 		"brand":           view.BrandTitle,
-		"support_url":     view.SupportURL,
+		"support_url":     safeSupportHeader(view.SupportURL),
 		"announcement":    view.Announcement,
 		"theme":           view.Theme,
 		"sub_url":         subURL,

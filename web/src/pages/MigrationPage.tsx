@@ -94,7 +94,7 @@ export function MigrationPage() {
       let res: MigrationPreviewResponse;
       if (sourceMode === 'file' || !supportsLiveApi) {
         if (!uploadFile) {
-          setErrorMsg('Please select an export or database file.');
+          setErrorMsg(t.requiredField.replace('{field}', t.migration.uploadFile));
           setBusy(false);
           return;
         }
@@ -123,7 +123,7 @@ export function MigrationPage() {
       }
       setStep(2);
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : 'Preview failed');
+      setErrorMsg(err instanceof ApiError ? err.message : t.operationFailed);
     } finally {
       setBusy(false);
     }
@@ -150,7 +150,7 @@ export function MigrationPage() {
       queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : 'Migration execution failed');
+      setErrorMsg(err instanceof ApiError ? err.message : t.operationFailed);
     } finally {
       setBusy(false);
     }
@@ -606,7 +606,7 @@ export function MigrationPage() {
               </Button>
               <Button type="button" disabled={busy} onClick={handleExecute}>
                 {busy ? <CircleNotch size={15} className="animate-spin" /> : <CheckCircle size={16} />}
-                {busy ? t.migration.executing : t.migration.executeBtn}
+                {busy ? t.migration.executing : t.migration.uploadFile}
               </Button>
             </div>
           </Card>

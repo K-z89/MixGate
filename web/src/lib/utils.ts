@@ -6,21 +6,45 @@ export function cn(...inputs: ClassValue[]) {
 }
 
 export function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const val = bytes / Math.pow(1024, i);
-  return `${val.toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
+  if (!Number.isFinite(bytes) || bytes === 0) return '0 B';
+  const sign = bytes < 0 ? '-' : '';
+  const abs = Math.abs(bytes);
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  const i = Math.min(Math.floor(Math.log(abs) / Math.log(1024)), units.length - 1);
+  const val = abs / Math.pow(1024, i);
+  return `${sign}${val.toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
+}
+
+export function formatDateTime(value: string | number | null | undefined, fallback = '-'): string {
+  if (value === null || value === undefined || value === '') return fallback;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return fallback;
+  return d.toLocaleString();
+}
+
+export function formatDateOnly(value: string | number | null | undefined, fallback = '-'): string {
+  if (value === null || value === undefined || value === '') return fallback;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return fallback;
+  return d.toLocaleDateString();
+}
+
+export function formatTimeOnly(value: string | number | null | undefined, fallback = '-'): string {
+  if (value === null || value === undefined || value === '') return fallback;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return fallback;
+  return d.toLocaleTimeString();
 }
 
 export function bytesToGB(bytes: number): number {
-  if (!bytes || bytes <= 0) return 0;
+  if (!Number.isFinite(bytes) || bytes <= 0) return 0;
   return Number((bytes / (1024 * 1024 * 1024)).toFixed(2));
 }
 
 export function gbToBytes(gb: number): number {
-  if (!gb || gb <= 0) return 0;
-  return Math.round(gb * 1024 * 1024 * 1024);
+  if (Number.isNaN(gb) || gb <= 0) return 0;
+  const capped = Math.min(gb, 8000000);
+  return Math.round(capped * 1024 * 1024 * 1024);
 }
 
 const PURE_NUMBER_RE = /^-?[0-9]+(\.[0-9]+)?$/;

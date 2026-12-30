@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"mixgate/internal/agenthub"
@@ -100,7 +101,7 @@ func ParseStatsOnlineCountJSON(raw []byte) int {
 	return 0
 }
 
-func ParseStatsQueryJSON(raw []byte, index map[string]clientMeta) map[int64]*agenthub.PeerTrafficStat {
+func ParseStatsQueryJSON(raw []byte, index map[string]clientMeta) map[[2]int64]*agenthub.PeerTrafficStat {
 	var parsed struct {
 		Stat []struct {
 			Name  string `json:"name"`
@@ -111,7 +112,7 @@ func ParseStatsQueryJSON(raw []byte, index map[string]clientMeta) map[int64]*age
 		return nil
 	}
 
-	agg := make(map[int64]*agenthub.PeerTrafficStat)
+	agg := make(map[[2]int64]*agenthub.PeerTrafficStat)
 	for _, item := range parsed.Stat {
 		parts := strings.Split(item.Name, ">>>")
 		if len(parts) != 4 || parts[0] != "user" || parts[2] != "traffic" {
@@ -125,7 +126,8 @@ func ParseStatsQueryJSON(raw []byte, index map[string]clientMeta) map[int64]*age
 		if val < 0 {
 			val = 0
 		}
-		st, exists := agg[meta.ClientID]
+		key := [2]int64{meta.ClientID, meta.InboundID}
+		st, exists := agg[key]
 		if !exists {
 			st = &agenthub.PeerTrafficStat{
 				ClientID:   meta.ClientID,
@@ -133,7 +135,7 @@ func ParseStatsQueryJSON(raw []byte, index map[string]clientMeta) map[int64]*age
 				Identifier: parts[1],
 				IsDelta:    true,
 			}
-			agg[meta.ClientID] = st
+			agg[key] = st
 		}
 		switch parts[3] {
 		case "downlink":
@@ -207,7 +209,7 @@ func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 
 	agg := ParseStatsQueryJSON(out, indexCopy)
 	if agg == nil {
-		agg = make(map[int64]*agenthub.PeerTrafficStat)
+		agg = make(map[[2]int64]*agenthub.PeerTrafficStat)
 	}
 
 	allCtx, allCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
@@ -219,55 +221,67 @@ func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 	}
 
 	now := time.Now().UTC()
+	var aggMu sync.Mutex
+	var onlineWG sync.WaitGroup
+	sem := make(chan struct{}, 8)
 	for email, meta := range indexCopy {
-		ipCtx, ipCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		ipOut, ipErr := exec.CommandContext(ipCtx, binPath, BuildStatsOnlineIPArgs(apiPort, email)...).Output()
-		ipCancel()
-		var ips []string
-		onlineCount := 0
-		if ipErr == nil {
-			ips = ParseOnlineIPListJSONAt(ipOut, now)
-			onlineCount = len(ips)
-		}
-		if onlineCount == 0 {
-			cntCtx, cntCancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
-			cntOut, cntErr := exec.CommandContext(cntCtx, binPath, BuildStatsOnlineArgs(apiPort, email)...).Output()
-			cntCancel()
-			if cntErr == nil {
-				onlineCount = ParseStatsOnlineCountJSON(cntOut)
+		onlineWG.Add(1)
+		sem <- struct{}{}
+		go func(email string, meta clientMeta) {
+			defer onlineWG.Done()
+			defer func() { <-sem }()
+			ipCtx, ipCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			ipOut, ipErr := exec.CommandContext(ipCtx, binPath, BuildStatsOnlineIPArgs(apiPort, email)...).Output()
+			ipCancel()
+			var ips []string
+			onlineCount := 0
+			if ipErr == nil {
+				ips = ParseOnlineIPListJSONAt(ipOut, now)
+				onlineCount = len(ips)
 			}
-		}
-		inAllOnline := onlineUsersSet != nil && onlineUsersSet[email]
-		if len(ips) == 0 && onlineCount == 0 && !inAllOnline {
-			continue
-		}
-		st, exists := agg[meta.ClientID]
-		if !exists {
-			st = &agenthub.PeerTrafficStat{
-				ClientID:   meta.ClientID,
-				InboundID:  meta.InboundID,
-				Identifier: email,
-				IsDelta:    true,
+			if onlineCount == 0 {
+				cntCtx, cntCancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+				cntOut, cntErr := exec.CommandContext(cntCtx, binPath, BuildStatsOnlineArgs(apiPort, email)...).Output()
+				cntCancel()
+				if cntErr == nil {
+					onlineCount = ParseStatsOnlineCountJSON(cntOut)
+				}
 			}
-			agg[meta.ClientID] = st
-		}
-		st.Online = true
-		if len(ips) > 0 {
-			st.OnlineIPs = mergeUniqueStrings(st.OnlineIPs, ips)
-		}
-		if len(st.OnlineIPs) > st.OnlineDeviceCount {
-			st.OnlineDeviceCount = len(st.OnlineIPs)
-		}
-		if onlineCount > st.OnlineDeviceCount {
-			st.OnlineDeviceCount = onlineCount
-		}
-		if st.OnlineDeviceCount == 0 {
-			st.OnlineDeviceCount = 1
-		}
-		if st.EndpointIP == "" && len(st.OnlineIPs) > 0 {
-			st.EndpointIP = st.OnlineIPs[0]
-		}
+			inAllOnline := onlineUsersSet != nil && onlineUsersSet[email]
+			if len(ips) == 0 && onlineCount == 0 && !inAllOnline {
+				return
+			}
+			aggMu.Lock()
+			defer aggMu.Unlock()
+			st, exists := agg[[2]int64{meta.ClientID, meta.InboundID}]
+			if !exists {
+				st = &agenthub.PeerTrafficStat{
+					ClientID:   meta.ClientID,
+					InboundID:  meta.InboundID,
+					Identifier: email,
+					IsDelta:    true,
+				}
+				agg[[2]int64{meta.ClientID, meta.InboundID}] = st
+			}
+			st.Online = true
+			if len(ips) > 0 {
+				st.OnlineIPs = mergeUniqueStrings(st.OnlineIPs, ips)
+			}
+			if len(st.OnlineIPs) > st.OnlineDeviceCount {
+				st.OnlineDeviceCount = len(st.OnlineIPs)
+			}
+			if onlineCount > st.OnlineDeviceCount {
+				st.OnlineDeviceCount = onlineCount
+			}
+			if st.OnlineDeviceCount == 0 {
+				st.OnlineDeviceCount = 1
+			}
+			if st.EndpointIP == "" && len(st.OnlineIPs) > 0 {
+				st.EndpointIP = st.OnlineIPs[0]
+			}
+		}(email, meta)
 	}
+	onlineWG.Wait()
 
 	res := make([]agenthub.PeerTrafficStat, 0, len(agg))
 	for _, s := range agg {

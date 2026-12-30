@@ -3,6 +3,7 @@ package external
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -51,10 +52,8 @@ func EnsureSelfSignedPEM(dir, baseName, sni string) (certPath, keyPath string, e
 	}
 	certPath = filepath.Join(dir, baseName+".crt")
 	keyPath = filepath.Join(dir, baseName+".key")
-	if _, cErr := os.Stat(certPath); cErr == nil {
-		if _, kErr := os.Stat(keyPath); kErr == nil {
-			return certPath, keyPath, nil
-		}
+	if selfSignedPEMUsable(certPath, keyPath) {
+		return certPath, keyPath, nil
 	}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -84,23 +83,115 @@ func EnsureSelfSignedPEM(dir, baseName, sni string) (certPath, keyPath string, e
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
-	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
 		return "", "", err
 	}
-	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+	if err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
 		return "", "", err
 	}
 	return certPath, keyPath, nil
 }
 
+func selfSignedPEMUsable(certPath, keyPath string) bool {
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil || len(cert.Certificate) == 0 {
+		return false
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return false
+	}
+	now := time.Now().UTC()
+	return !now.Before(leaf.NotBefore) && now.AddDate(0, 0, 30).Before(leaf.NotAfter)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, perm); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func validPort(p int) bool {
+	return p >= 1 && p <= 65535
+}
+
+func validateForwards(cfg agenthub.SyncTunnelItem, needListen, needTarget bool) error {
+	seenListen := make(map[int]bool)
+	for _, fwd := range cfg.EffectiveForwards() {
+		if needListen && !validPort(fwd.ListenPort) {
+			return fmt.Errorf("forward listen_port %d is out of range", fwd.ListenPort)
+		}
+		if needTarget && !validPort(fwd.TargetPort) {
+			return fmt.Errorf("forward target_port %d is out of range", fwd.TargetPort)
+		}
+		if needListen && cfg.Role == "iran" {
+			if seenListen[fwd.ListenPort] {
+				return fmt.Errorf("duplicate forward listen_port %d", fwd.ListenPort)
+			}
+			seenListen[fwd.ListenPort] = true
+		}
+	}
+	return nil
+}
+
 func quoteTOML(v string) string {
-	esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`)
-	return `"` + esc.Replace(v) + `"`
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range v {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				b.WriteString(fmt.Sprintf(`\u%04X`, r))
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func quoteYAML(v string) string {
-	esc := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`)
-	return `"` + esc.Replace(v) + `"`
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range v {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				b.WriteString(fmt.Sprintf(`\x%02X`, r))
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func sanitizeServiceID(name string, tunnelID int64) string {
@@ -165,6 +256,9 @@ func normalizeBackhaulTransport(mode string) string {
 }
 
 func GenerateBackhaulTOML(cfg agenthub.SyncTunnelItem, webPort int, certPath, keyPath string) (string, error) {
+	if err := validateForwards(cfg, cfg.Role == "iran", cfg.Role == "iran"); err != nil {
+		return "", err
+	}
 	transport := normalizeBackhaulTransport(cfg.Mode)
 	chanSize := cfg.ChannelSize
 	if chanSize <= 0 {
@@ -225,8 +319,8 @@ func GenerateBackhaulTOML(cfg agenthub.SyncTunnelItem, webPort int, certPath, ke
 
 	var b strings.Builder
 	if cfg.Role == "iran" {
-		if cfg.TransportPort <= 0 || cfg.ListenPort <= 0 || cfg.TargetPort <= 0 {
-			return "", fmt.Errorf("backhaul server requires transport_port, listen_port, and target_port")
+		if !validPort(cfg.TransportPort) || !validPort(cfg.ListenPort) || !validPort(cfg.TargetPort) {
+			return "", fmt.Errorf("backhaul server requires valid transport_port, listen_port, and target_port")
 		}
 		b.WriteString("[server]\n")
 		b.WriteString(fmt.Sprintf("bind_addr = %s\n", quoteTOML(fmt.Sprintf("0.0.0.0:%d", cfg.TransportPort))))
@@ -270,8 +364,8 @@ func GenerateBackhaulTOML(cfg agenthub.SyncTunnelItem, webPort int, certPath, ke
 	}
 
 	peer := cleanHost(cfg.PeerHost)
-	if peer == "" || cfg.TransportPort <= 0 {
-		return "", fmt.Errorf("backhaul client requires peer_host and transport_port")
+	if peer == "" || !validPort(cfg.TransportPort) {
+		return "", fmt.Errorf("backhaul client requires peer_host and valid transport_port")
 	}
 	b.WriteString("[client]\n")
 	b.WriteString(fmt.Sprintf("remote_addr = %s\n", quoteTOML(net.JoinHostPort(peer, fmt.Sprintf("%d", cfg.TransportPort)))))
@@ -316,6 +410,9 @@ func GenerateRatholeTOMLWithBindAddr(cfg agenthub.SyncTunnelItem, certPath, keyP
 }
 
 func GenerateRatholeTOMLWithBindAddrs(cfg agenthub.SyncTunnelItem, certPath, keyPath string, tcpBindAddrOverrides map[int]string) (string, error) {
+	if err := validateForwards(cfg, cfg.Role == "iran", cfg.Role != "iran"); err != nil {
+		return "", err
+	}
 	transport := normalizeRatholeTransport(cfg.Mode)
 	svcBase := sanitizeServiceID(cfg.Name, cfg.TunnelID)
 	carryTCP := cfg.CarryTCP
@@ -328,11 +425,14 @@ func GenerateRatholeTOMLWithBindAddrs(cfg agenthub.SyncTunnelItem, certPath, key
 	if hb <= 0 {
 		hb = 25
 	}
+	if hb > 3600 {
+		hb = 3600
+	}
 
 	var b strings.Builder
 	if cfg.Role == "iran" {
-		if cfg.TransportPort <= 0 || cfg.ListenPort <= 0 {
-			return "", fmt.Errorf("rathole server requires transport_port and listen_port")
+		if !validPort(cfg.TransportPort) || !validPort(cfg.ListenPort) {
+			return "", fmt.Errorf("rathole server requires valid transport_port and listen_port")
 		}
 		b.WriteString("[server]\n")
 		b.WriteString(fmt.Sprintf("bind_addr = %s\n", quoteTOML(fmt.Sprintf("0.0.0.0:%d", cfg.TransportPort))))
@@ -384,8 +484,8 @@ func GenerateRatholeTOMLWithBindAddrs(cfg agenthub.SyncTunnelItem, certPath, key
 	}
 
 	peer := cleanHost(cfg.PeerHost)
-	if peer == "" || cfg.TransportPort <= 0 || cfg.TargetPort <= 0 {
-		return "", fmt.Errorf("rathole client requires peer_host, transport_port, and target_port")
+	if peer == "" || !validPort(cfg.TransportPort) || !validPort(cfg.TargetPort) {
+		return "", fmt.Errorf("rathole client requires peer_host, valid transport_port, and valid target_port")
 	}
 	b.WriteString("[client]\n")
 	b.WriteString(fmt.Sprintf("remote_addr = %s\n", quoteTOML(net.JoinHostPort(peer, fmt.Sprintf("%d", cfg.TransportPort)))))
@@ -459,6 +559,10 @@ func parseGOSTListenerType(mode string) (listenerType string, isDirect bool) {
 
 func GenerateGOSTYAML(cfg agenthub.SyncTunnelItem, metricsPort int) (string, error) {
 	listenerType, isDirect := parseGOSTListenerType(cfg.Mode)
+	needForwards := isDirect || cfg.Role != "iran"
+	if err := validateForwards(cfg, needForwards, needForwards); err != nil {
+		return "", err
+	}
 	carryTCP := cfg.CarryTCP
 	carryUDP := cfg.CarryUDP
 	if !carryTCP && !carryUDP {
@@ -477,8 +581,8 @@ func GenerateGOSTYAML(cfg agenthub.SyncTunnelItem, metricsPort int) (string, err
 	if isDirect {
 		if cfg.Role == "iran" {
 			peer := cleanHost(cfg.PeerHost)
-			if peer == "" || cfg.ListenPort <= 0 || cfg.TargetPort <= 0 {
-				return "", fmt.Errorf("gost direct requires peer_host, listen_port, and target_port")
+			if peer == "" || !validPort(cfg.ListenPort) || !validPort(cfg.TargetPort) {
+				return "", fmt.Errorf("gost direct requires peer_host, valid listen_port, and valid target_port")
 			}
 			for idx, fwd := range cfg.EffectiveForwards() {
 				suffix := forwardServiceSuffix(cfg, fwd, idx)
@@ -511,8 +615,8 @@ func GenerateGOSTYAML(cfg agenthub.SyncTunnelItem, metricsPort int) (string, err
 			b.WriteString("    listener:\n      type: tcp\n")
 		}
 	} else if cfg.Role == "iran" {
-		if cfg.TransportPort <= 0 {
-			return "", fmt.Errorf("gost relay server requires transport_port")
+		if !validPort(cfg.TransportPort) {
+			return "", fmt.Errorf("gost relay server requires valid transport_port")
 		}
 		b.WriteString(fmt.Sprintf("  - name: %s_relay\n", svcBase))
 		b.WriteString(fmt.Sprintf("    addr: %s\n", quoteYAML(fmt.Sprintf(":%d", cfg.TransportPort))))
@@ -531,8 +635,8 @@ func GenerateGOSTYAML(cfg agenthub.SyncTunnelItem, metricsPort int) (string, err
 		}
 	} else {
 		peer := cleanHost(cfg.PeerHost)
-		if peer == "" || cfg.TransportPort <= 0 || cfg.ListenPort <= 0 || cfg.TargetPort <= 0 {
-			return "", fmt.Errorf("gost reverse client requires peer_host, transport_port, listen_port, and target_port")
+		if peer == "" || !validPort(cfg.TransportPort) || !validPort(cfg.ListenPort) || !validPort(cfg.TargetPort) {
+			return "", fmt.Errorf("gost reverse client requires peer_host, valid transport_port, valid listen_port, and valid target_port")
 		}
 		chainName := svcBase + "_chain"
 		for idx, fwd := range cfg.EffectiveForwards() {

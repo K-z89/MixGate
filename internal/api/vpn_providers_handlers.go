@@ -103,14 +103,19 @@ func redactOutboundForResponse(outbound *models.Outbound) models.Outbound {
 }
 
 func (s *Server) handleListVPNProviders(w http.ResponseWriter, r *http.Request) {
-	if _, ok := middleware.AuthAdminFromContext(r.Context()); !ok {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
-	accounts, err := s.store.ListVPNProviderAccounts(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load vpn provider accounts")
-		return
+	accounts := []models.VPNProviderAccount{}
+	if admin.Role == models.RoleSuperAdmin {
+		var err error
+		accounts, err = s.store.ListVPNProviderAccounts(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load vpn provider accounts")
+			return
+		}
 	}
 	if accounts == nil {
 		accounts = []models.VPNProviderAccount{}
@@ -122,8 +127,13 @@ func (s *Server) handleListVPNProviders(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleCreateVPNProviderAccount(w http.ResponseWriter, r *http.Request) {
-	if _, ok := middleware.AuthAdminFromContext(r.Context()); !ok {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if admin.Role != models.RoleSuperAdmin {
+		writeError(w, http.StatusForbidden, "saved vpn provider accounts require super admin privileges")
 		return
 	}
 	var req vpnProviderAccountRequest
@@ -141,6 +151,10 @@ func (s *Server) handleCreateVPNProviderAccount(w http.ResponseWriter, r *http.R
 		return
 	}
 	name := strings.TrimSpace(req.Name)
+	if len(name) > 128 {
+		writeError(w, http.StatusBadRequest, "name must be 128 characters or fewer")
+		return
+	}
 	secret := strings.TrimSpace(req.Secret)
 	if name == "" || secret == "" {
 		writeError(w, http.StatusBadRequest, "name and secret are required")
@@ -163,8 +177,13 @@ func (s *Server) handleCreateVPNProviderAccount(w http.ResponseWriter, r *http.R
 }
 
 func (s *Server) handleDeleteVPNProviderAccount(w http.ResponseWriter, r *http.Request) {
-	if _, ok := middleware.AuthAdminFromContext(r.Context()); !ok {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "authentication required")
+		return
+	}
+	if admin.Role != models.RoleSuperAdmin {
+		writeError(w, http.StatusForbidden, "saved vpn provider accounts require super admin privileges")
 		return
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -227,7 +246,8 @@ func (s *Server) maybeSaveVPNProviderAccount(ctx context.Context, provider, secr
 }
 
 func (s *Server) handleVPNProviderCatalog(w http.ResponseWriter, r *http.Request) {
-	if _, ok := middleware.AuthAdminFromContext(r.Context()); !ok {
+	admin, ok := middleware.AuthAdminFromContext(r.Context())
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "authentication required")
 		return
 	}
@@ -248,6 +268,10 @@ func (s *Server) handleVPNProviderCatalog(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	if admin.Role != models.RoleSuperAdmin && (int64(req.AccountID) > 0 || req.SaveAccount) {
+		writeError(w, http.StatusForbidden, "saved vpn provider accounts require super admin privileges")
+		return
+	}
 	var account *models.VPNProviderAccount
 	secret := ""
 	if int64(req.AccountID) > 0 || strings.TrimSpace(req.Secret) != "" || req.SaveAccount {
@@ -384,6 +408,10 @@ func (s *Server) handleCreateVPNProviderOutbounds(w http.ResponseWriter, r *http
 		return
 	}
 
+	if admin.Role != models.RoleSuperAdmin && (int64(req.AccountID) > 0 || req.SaveAccount) {
+		writeError(w, http.StatusForbidden, "saved vpn provider accounts require super admin privileges")
+		return
+	}
 	secret, account, status, message := s.resolveVPNProviderSecret(r.Context(), provider.ID, int64(req.AccountID), req.Secret)
 	if status != 0 {
 		writeError(w, status, message)

@@ -232,6 +232,9 @@ func ValidateCustomTemplate(rawHTML string) (*template.Template, error) {
 	if err := rejectRecursiveTemplateDefines(tmpl); err != nil {
 		return nil, err
 	}
+	if err := validateTemplateComplexity(tmpl); err != nil {
+		return nil, err
+	}
 	client, items, subURL := MockPreviewClientAndItems("https://sub.example.com")
 	mockData := BuildCustomTemplateData(client, items, subURL, ViewSettings{
 		Theme:        ThemeLinearDark,
@@ -325,6 +328,82 @@ func rejectRecursiveTemplateDefines(tmpl *template.Template) error {
 	return nil
 }
 
+func validateTemplateComplexity(tmpl *template.Template) error {
+	totalRanges := 0
+	var walk func(node parse.Node, rangeDepth int) error
+	walk = func(node parse.Node, rangeDepth int) error {
+		if node == nil {
+			return nil
+		}
+		switch typed := node.(type) {
+		case *parse.ListNode:
+			if typed == nil {
+				return nil
+			}
+			for _, child := range typed.Nodes {
+				if err := walk(child, rangeDepth); err != nil {
+					return err
+				}
+			}
+		case *parse.ActionNode:
+			return walk(typed.Pipe, rangeDepth)
+		case *parse.IfNode:
+			if err := walk(typed.Pipe, rangeDepth); err != nil {
+				return err
+			}
+			if err := walk(typed.List, rangeDepth); err != nil {
+				return err
+			}
+			return walk(typed.ElseList, rangeDepth)
+		case *parse.RangeNode:
+			totalRanges++
+			if totalRanges > 64 || rangeDepth >= 3 {
+				return errors.New("custom template range nesting is too complex")
+			}
+			if err := walk(typed.Pipe, rangeDepth); err != nil {
+				return err
+			}
+			if err := walk(typed.List, rangeDepth+1); err != nil {
+				return err
+			}
+			return walk(typed.ElseList, rangeDepth)
+		case *parse.WithNode:
+			if err := walk(typed.Pipe, rangeDepth); err != nil {
+				return err
+			}
+			if err := walk(typed.List, rangeDepth); err != nil {
+				return err
+			}
+			return walk(typed.ElseList, rangeDepth)
+		case *parse.PipeNode:
+			if typed == nil {
+				return nil
+			}
+			for _, cmd := range typed.Cmds {
+				if err := walk(cmd, rangeDepth); err != nil {
+					return err
+				}
+			}
+		case *parse.CommandNode:
+			for _, arg := range typed.Args {
+				if err := walk(arg, rangeDepth); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, associated := range tmpl.Templates() {
+		if associated.Tree == nil || associated.Tree.Root == nil {
+			continue
+		}
+		if err := walk(associated.Tree.Root, 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func RenderCustomTemplate(rawHTML string, data CustomTemplateData) (string, error) {
 	return RenderCustomTemplateWithNonce(rawHTML, data, newNonce())
 }
@@ -338,6 +417,9 @@ func RenderCustomTemplateWithNonce(rawHTML string, data CustomTemplateData, nonc
 		return "", err
 	}
 	if err := rejectRecursiveTemplateDefines(tmpl); err != nil {
+		return "", err
+	}
+	if err := validateTemplateComplexity(tmpl); err != nil {
 		return "", err
 	}
 	lb := &limitedBuffer{max: MaxCustomTemplateOutputBytes}
