@@ -111,9 +111,12 @@ func newSMUXConfig(p PresetParams) *smux.Config {
 	cfg.Version = 2
 	cfg.KeepAliveInterval = time.Duration(p.HeartbeatSec) * time.Second
 	cfg.KeepAliveTimeout = time.Duration(p.HeartbeatSec*3) * time.Second
-	cfg.MaxFrameSize = 32768
-	cfg.MaxReceiveBuffer = clampInt(p.SockBufBytes*2, 1<<20, 8<<20)
-	cfg.MaxStreamBuffer = clampInt(p.SockBufBytes, 512<<10, 4<<20)
+	cfg.MaxFrameSize = p.MuxFrameSize
+	if cfg.MaxFrameSize <= 0 {
+		cfg.MaxFrameSize = 8192
+	}
+	cfg.MaxReceiveBuffer = clampInt(p.SockBufBytes*2, 512<<10, 2<<20)
+	cfg.MaxStreamBuffer = clampInt(p.SockBufBytes, 256<<10, 1<<20)
 	return cfg
 }
 
@@ -126,11 +129,19 @@ func tuneKCPSession(sess *kcp.UDPSession, p PresetParams) {
 	sess.SetStreamMode(true)
 	sess.SetWriteDelay(false)
 	if p.NoDelay {
-		sess.SetNoDelay(1, 20, 2, 1)
+		interval := p.KCPIntervalMs
+		if interval < 10 {
+			interval = 10
+		}
+		sess.SetNoDelay(1, interval, 2, 1)
 	} else {
 		sess.SetNoDelay(0, 40, 0, 0)
 	}
-	sess.SetWindowSize(1024, 1024)
+	window := p.KCPWindow
+	if window <= 0 {
+		window = 256
+	}
+	sess.SetWindowSize(window, window)
 	sess.SetACKNoDelay(true)
 	sess.SetMtu(p.MTU)
 	_ = sess.SetReadBuffer(p.SockBufBytes)

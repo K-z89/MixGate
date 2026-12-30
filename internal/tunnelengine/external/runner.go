@@ -42,6 +42,7 @@ type ProcessRunner struct {
 	configPath string
 	statsPort  int
 	ppShim     *ProxyProtoShim
+	dupShim    *DupShim
 
 	mu          sync.RWMutex
 	running     bool
@@ -70,6 +71,12 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 		httpClient: &http.Client{Timeout: 2 * time.Second},
 	}
 
+	if strings.EqualFold(cfg.Engine, "udp2raw") {
+		if pErr := CheckUDP2RawPreflight(); pErr != nil {
+			cancel()
+			return nil, pErr
+		}
+	}
 	binPath, err := EnsureEngineBinary(ctx, r.enginesDir, cfg.Engine, installOpts)
 	if err != nil {
 		cancel()
@@ -136,6 +143,46 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 		ext = "yaml"
 		r.statsPort = allocateEphemeralLoopbackPort()
 		cfgContent, err = GenerateGOSTYAML(cfg, r.statsPort)
+	case "udp2raw":
+		ext = "conf"
+		localPort := cfg.ListenPort
+		remotePort := cfg.TargetPort
+		if cfg.GamingStability {
+			factor := NormalizeDupFactor(true, cfg.GamingDupFactor)
+			if cfg.Role == "iran" {
+				internalPort := allocateEphemeralUDPPort()
+				if internalPort <= 0 {
+					cancel()
+					return nil, fmt.Errorf("allocate udp2raw gaming stability internal port failed")
+				}
+				peer := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: internalPort}
+				shim, sErr := StartDupShim(ctx, fmt.Sprintf("0.0.0.0:%d", cfg.ListenPort), peer, factor, true)
+				if sErr != nil {
+					cancel()
+					return nil, sErr
+				}
+				r.dupShim = shim
+				localPort = internalPort
+			} else {
+				targetHost := cfg.TargetHost
+				if targetHost == "" || targetHost == "0.0.0.0" || targetHost == "::" {
+					targetHost = "127.0.0.1"
+				}
+				targetAddr, rErr := net.ResolveUDPAddr("udp", net.JoinHostPort(targetHost, fmt.Sprintf("%d", cfg.TargetPort)))
+				if rErr != nil {
+					cancel()
+					return nil, fmt.Errorf("resolve udp2raw gaming stability target: %w", rErr)
+				}
+				shim, sErr := StartDupShim(ctx, "127.0.0.1:0", targetAddr, factor, false)
+				if sErr != nil {
+					cancel()
+					return nil, sErr
+				}
+				r.dupShim = shim
+				remotePort = shim.EntryPort()
+			}
+		}
+		cfgContent, err = GenerateUDP2RawConf(cfg, localPort, remotePort)
 	default:
 		cancel()
 		return nil, fmt.Errorf("unsupported external engine: %s", cfg.Engine)
@@ -143,6 +190,9 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 	if err != nil {
 		if r.ppShim != nil {
 			r.ppShim.Stop()
+		}
+		if r.dupShim != nil {
+			r.dupShim.Stop()
 		}
 		cancel()
 		return nil, err
@@ -157,7 +207,7 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 	r.wg.Add(1)
 	go r.superviseLoop()
 
-	if r.statsPort > 0 {
+	if r.statsPort > 0 || r.dupShim != nil {
 		r.wg.Add(1)
 		go r.scrapeStatsLoop()
 	}
@@ -169,6 +219,9 @@ func (r *ProcessRunner) Stop() {
 	r.cancel()
 	if r.ppShim != nil {
 		r.ppShim.Stop()
+	}
+	if r.dupShim != nil {
+		r.dupShim.Stop()
 	}
 	done := make(chan struct{})
 	go func() {
@@ -270,6 +323,9 @@ func (r *ProcessRunner) superviseLoop() {
 		}
 		r.restartCnt.Add(1)
 		tail := r.getLastLog()
+		if strings.EqualFold(r.cfg.Engine, "udp2raw") && tail != "" {
+			tail = ClassifyUDP2RawError(tail)
+		}
 		errMsg := fmt.Sprintf("%s exited unexpectedly", r.cfg.Engine)
 		if waitErr != nil {
 			errMsg = fmt.Sprintf("%s exited: %v", r.cfg.Engine, waitErr)
@@ -342,6 +398,8 @@ func (r *ProcessRunner) buildCommand() *exec.Cmd {
 		return cmd
 	case "gost":
 		return exec.CommandContext(r.ctx, r.binPath, "-C", r.configPath)
+	case "udp2raw":
+		return exec.CommandContext(r.ctx, r.binPath, "--conf-file", r.configPath)
 	default:
 		return exec.CommandContext(r.ctx, r.binPath, r.configPath)
 	}
@@ -364,6 +422,13 @@ func (r *ProcessRunner) recordLogLine(line string) {
 	r.lastLog = line
 	running := r.running
 	r.mu.Unlock()
+	if r.sink != nil && strings.EqualFold(r.cfg.Engine, "udp2raw") {
+		classified := ClassifyUDP2RawError(line)
+		if classified != line {
+			r.sink.SetError(classified)
+			return
+		}
+	}
 	if !running && r.sink != nil {
 		lower := strings.ToLower(line)
 		if strings.Contains(lower, "error") || strings.Contains(lower, "failed") || strings.Contains(lower, "refused") || strings.Contains(lower, "timeout") {
@@ -404,7 +469,22 @@ func (r *ProcessRunner) scrapeStatsLoop() {
 }
 
 func (r *ProcessRunner) scrapeOnce() {
-	if !r.IsRunning() || r.statsPort <= 0 || r.sink == nil {
+	if !r.IsRunning() || r.sink == nil {
+		return
+	}
+	if r.dupShim != nil {
+		rx, tx, sessions := r.dupShim.Stats()
+		r.lastRxBytes.Store(rx)
+		r.lastTxBytes.Store(tx)
+		r.lastConns.Store(int64(sessions))
+		r.sink.SetRxTx(rx, tx)
+		r.sink.SetActiveConns(int64(sessions))
+		if rx > 0 || tx > 0 {
+			r.sink.SetError("")
+		}
+		return
+	}
+	if r.statsPort <= 0 {
 		return
 	}
 	switch strings.ToLower(r.cfg.Engine) {
@@ -615,7 +695,20 @@ func (r *ProcessRunner) TestLink(ctx context.Context, timeout time.Duration) (re
 	if err != nil {
 		return false, false, 0, 100, err.Error(), err.Error()
 	}
+	if strings.EqualFold(r.cfg.Engine, "udp2raw") {
+		return true, true, lat, loss, "", fmt.Sprintf("udp2raw FakeTCP client running, UDP listen :%d bound toward kharej %s:%d/TCP; verify the WireGuard handshake in the client to confirm end-to-end reachability", r.cfg.ListenPort, r.cfg.PeerHost, r.cfg.TransportPort)
+	}
 	return true, true, lat, loss, "", fmt.Sprintf("%s engine (%s) active on :%d (RTT %.1f ms)", r.cfg.Engine, r.cfg.Mode, r.cfg.ListenPort, lat)
+}
+
+func allocateEphemeralUDPPort() int {
+	ln, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		return 0
+	}
+	port := ln.LocalAddr().(*net.UDPAddr).Port
+	_ = ln.Close()
+	return port
 }
 
 func allocateEphemeralLoopbackPort() int {

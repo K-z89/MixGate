@@ -117,8 +117,8 @@ func listenWebSocketWithTLS(addr, path string, useTLS bool, certPEM, keyPEM, cer
 	}
 
 	upgrader := websocket.Upgrader{
-		ReadBufferSize:  64 * 1024,
-		WriteBufferSize: 64 * 1024,
+		ReadBufferSize:  16 * 1024,
+		WriteBufferSize: 16 * 1024,
 		CheckOrigin:     func(r *http.Request) bool { return true },
 	}
 
@@ -195,8 +195,8 @@ func dialWebSocketWithTLSConfig(ctx context.Context, targetAddr, path string, us
 	u := fmt.Sprintf("%s://%s%s", scheme, targetAddr, path)
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 10 * time.Second,
-		ReadBufferSize:   64 * 1024,
-		WriteBufferSize:  64 * 1024,
+		ReadBufferSize:   16 * 1024,
+		WriteBufferSize:  16 * 1024,
 	}
 	if useTLS {
 		if tlsCfg == nil {

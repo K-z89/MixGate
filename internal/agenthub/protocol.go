@@ -305,6 +305,8 @@ type SyncTunnelItem struct {
 	SendProxyProtocol         bool   `json:"send_proxy_protocol,omitempty"`
 	ProxyProtocolVersion      int    `json:"proxy_protocol_version,omitempty"`
 	TargetAcceptProxyProtocol bool   `json:"target_accept_proxy_protocol,omitempty"`
+	GamingStability           bool   `json:"gaming_stability,omitempty"`
+	GamingDupFactor           int    `json:"gaming_dup_factor,omitempty"`
 	Enabled                   bool   `json:"enabled"`
 }
 

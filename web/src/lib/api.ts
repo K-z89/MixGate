@@ -56,6 +56,7 @@ import type {
   TestOutboundResponse,
   ThreeXUIAPIGeneration,
   TOTPSetupResponse,
+  TorBulkCreateResponse,
   TunnelEngine,
   TunnelItem,
   TunnelMode,
@@ -440,7 +441,7 @@ export const api = {
       body: JSON.stringify({ engine }),
     }),
 
-  installNodeEngine: (id: number, engine: 'backhaul' | 'rathole' | 'gost', version = 'latest') =>
+  installNodeEngine: (id: number, engine: 'backhaul' | 'rathole' | 'gost' | 'udp2raw', version = 'latest') =>
     request<{ engine: string; installed: boolean; version?: string; path?: string; error?: string }>(
       `/api/nodes/${id}/engines/install`,
       {
@@ -816,6 +817,18 @@ export const api = {
   testOutbound: (id: number) =>
     request<TestOutboundResponse>(`/api/outbounds/${id}/test`, { method: 'POST' }),
 
+  createTorOutboundsBulk: (payload: {
+    node_id: number;
+    tag_prefix?: string;
+    exit_countries?: string[];
+    all?: boolean;
+    enabled?: boolean;
+  }) =>
+    request<TorBulkCreateResponse>('/api/outbounds/tor-bulk', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   listVPNProviders: () => request<VPNProvidersResponse>('/api/vpn-providers'),
 
   createVPNProviderAccount: (payload: { provider: string; name: string; secret: string }) =>
@@ -999,6 +1012,8 @@ export const api = {
     fallback_mode?: string;
     sni?: string;
     aggressive_pool?: boolean;
+    gaming_stability?: boolean;
+    gaming_dup_factor?: number;
     send_proxy_protocol?: boolean;
     proxy_protocol_version?: number;
     sync_inbound_proxy_protocol?: boolean;
@@ -1040,6 +1055,8 @@ export const api = {
       fallback_mode?: string;
       sni?: string;
       aggressive_pool?: boolean;
+      gaming_stability?: boolean;
+      gaming_dup_factor?: number;
       send_proxy_protocol?: boolean;
       proxy_protocol_version?: number;
       sync_inbound_proxy_protocol?: boolean;

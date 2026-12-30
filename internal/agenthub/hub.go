@@ -1283,6 +1283,8 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 			SendProxyProtocol:         t.SendProxyProtocol,
 			ProxyProtocolVersion:      ppVer,
 			TargetAcceptProxyProtocol: targetAcceptProxy,
+			GamingStability:           t.Config.GamingStability,
+			GamingDupFactor:           t.Config.GamingDupFactor,
 			Enabled:                   t.Enabled,
 		})
 	}

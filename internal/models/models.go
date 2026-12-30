@@ -256,6 +256,8 @@ type TunnelConfig struct {
 	SoSndBuf           int    `json:"so_sndbuf,omitempty"`
 	DialTimeout        int    `json:"dial_timeout,omitempty"`
 	RetryInterval      int    `json:"retry_interval,omitempty"`
+	GamingStability    bool   `json:"gaming_stability,omitempty"`
+	GamingDupFactor    int    `json:"gaming_dup_factor,omitempty"`
 }
 
 type Tunnel struct {

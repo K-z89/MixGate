@@ -352,7 +352,7 @@ func BuildOpenAPISpec() map[string]any {
 					"operationId": "installNodeTunnelEngine",
 					"parameters":  []map[string]any{idParam},
 					"requestBody": jsonBody(objSchema(map[string]any{
-						"engine":  map[string]any{"type": "string", "enum": []string{"backhaul", "rathole", "gost"}},
+						"engine":  map[string]any{"type": "string", "enum": []string{"backhaul", "rathole", "gost", "udp2raw"}},
 						"version": map[string]any{"type": "string", "example": "latest"},
 					}, "engine")),
 					"responses": withStd(map[string]any{
@@ -616,6 +616,15 @@ func BuildOpenAPISpec() map[string]any {
 					"operationId": "createOutbound",
 					"requestBody": jsonBody(objSchema(map[string]any{"node_id": map[string]any{"type": "integer"}, "tag": map[string]any{"type": "string"}, "protocol": map[string]any{"type": "string", "enum": []string{"wireguard", "warp", "vless", "vmess"}}, "settings": map[string]any{"type": "object"}}, "node_id", "tag", "protocol")),
 					"responses":   withStd(map[string]any{"201": okJSON("Created outbound", objSchema(map[string]any{"outbound": map[string]any{"type": "object"}}))}),
+				},
+			},
+			"/api/outbounds/tor-bulk": map[string]any{
+				"post": map[string]any{
+					"tags":        []string{"Outbounds & Routing"},
+					"summary":     "Create Tor outbounds for many exit countries in one batch, with per-item created/skipped/error results",
+					"operationId": "createTorOutboundsBulk",
+					"requestBody": jsonBody(objSchema(map[string]any{"node_id": map[string]any{"type": "integer"}, "tag_prefix": map[string]any{"type": "string"}, "exit_countries": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": 249}, "all": map[string]any{"type": "boolean"}, "enabled": map[string]any{"type": "boolean"}}, "node_id")),
+					"responses":   withStd(map[string]any{"201": okJSON("Bulk Tor result with per-item results", objSchema(map[string]any{"created": map[string]any{"type": "array"}, "results": map[string]any{"type": "array"}, "skipped": map[string]any{"type": "array"}, "errors": map[string]any{"type": "array"}, "created_count": map[string]any{"type": "integer"}, "skipped_count": map[string]any{"type": "integer"}, "error_count": map[string]any{"type": "integer"}})), "200": okJSON("Nothing created; all items skipped or failed, see per-item results", objSchema(map[string]any{"results": map[string]any{"type": "array"}}))}),
 				},
 			},
 			"/api/routing": map[string]any{
@@ -1144,7 +1153,7 @@ func BuildOpenAPISpec() map[string]any {
 					"iran_node_id":        map[string]any{"type": "integer", "format": "int64"},
 					"foreign_node_id":     map[string]any{"type": "integer", "format": "int64"},
 					"inbound_id":          map[string]any{"type": "integer", "format": "int64"},
-					"engine":              map[string]any{"type": "string", "enum": []string{"native", "backhaul", "rathole", "gost"}, "default": "native"},
+					"engine":              map[string]any{"type": "string", "enum": []string{"native", "backhaul", "rathole", "gost", "udp2raw"}, "default": "native"},
 					"mode":                map[string]any{"type": "string", "example": "tcpmux"},
 					"carry_tcp":           map[string]any{"type": "boolean", "default": true},
 					"carry_udp":           map[string]any{"type": "boolean", "default": false},
@@ -1155,13 +1164,15 @@ func BuildOpenAPISpec() map[string]any {
 					"traffic_limit_bytes": map[string]any{"type": "integer", "format": "int64"},
 					"fallback_mode":       map[string]any{"type": "string"},
 					"auto_create_host":    map[string]any{"type": "boolean"},
+					"gaming_stability":    map[string]any{"type": "boolean", "default": false, "description": "Packet duplication for udp2raw FakeTCP and native raw UDP tunnels; roughly multiplies tunnel bandwidth by gaming_dup_factor"},
+					"gaming_dup_factor":   map[string]any{"type": "integer", "enum": []int{0, 2, 3}},
 				}, "name", "iran_node_id", "foreign_node_id", "listen_port"),
 				"Tunnel": objSchema(map[string]any{
 					"id":                  map[string]any{"type": "integer", "format": "int64"},
 					"name":                map[string]any{"type": "string"},
 					"iran_node_id":        map[string]any{"type": "integer", "format": "int64"},
 					"foreign_node_id":     map[string]any{"type": "integer", "format": "int64"},
-					"engine":              map[string]any{"type": "string", "enum": []string{"native", "backhaul", "rathole", "gost"}},
+					"engine":              map[string]any{"type": "string", "enum": []string{"native", "backhaul", "rathole", "gost", "udp2raw"}},
 					"mode":                map[string]any{"type": "string"},
 					"listen_port":         map[string]any{"type": "integer"},
 					"target_port":         map[string]any{"type": "integer"},

@@ -61,6 +61,8 @@ type tunnelPayload struct {
 	SoSndBuf                 int        `json:"so_sndbuf"`
 	DialTimeout              int        `json:"dial_timeout"`
 	RetryInterval            int        `json:"retry_interval"`
+	GamingStability          *bool      `json:"gaming_stability"`
+	GamingDupFactor          int        `json:"gaming_dup_factor"`
 	SendProxyProtocol        *bool      `json:"send_proxy_protocol"`
 	ProxyProtocolVersion     int        `json:"proxy_protocol_version"`
 	SyncInboundProxyProtocol bool       `json:"sync_inbound_proxy_protocol"`
@@ -117,6 +119,12 @@ func normalizeLoadedTunnelConfig(t *models.Tunnel) {
 	}
 	if t.Config.Preset == "" {
 		t.Config.Preset = "balanced"
+	}
+	if t.Config.GamingStability && t.Config.GamingDupFactor != 2 && t.Config.GamingDupFactor != 3 {
+		t.Config.GamingDupFactor = 2
+	}
+	if !t.Config.GamingStability {
+		t.Config.GamingDupFactor = 0
 	}
 }
 
@@ -497,6 +505,8 @@ func normalizeTunnelEngine(raw string) string {
 		return "rathole"
 	case "gost", "gost3", "gostv3":
 		return "gost"
+	case "udp2raw", "faketcp":
+		return "udp2raw"
 	default:
 		return ""
 	}
@@ -522,6 +532,13 @@ func normalizeTunnelModeForEngine(engine, raw string) string {
 			return m
 		case "ws":
 			return "websocket"
+		default:
+			return ""
+		}
+	case "udp2raw":
+		switch m {
+		case "", "faketcp":
+			return "faketcp"
 		default:
 			return ""
 		}
@@ -666,7 +683,7 @@ func (s *Server) validateAndBuildTunnel(
 		engine = normalizeTunnelEngine(existing.Engine)
 	}
 	if engine == "" {
-		return nil, nil, nil, http.StatusBadRequest, "engine must be native, backhaul, rathole, or gost"
+		return nil, nil, nil, http.StatusBadRequest, "engine must be native, backhaul, rathole, gost, or udp2raw"
 	}
 
 	rawMode := strings.TrimSpace(req.Mode)
@@ -681,6 +698,8 @@ func (s *Server) validateAndBuildTunnel(
 				rawMode = "noise"
 			case "gost":
 				rawMode = "relay+mwss"
+			case "udp2raw":
+				rawMode = "faketcp"
 			default:
 				rawMode = "tcpmux"
 			}
@@ -744,8 +763,47 @@ func (s *Server) validateAndBuildTunnel(
 	if req.CarryUDP != nil {
 		carryUDP = *req.CarryUDP
 	}
+	if engine == "udp2raw" {
+		if req.CarryTCP != nil && *req.CarryTCP {
+			return nil, nil, nil, http.StatusBadRequest, "udp2raw FakeTCP carries UDP only (WireGuard/AmneziaWG/Hysteria2); carry_tcp must be false"
+		}
+		if linkedInbound != nil && !isUDPInboundProto(linkedInbound.Protocol) {
+			return nil, nil, nil, http.StatusBadRequest, "udp2raw FakeTCP carries UDP only; link a WireGuard, AmneziaWG, or Hysteria2 inbound or choose another engine"
+		}
+		carryTCP = false
+		carryUDP = true
+	}
 	if !carryTCP && !carryUDP {
 		carryTCP = true
+	}
+
+	gamingStability := false
+	gamingDupFactor := 0
+	if existing != nil {
+		gamingStability = existing.Config.GamingStability
+		gamingDupFactor = existing.Config.GamingDupFactor
+	}
+	if req.GamingStability != nil {
+		gamingStability = *req.GamingStability
+	}
+	if req.GamingDupFactor != 0 {
+		gamingDupFactor = req.GamingDupFactor
+	}
+	if gamingDupFactor != 0 && gamingDupFactor != 2 && gamingDupFactor != 3 {
+		return nil, nil, nil, http.StatusBadRequest, "gaming_dup_factor must be 2 or 3"
+	}
+	if gamingStability {
+		if engine != "udp2raw" && !(engine == "native" && mode == "udp") {
+			return nil, nil, nil, http.StatusBadRequest, "gaming stability (packet duplication) is available on udp2raw FakeTCP and native raw UDP tunnels only"
+		}
+		if !carryUDP {
+			return nil, nil, nil, http.StatusBadRequest, "gaming stability requires carry_udp"
+		}
+		if gamingDupFactor == 0 {
+			gamingDupFactor = 2
+		}
+	} else {
+		gamingDupFactor = 0
 	}
 
 	protocol := "tcp"
@@ -823,6 +881,9 @@ func (s *Server) validateAndBuildTunnel(
 	}
 	if mtu < 576 || mtu > 1500 {
 		return nil, nil, nil, http.StatusBadRequest, "mtu must be between 576 and 1500"
+	}
+	if engine == "udp2raw" && mtu > 1400 {
+		return nil, nil, nil, http.StatusBadRequest, "udp2raw FakeTCP mtu must be at most 1400 to avoid fragmentation; 1280 is recommended for WireGuard gaming configs"
 	}
 
 	keepalive := req.KeepaliveSec
@@ -970,7 +1031,9 @@ func (s *Server) validateAndBuildTunnel(
 	}
 
 	sendProxy := false
-	if req.SendProxyProtocol != nil {
+	if engine == "udp2raw" {
+		sendProxy = false
+	} else if req.SendProxyProtocol != nil {
 		sendProxy = *req.SendProxyProtocol
 	} else if existing != nil {
 		sendProxy = existing.SendProxyProtocol
@@ -1047,6 +1110,8 @@ func (s *Server) validateAndBuildTunnel(
 			SoSndBuf:           req.SoSndBuf,
 			DialTimeout:        req.DialTimeout,
 			RetryInterval:      req.RetryInterval,
+			GamingStability:    gamingStability,
+			GamingDupFactor:    gamingDupFactor,
 		},
 		Enabled: enabled,
 		Status:  "pending",
@@ -1055,6 +1120,9 @@ func (s *Server) validateAndBuildTunnel(
 }
 
 func defaultMTUForTunnelMode(mode string) int {
+	if strings.EqualFold(strings.TrimSpace(mode), "faketcp") {
+		return 1280
+	}
 	switch normalizeTunnelMode(mode) {
 	case "direct":
 		return 1420

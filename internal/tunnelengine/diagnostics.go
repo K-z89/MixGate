@@ -24,6 +24,15 @@ type PortCheckResult struct {
 
 func RequiredIranPorts(cfg agenthub.SyncTunnelItem) []string {
 	ports := make([]string, 0, 3)
+	if NormalizeEngine(cfg.Engine) == "udp2raw" {
+		if cfg.ListenPort > 0 {
+			ports = append(ports, fmt.Sprintf("%d/UDP (Iran Forward)", cfg.ListenPort))
+		}
+		if cfg.TransportPort > 0 {
+			ports = append(ports, fmt.Sprintf("%d/TCP (Kharej FakeTCP Transport)", cfg.TransportPort))
+		}
+		return ports
+	}
 	mode := NormalizeMode(cfg.Mode)
 	carryTCP, carryUDP := EffectiveCarryFlags(cfg)
 

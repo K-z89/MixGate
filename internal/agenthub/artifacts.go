@@ -26,6 +26,8 @@ const (
 	DefaultArtifactCacheDir = "/var/lib/mixgate/artifact-cache"
 	DefaultGOSTVersion      = "3.2.6"
 	DefaultRatholeVersion   = "0.5.0"
+	DefaultUDP2RawVersion   = "20261129.0"
+	UDP2RawAssetName        = "udp2raw_binaries.tar.gz"
 )
 
 var ratholeV050SHA256 = map[string]string{
@@ -34,7 +36,7 @@ var ratholeV050SHA256 = map[string]string{
 	"rathole-armv7-unknown-linux-musleabihf.zip": "e8662d80d2cc9acc5f8f4d8a1c1a5ff7717b2fa71919a405d0eed8b64c8c1d88",
 }
 
-var artifactVersionRe = regexp.MustCompile(`^(latest|v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?)$`)
+var artifactVersionRe = regexp.MustCompile(`^(latest|v?[0-9]+\.[0-9]+(\.[0-9]+)?([-.][0-9A-Za-z.]+)?)$`)
 
 type CachedArtifactInfo struct {
 	Key       string    `json:"key"`
@@ -178,7 +180,7 @@ func normalizeArtifactKind(rawKind, binaryQuery string) (string, error) {
 		default:
 			return "", fmt.Errorf("unsupported mixgate binary %q", binaryQuery)
 		}
-	case "mixgate-master", "node_mix", "mixel", "backhaul", "rathole", "gost", "xray":
+	case "mixgate-master", "node_mix", "mixel", "backhaul", "rathole", "gost", "udp2raw", "xray":
 		return k, nil
 	default:
 		return "", fmt.Errorf("unsupported artifact kind %q", rawKind)
@@ -202,6 +204,12 @@ func normalizeArtifactVersion(kind, rawVer string) (string, error) {
 			return "", err
 		}
 		return v, nil
+	case "udp2raw":
+		ver := strings.TrimPrefix(v, "v")
+		if strings.EqualFold(ver, "latest") {
+			return DefaultUDP2RawVersion, nil
+		}
+		return ver, nil
 	default:
 		if strings.EqualFold(v, "latest") {
 			return "latest", nil
@@ -214,14 +222,15 @@ func normalizeArtifactVersion(kind, rawVer string) (string, error) {
 }
 
 type resolvedArtifactSpec struct {
-	kind          string
-	version       string
-	arch          string
-	assetName     string
-	downloadURL   string
-	checksumsURL  string
-	cacheFileName string
-	contentType   string
+	kind           string
+	version        string
+	arch           string
+	assetName      string
+	downloadURL    string
+	checksumsURL   string
+	cacheFileName  string
+	contentType    string
+	expectedSHA256 string
 }
 
 func (c *ArtifactCache) resolveSpec(ctx context.Context, kind, ver, arch, hubReleaseBase string) (*resolvedArtifactSpec, error) {
@@ -362,6 +371,22 @@ func (c *ArtifactCache) resolveSpec(ctx context.Context, kind, ver, arch, hubRel
 		}
 		return spec, nil
 
+	case "udp2raw":
+		spec.assetName = UDP2RawAssetName
+		spec.contentType = "application/gzip"
+		spec.cacheFileName = fmt.Sprintf("udp2raw__%s__%s__%s", cleanVer, mappedArch, UDP2RawAssetName)
+		if customBase != "" {
+			spec.downloadURL = fmt.Sprintf("%s/%s/%s", customBase, cleanVer, UDP2RawAssetName)
+		} else {
+			spec.downloadURL = fmt.Sprintf("https://github.com/wangyu-/udp2raw/releases/download/%s/%s", cleanVer, UDP2RawAssetName)
+			digest, dErr := fetchGitHubReleaseAssetDigest(ctx, client, apiBase, "wangyu-/udp2raw", cleanVer, UDP2RawAssetName)
+			if dErr != nil {
+				return nil, dErr
+			}
+			spec.expectedSHA256 = digest
+		}
+		return spec, nil
+
 	case "xray":
 		var asset string
 		switch mappedArch {
@@ -487,6 +512,55 @@ func fetchGitHubReleaseAsset(ctx context.Context, client *http.Client, apiBase, 
 	return bestURL, bestName, nil
 }
 
+func fetchGitHubReleaseAssetDigest(ctx context.Context, client *http.Client, apiBase, repo, tag, assetName string) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	endpoint := strings.TrimRight(apiBase, "/") + "/repos/" + repo + "/releases/tags/" + tag
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "MixGate/"+version.Version)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("github api status %d resolving %s %s digest", resp.StatusCode, repo, tag)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil || len(raw) == 0 {
+		return "", errors.New("empty github release response")
+	}
+	var payload struct {
+		Assets []struct {
+			Name   string `json:"name"`
+			Digest string `json:"digest"`
+		} `json:"assets"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", err
+	}
+	for _, asset := range payload.Assets {
+		if asset.Name != assetName {
+			continue
+		}
+		digest := strings.TrimSpace(asset.Digest)
+		sha := strings.TrimPrefix(digest, "sha256:")
+		if sha == digest || sha == "" {
+			return "", fmt.Errorf("github release asset %s has no sha256 digest; refusing unverified udp2raw artifact", assetName)
+		}
+		clean, vErr := selfupdate.ValidateSHA256(sha)
+		if vErr != nil {
+			return "", fmt.Errorf("github release asset %s digest is invalid; refusing unverified udp2raw artifact", assetName)
+		}
+		return clean, nil
+	}
+	return "", fmt.Errorf("github release %s %s has no asset %s; refusing unverified udp2raw artifact", repo, tag, assetName)
+}
+
 func fetchLatestGitHubTag(ctx context.Context, client *http.Client, apiBase, repo string) (string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -555,7 +629,7 @@ func (c *ArtifactCache) EnsureCached(ctx context.Context, kind, ver, arch, hubRe
 	}
 
 	targetPath := filepath.Join(dir, spec.cacheFileName)
-	if sum, ok := readCachedFileSHA(targetPath); ok {
+	if sum, ok := readCachedFileSHA(targetPath); ok && (spec.expectedSHA256 == "" || sum == spec.expectedSHA256) {
 		if spec.version != "latest" {
 			return targetPath, sum, true, spec.contentType, nil
 		}
@@ -567,7 +641,7 @@ func (c *ArtifactCache) EnsureCached(ctx context.Context, kind, ver, arch, hubRe
 	unlockKey := c.acquireKeyLock(spec.cacheFileName)
 	defer unlockKey()
 
-	if sum, ok := readCachedFileSHA(targetPath); ok {
+	if sum, ok := readCachedFileSHA(targetPath); ok && (spec.expectedSHA256 == "" || sum == spec.expectedSHA256) {
 		if spec.version != "latest" {
 			return targetPath, sum, true, spec.contentType, nil
 		}
@@ -577,7 +651,9 @@ func (c *ArtifactCache) EnsureCached(ctx context.Context, kind, ver, arch, hubRe
 	}
 
 	var expectedSHA string
-	if spec.checksumsURL != "" {
+	if spec.expectedSHA256 != "" {
+		expectedSHA = spec.expectedSHA256
+	} else if spec.checksumsURL != "" {
 		baseURL := strings.TrimSuffix(spec.checksumsURL, "/"+spec.version+"/checksums.txt")
 		sums, cErr := selfupdate.FetchChecksums(ctx, client, baseURL, spec.version)
 		if cErr != nil {

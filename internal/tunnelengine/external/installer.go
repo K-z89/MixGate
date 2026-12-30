@@ -29,6 +29,9 @@ const (
 	DefaultEnginesDir     = "/usr/local/lib/mixgate/engines"
 	DefaultGOSTVersion    = "3.2.6"
 	DefaultRatholeVersion = "0.5.0"
+	DefaultUDP2RawVersion = "20261129.0"
+	UDP2RawAssetName      = "udp2raw_binaries.tar.gz"
+	UDP2RawRepo           = "wangyu-/udp2raw"
 )
 
 var (
@@ -78,6 +81,8 @@ func EngineBinaryPath(enginesDir, engine string) string {
 		return filepath.Join(dir, "rathole")
 	case "gost":
 		return filepath.Join(dir, "gost")
+	case "udp2raw":
+		return filepath.Join(dir, "udp2raw")
 	default:
 		return ""
 	}
@@ -85,7 +90,7 @@ func EngineBinaryPath(enginesDir, engine string) string {
 
 func EngineArchiveType(engine string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(engine)) {
-	case "backhaul", "gost":
+	case "backhaul", "gost", "udp2raw":
 		return "tar.gz", nil
 	case "rathole":
 		return "zip", nil
@@ -145,6 +150,31 @@ func RatholeExpectedSHA256(dlURL, goarch string) string {
 		return ""
 	}
 	return RatholeV050SHA256[asset]
+}
+
+func NormalizeUDP2RawVersion(raw string) string {
+	ver := strings.TrimPrefix(strings.TrimSpace(raw), "v")
+	if ver == "" || strings.EqualFold(ver, "latest") {
+		return DefaultUDP2RawVersion
+	}
+	return ver
+}
+
+func UDP2RawBinaryCandidates(goarch string) ([]string, error) {
+	arch, err := selfupdate.MapArch(goarch)
+	if err != nil {
+		return nil, fmt.Errorf("unsupported architecture for udp2raw: %s", goarch)
+	}
+	switch arch {
+	case "amd64":
+		return []string{"udp2raw_amd64", "udp2raw_amd64_hw_aes"}, nil
+	case "arm64":
+		return []string{"udp2raw_arm64", "udp2raw_arm64_hw_aes", "udp2raw_arm"}, nil
+	case "armv7":
+		return []string{"udp2raw_arm", "udp2raw_arm_asm_aes"}, nil
+	default:
+		return nil, fmt.Errorf("unsupported architecture for udp2raw: %s", goarch)
+	}
 }
 
 func GOSTAssetName(ver, goarch string) (string, error) {
@@ -244,6 +274,16 @@ func BuildEngineDownloadURL(ctx context.Context, engine, targetVer, goarch strin
 		}
 		return fmt.Sprintf("https://github.com/go-gost/gost/releases/download/%s/%s", tag, asset), "tar.gz", nil
 
+	case "udp2raw":
+		if _, err := UDP2RawBinaryCandidates(goarch); err != nil {
+			return "", "", err
+		}
+		if baseTest != "" {
+			return baseTest + "/" + UDP2RawAssetName, "tar.gz", nil
+		}
+		tag := NormalizeUDP2RawVersion(targetVer)
+		return fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", UDP2RawRepo, tag, UDP2RawAssetName), "tar.gz", nil
+
 	default:
 		return "", "", fmt.Errorf("unsupported external tunnel engine: %s", engine)
 	}
@@ -252,6 +292,53 @@ func BuildEngineDownloadURL(ctx context.Context, engine, targetVer, goarch strin
 type githubReleaseAsset struct {
 	Name               string `json:"name"`
 	BrowserDownloadURL string `json:"browser_download_url"`
+	Digest             string `json:"digest"`
+}
+
+func ResolveGitHubReleaseAssetDigest(ctx context.Context, client *http.Client, apiBase, repo, tag, assetName string) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	endpoint := strings.TrimRight(apiBase, "/") + "/repos/" + repo + "/releases/tags/" + tag
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "MixGate/"+version.Version)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("github api status %d resolving %s %s digest", resp.StatusCode, repo, tag)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil || len(raw) == 0 {
+		return "", errors.New("empty github release response")
+	}
+	var payload struct {
+		Assets []githubReleaseAsset `json:"assets"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", err
+	}
+	for _, asset := range payload.Assets {
+		if asset.Name != assetName {
+			continue
+		}
+		digest := strings.TrimSpace(asset.Digest)
+		sha := strings.TrimPrefix(digest, "sha256:")
+		if sha == digest || sha == "" {
+			return "", fmt.Errorf("github release asset %s has no sha256 digest; refusing unverified udp2raw install", assetName)
+		}
+		clean, vErr := selfupdate.ValidateSHA256(sha)
+		if vErr != nil {
+			return "", fmt.Errorf("github release asset %s digest is invalid; refusing unverified udp2raw install", assetName)
+		}
+		return clean, nil
+	}
+	return "", fmt.Errorf("github release %s %s has no asset %s; refusing unverified udp2raw install", repo, tag, assetName)
 }
 
 func ResolveGitHubReleaseAsset(ctx context.Context, client *http.Client, apiBase, repo, targetVer, engine, mappedArch string) (string, string, error) {
@@ -417,7 +504,7 @@ func DetectInstalledEngines(enginesDir string) map[string]models.TunnelEngineInf
 			Path:      "built-in",
 		},
 	}
-	for _, eng := range []string{"backhaul", "rathole", "gost"} {
+	for _, eng := range []string{"backhaul", "rathole", "gost", "udp2raw"} {
 		p := EngineBinaryPath(enginesDir, eng)
 		info := models.TunnelEngineInfo{
 			Installed: false,
@@ -443,12 +530,22 @@ func detectBinaryVersion(binPath, engine string) string {
 		args = []string{"--version"}
 	case "gost":
 		args = []string{"-V"}
+	case "udp2raw":
+		args = []string{"-h"}
 	default:
 		args = []string{"--version"}
 	}
 	out, err := exec.CommandContext(ctx, binPath, args...).CombinedOutput()
 	if err != nil && len(out) == 0 {
 		return "installed"
+	}
+	if engine == "udp2raw" {
+		for _, field := range strings.Fields(string(out)) {
+			if strings.HasPrefix(field, "version:") && len(field) > len("version:") {
+				return "git-" + strings.TrimPrefix(field, "version:")
+			}
+		}
+		return DefaultUDP2RawVersion
 	}
 	if m := versionTokenRe.FindStringSubmatch(string(out)); len(m) >= 2 {
 		return "v" + m[1]
@@ -589,6 +686,16 @@ func InstallEngine(ctx context.Context, enginesDir, engine, targetVer string, op
 			expectedSHA = strings.TrimSpace(opts.ExpectedSHA256)
 		} else if eng == "rathole" && allowTest == "" {
 			expectedSHA = RatholeExpectedSHA256(dlURL, goarch)
+		} else if eng == "udp2raw" && allowTest == "" {
+			apiBase := "https://api.github.com"
+			if opts != nil && strings.TrimSpace(opts.GitHubAPIBaseURL) != "" {
+				apiBase = strings.TrimRight(strings.TrimSpace(opts.GitHubAPIBaseURL), "/")
+			}
+			digest, dErr := ResolveGitHubReleaseAssetDigest(ctx, client, apiBase, UDP2RawRepo, NormalizeUDP2RawVersion(targetVer), UDP2RawAssetName)
+			if dErr != nil {
+				return models.TunnelEngineInfo{Path: targetPath, Error: dErr.Error()}, dErr
+			}
+			expectedSHA = digest
 		}
 		var directErr error
 		dlRes, directErr = selfupdate.DownloadToTempFileWithRetry(ctx, selfupdate.DownloadOptions{
@@ -622,7 +729,15 @@ func InstallEngine(ctx context.Context, enginesDir, engine, targetVer string, op
 
 	switch archiveType {
 	case "tar.gz":
-		err = extractBinaryFromTarGz(tmpArchivePath, eng, targetPath)
+		if eng == "udp2raw" {
+			var candidates []string
+			candidates, err = UDP2RawBinaryCandidates(goarch)
+			if err == nil {
+				err = extractBinaryFromTarGzCandidates(tmpArchivePath, candidates, targetPath)
+			}
+		} else {
+			err = extractBinaryFromTarGz(tmpArchivePath, eng, targetPath)
+		}
 	case "zip":
 		err = extractBinaryFromZip(tmpArchivePath, eng, targetPath)
 	default:
@@ -641,15 +756,32 @@ func InstallEngine(ctx context.Context, enginesDir, engine, targetVer string, op
 }
 
 func extractBinaryFromTarGz(archivePath, binaryName, dstPath string) error {
+	return extractBinaryFromTarGzCandidates(archivePath, []string{binaryName, binaryName + ".exe"}, dstPath)
+}
+
+func extractBinaryFromTarGzCandidates(archivePath string, candidates []string, dstPath string) error {
+	for _, candidate := range candidates {
+		found, err := extractNamedBinaryFromTarGz(archivePath, candidate, dstPath)
+		if err != nil {
+			return err
+		}
+		if found {
+			return nil
+		}
+	}
+	return fmt.Errorf("binary %q not found inside tar.gz archive", strings.Join(candidates, "|"))
+}
+
+func extractNamedBinaryFromTarGz(archivePath, binaryName, dstPath string) (bool, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer f.Close()
 
 	gzr, err := gzip.NewReader(f)
 	if err != nil {
-		return fmt.Errorf("open gzip: %w", err)
+		return false, fmt.Errorf("open gzip: %w", err)
 	}
 	defer gzr.Close()
 
@@ -657,22 +789,19 @@ func extractBinaryFromTarGz(archivePath, binaryName, dstPath string) error {
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
-			break
+			return false, nil
 		}
 		if err != nil {
-			return fmt.Errorf("read tar entry: %w", err)
+			return false, fmt.Errorf("read tar entry: %w", err)
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		base := filepath.Base(hdr.Name)
-		if base == binaryName || base == binaryName+".exe" {
-			return writeAtomicExecutable(tr, dstPath)
+		if filepath.Base(hdr.Name) == binaryName {
+			return true, writeAtomicExecutable(tr, dstPath)
 		}
 	}
-	return fmt.Errorf("binary %q not found inside tar.gz archive", binaryName)
 }
-
 func extractBinaryFromZip(archivePath, binaryName, dstPath string) error {
 	zr, err := zip.OpenReader(archivePath)
 	if err != nil {

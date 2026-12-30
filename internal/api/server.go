@@ -362,6 +362,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("GET /api/outbounds", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds || p.CanManageRouting }, s.handleListOutbounds))
 	mux.Handle("POST /api/outbounds", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleCreateOutbound))
+	mux.Handle("POST /api/outbounds/tor-bulk", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleCreateTorOutboundsBulk))
 	mux.Handle("PATCH /api/outbounds/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleUpdateOutbound))
 	mux.Handle("PUT /api/outbounds/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleUpdateOutbound))
 	mux.Handle("DELETE /api/outbounds/{id}", withPerm(func(p models.AdminPermissions) bool { return p.CanManageOutbounds }, s.handleDeleteOutbound))

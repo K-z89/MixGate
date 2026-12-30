@@ -28,6 +28,9 @@ type PresetParams struct {
 	HeartbeatSec   int
 	MTU            int
 	SockBufBytes   int
+	KCPWindow      int
+	KCPIntervalMs  int
+	MuxFrameSize   int
 }
 
 func NormalizeEngine(raw string) string {
@@ -38,6 +41,8 @@ func NormalizeEngine(raw string) string {
 		return "rathole"
 	case "gost", "gost3", "gostv3":
 		return "gost"
+	case "udp2raw", "faketcp":
+		return "udp2raw"
 	default:
 		return "native"
 	}
@@ -121,6 +126,9 @@ func ResolvePreset(cfg agenthub.SyncTunnelItem) PresetParams {
 		HeartbeatSec:   20,
 		MTU:            1280,
 		SockBufBytes:   512 * 1024,
+		KCPWindow:      256,
+		KCPIntervalMs:  10,
+		MuxFrameSize:   8192,
 	}
 	switch strings.ToLower(strings.TrimSpace(cfg.Preset)) {
 	case "turbo":
@@ -130,7 +138,8 @@ func ResolvePreset(cfg agenthub.SyncTunnelItem) PresetParams {
 		p.NoDelay = true
 		p.HeartbeatSec = 10
 		p.MTU = 1280
-		p.SockBufBytes = 1 << 20
+		p.SockBufBytes = 512 * 1024
+		p.KCPWindow = 384
 	case "aggressive":
 		p.ConnectionPool = 16
 		p.ChannelSize = 1024
@@ -138,7 +147,8 @@ func ResolvePreset(cfg agenthub.SyncTunnelItem) PresetParams {
 		p.NoDelay = true
 		p.HeartbeatSec = 8
 		p.MTU = 1240
-		p.SockBufBytes = 2 << 20
+		p.SockBufBytes = 256 * 1024
+		p.KCPWindow = 256
 	case "throughput":
 		p.ConnectionPool = 8
 		p.ChannelSize = 1024
@@ -147,6 +157,9 @@ func ResolvePreset(cfg agenthub.SyncTunnelItem) PresetParams {
 		p.HeartbeatSec = 25
 		p.MTU = 1400
 		p.SockBufBytes = 4 << 20
+		p.KCPWindow = 1024
+		p.KCPIntervalMs = 40
+		p.MuxFrameSize = 32768
 	}
 
 	if cfg.ConnectionPool > 0 {
@@ -264,7 +277,7 @@ func tuneUDPSocket(conn *net.UDPConn, bufBytes int) {
 		return
 	}
 	if bufBytes <= 0 {
-		bufBytes = 4 << 20
+		bufBytes = 512 * 1024
 	}
 	_ = conn.SetReadBuffer(bufBytes)
 	_ = conn.SetWriteBuffer(bufBytes)
