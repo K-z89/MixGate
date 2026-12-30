@@ -56,17 +56,39 @@ func startDirectTunnel(parent context.Context, cfg agenthub.SyncTunnelItem, stat
 		return r, nil
 	}
 
-	if r.carryTCP {
-		if err := r.startTCPForwarder(); err != nil {
-			r.Stop()
-			return nil, err
+	started := 0
+	var startErrs []string
+	for _, fwd := range cfg.EffectiveForwards() {
+		linkStarted := false
+		if r.carryTCP {
+			if err := r.startTCPForwarderFor(fwd); err != nil {
+				stats.SetLinkError(fwd.InboundID, err.Error())
+				startErrs = append(startErrs, err.Error())
+			} else {
+				linkStarted = true
+			}
+		}
+		if r.carryUDP {
+			if err := r.startUDPForwarderFor(fwd); err != nil {
+				stats.SetLinkError(fwd.InboundID, err.Error())
+				startErrs = append(startErrs, err.Error())
+			} else {
+				linkStarted = true
+			}
+		}
+		if linkStarted {
+			started++
+			if len(cfg.EffectiveForwards()) > 1 {
+				stats.SetLinkError(fwd.InboundID, "")
+			}
 		}
 	}
-	if r.carryUDP {
-		if err := r.startUDPForwarder(); err != nil {
-			r.Stop()
-			return nil, err
-		}
+	if started == 0 && len(startErrs) > 0 {
+		r.Stop()
+		return nil, fmt.Errorf("%s", startErrs[0])
+	}
+	if len(startErrs) > 0 {
+		stats.setError("partial forward failure: " + startErrs[0])
 	}
 	return r, nil
 }
@@ -147,17 +169,21 @@ func (r *directRunner) startProbeEchoListener(port int) error {
 }
 
 func (r *directRunner) startUDPForwarder() error {
-	listenAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", r.cfg.ListenPort))
+	return r.startUDPForwarderFor(r.cfg.EffectiveForwards()[0])
+}
+
+func (r *directRunner) startUDPForwarderFor(fwd agenthub.SyncTunnelForward) error {
+	listenAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", fwd.ListenPort))
 	if err != nil {
 		return err
 	}
-	targetAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(r.cfg.PeerHost, fmt.Sprintf("%d", r.cfg.TargetPort)))
+	targetAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(r.cfg.PeerHost, fmt.Sprintf("%d", fwd.TargetPort)))
 	if err != nil {
 		return err
 	}
 	listenConn, err := net.ListenUDP("udp", listenAddr)
 	if err != nil {
-		return fmt.Errorf("direct udp listen :%d: %w", r.cfg.ListenPort, err)
+		return fmt.Errorf("direct udp listen :%d: %w", fwd.ListenPort, err)
 	}
 	tuneUDPSocket(listenConn, r.preset.SockBufBytes)
 	r.addCloser(listenConn)
@@ -253,12 +279,16 @@ func (r *directRunner) startUDPForwarder() error {
 }
 
 func (r *directRunner) startTCPForwarder() error {
-	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", r.cfg.ListenPort))
+	return r.startTCPForwarderFor(r.cfg.EffectiveForwards()[0])
+}
+
+func (r *directRunner) startTCPForwarderFor(fwd agenthub.SyncTunnelForward) error {
+	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", fwd.ListenPort))
 	if err != nil {
-		return fmt.Errorf("direct tcp listen :%d: %w", r.cfg.ListenPort, err)
+		return fmt.Errorf("direct tcp listen :%d: %w", fwd.ListenPort, err)
 	}
 	r.addCloser(ln)
-	target := net.JoinHostPort(r.cfg.PeerHost, fmt.Sprintf("%d", r.cfg.TargetPort))
+	target := net.JoinHostPort(r.cfg.PeerHost, fmt.Sprintf("%d", fwd.TargetPort))
 
 	r.wg.Add(1)
 	go func() {
@@ -403,17 +433,24 @@ func (r *directRunner) TestLink(ctx context.Context, timeout time.Duration) Link
 	targetOpen := true
 	errMsg := ""
 	if r.carryTCP {
-		target := net.JoinHostPort(r.cfg.PeerHost, fmt.Sprintf("%d", r.cfg.TargetPort))
-		c, dErr := net.DialTimeout("tcp", target, timeout)
-		if dErr != nil {
-			targetOpen = false
-			errMsg = dErr.Error()
-		} else {
-			if r.cfg.SendProxyProtocol || r.cfg.TargetAcceptProxyProtocol {
-				_ = c.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-				_ = WriteProxyProtoHeader(c, c.LocalAddr(), c.RemoteAddr(), r.cfg.ProxyProtocolVersion)
+		for _, fwd := range r.cfg.EffectiveForwards() {
+			target := net.JoinHostPort(r.cfg.PeerHost, fmt.Sprintf("%d", fwd.TargetPort))
+			c, dErr := net.DialTimeout("tcp", target, timeout)
+			if dErr != nil {
+				targetOpen = false
+				if errMsg != "" {
+					errMsg += "; "
+				}
+				errMsg += fmt.Sprintf("inbound %d :%d: %v", fwd.InboundID, fwd.ListenPort, dErr)
+				r.stats.SetLinkError(fwd.InboundID, dErr.Error())
+			} else {
+				if r.cfg.SendProxyProtocol || fwd.AcceptProxyProtocol || r.cfg.TargetAcceptProxyProtocol {
+					_ = c.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+					_ = WriteProxyProtoHeader(c, c.LocalAddr(), c.RemoteAddr(), r.cfg.ProxyProtocolVersion)
+				}
+				_ = c.Close()
+				r.stats.SetLinkError(fwd.InboundID, "")
 			}
-			_ = c.Close()
 		}
 	}
 	return LinkTestResult{

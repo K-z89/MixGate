@@ -393,6 +393,7 @@ func (s *Server) handleFedListInbounds(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load inbounds")
 		return
 	}
+	_ = s.store.PopulateInboundCoefficients(r.Context(), list)
 	filtered := make([]models.Inbound, 0, len(list))
 	for i := range list {
 		if fedKeyAllowsNode(fedKey, list[i].NodeID) {
@@ -487,15 +488,24 @@ func (s *Server) handleFedCreateInbound(w http.ResponseWriter, r *http.Request) 
 	if req.Remark != nil {
 		remark = stripControlChars(*req.Remark)
 	}
+	if req.TrafficCoefficient != nil && !database.ValidTrafficCoefficient(*req.TrafficCoefficient) {
+		writeError(w, http.StatusBadRequest, "traffic_coefficient must be greater than 0 and at most 10")
+		return
+	}
+	trafficCoefficient := 1.0
+	if req.TrafficCoefficient != nil {
+		trafficCoefficient = *req.TrafficCoefficient
+	}
 	inb := &models.Inbound{
-		NodeID:       req.NodeID,
-		Tag:          req.Tag,
-		Remark:       remark,
-		Protocol:     req.Protocol,
-		Engine:       engine,
-		ListenPort:   req.ListenPort,
-		SettingsJSON: settingsJSON,
-		Enabled:      enabled,
+		NodeID:             req.NodeID,
+		Tag:                req.Tag,
+		Remark:             remark,
+		Protocol:           req.Protocol,
+		Engine:             engine,
+		ListenPort:         req.ListenPort,
+		SettingsJSON:       settingsJSON,
+		TrafficCoefficient: trafficCoefficient,
+		Enabled:            enabled,
 	}
 	id, err := s.store.CreateInbound(r.Context(), inb)
 	if err != nil {
@@ -510,6 +520,7 @@ func (s *Server) handleFedCreateInbound(w http.ResponseWriter, r *http.Request) 
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), created.NodeID)
 	}
+	_ = s.store.PopulateInboundCoefficient(r.Context(), created)
 	redactInboundSecrets(created)
 	writeJSON(w, http.StatusCreated, map[string]any{"inbound": created})
 }
@@ -574,6 +585,13 @@ func (s *Server) handleFedUpdateInbound(w http.ResponseWriter, r *http.Request) 
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled
 	}
+	if req.TrafficCoefficient != nil {
+		if !database.ValidTrafficCoefficient(*req.TrafficCoefficient) {
+			writeError(w, http.StatusBadRequest, "traffic_coefficient must be greater than 0 and at most 10")
+			return
+		}
+		existing.TrafficCoefficient = *req.TrafficCoefficient
+	}
 	if err := s.store.UpdateInbound(r.Context(), existing); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update inbound")
 		return
@@ -586,6 +604,7 @@ func (s *Server) handleFedUpdateInbound(w http.ResponseWriter, r *http.Request) 
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), updated.NodeID)
 	}
+	_ = s.store.PopulateInboundCoefficient(r.Context(), updated)
 	redactInboundSecrets(updated)
 	writeJSON(w, http.StatusOK, map[string]any{"inbound": updated})
 }

@@ -135,6 +135,24 @@ func targetHostOrLoopback(cfg agenthub.SyncTunnelItem) string {
 	return h
 }
 
+func forwardTargetHost(cfg agenthub.SyncTunnelItem, fwd agenthub.SyncTunnelForward) string {
+	h := strings.TrimSpace(fwd.TargetHost)
+	if h == "" || h == "0.0.0.0" || h == "::" {
+		return targetHostOrLoopback(cfg)
+	}
+	return h
+}
+
+func forwardServiceSuffix(cfg agenthub.SyncTunnelItem, fwd agenthub.SyncTunnelForward, idx int) string {
+	if len(cfg.EffectiveForwards()) <= 1 {
+		return ""
+	}
+	if fwd.InboundID > 0 {
+		return fmt.Sprintf("_%d", fwd.InboundID)
+	}
+	return fmt.Sprintf("_%d", idx+1)
+}
+
 func normalizeBackhaulTransport(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "tcp", "tcpmux", "udp", "ws", "wsmux", "wss", "wssmux":
@@ -238,11 +256,16 @@ func GenerateBackhaulTOML(cfg agenthub.SyncTunnelItem, webPort int, certPath, ke
 			b.WriteString(fmt.Sprintf("tls_cert = %s\n", quoteTOML(certPath)))
 			b.WriteString(fmt.Sprintf("tls_key = %s\n", quoteTOML(keyPath)))
 		}
-		portMap := fmt.Sprintf("%d=%s:%d", cfg.ListenPort, targetHostOrLoopback(cfg), cfg.TargetPort)
-		if targetHostOrLoopback(cfg) == "127.0.0.1" {
-			portMap = fmt.Sprintf("%d=%d", cfg.ListenPort, cfg.TargetPort)
+		portMaps := make([]string, 0, len(cfg.EffectiveForwards()))
+		for _, fwd := range cfg.EffectiveForwards() {
+			host := forwardTargetHost(cfg, fwd)
+			portMap := fmt.Sprintf("%d=%s:%d", fwd.ListenPort, host, fwd.TargetPort)
+			if host == "127.0.0.1" {
+				portMap = fmt.Sprintf("%d=%d", fwd.ListenPort, fwd.TargetPort)
+			}
+			portMaps = append(portMaps, quoteTOML(portMap))
 		}
-		b.WriteString(fmt.Sprintf("ports = [%s]\n", quoteTOML(portMap)))
+		b.WriteString(fmt.Sprintf("ports = [%s]\n", strings.Join(portMaps, ", ")))
 		return b.String(), nil
 	}
 
@@ -285,6 +308,14 @@ func GenerateRatholeTOML(cfg agenthub.SyncTunnelItem, certPath, keyPath string) 
 }
 
 func GenerateRatholeTOMLWithBindAddr(cfg agenthub.SyncTunnelItem, certPath, keyPath, tcpBindAddrOverride string) (string, error) {
+	var overrides map[int]string
+	if strings.TrimSpace(tcpBindAddrOverride) != "" {
+		overrides = map[int]string{cfg.ListenPort: tcpBindAddrOverride}
+	}
+	return GenerateRatholeTOMLWithBindAddrs(cfg, certPath, keyPath, overrides)
+}
+
+func GenerateRatholeTOMLWithBindAddrs(cfg agenthub.SyncTunnelItem, certPath, keyPath string, tcpBindAddrOverrides map[int]string) (string, error) {
 	transport := normalizeRatholeTransport(cfg.Mode)
 	svcBase := sanitizeServiceID(cfg.Name, cfg.TunnelID)
 	carryTCP := cfg.CarryTCP
@@ -324,27 +355,30 @@ func GenerateRatholeTOMLWithBindAddr(cfg agenthub.SyncTunnelItem, certPath, keyP
 			b.WriteString("tls = false\n\n")
 		}
 
-		if carryTCP {
-			svcName := svcBase
-			if carryUDP {
-				svcName = svcBase + "_tcp"
-			}
-			tcpBind := fmt.Sprintf("0.0.0.0:%d", cfg.ListenPort)
-			if strings.TrimSpace(tcpBindAddrOverride) != "" {
-				tcpBind = strings.TrimSpace(tcpBindAddrOverride)
-			}
-			b.WriteString(fmt.Sprintf("[server.services.%s]\n", svcName))
-			b.WriteString("type = \"tcp\"\n")
-			b.WriteString(fmt.Sprintf("bind_addr = %s\n\n", quoteTOML(tcpBind)))
-		}
-		if carryUDP {
-			svcName := svcBase
+		for idx, fwd := range cfg.EffectiveForwards() {
+			suffix := forwardServiceSuffix(cfg, fwd, idx)
 			if carryTCP {
-				svcName = svcBase + "_udp"
+				svcName := svcBase + suffix
+				if carryUDP {
+					svcName = svcBase + suffix + "_tcp"
+				}
+				tcpBind := fmt.Sprintf("0.0.0.0:%d", fwd.ListenPort)
+				if override := strings.TrimSpace(tcpBindAddrOverrides[fwd.ListenPort]); override != "" {
+					tcpBind = override
+				}
+				b.WriteString(fmt.Sprintf("[server.services.%s]\n", svcName))
+				b.WriteString("type = \"tcp\"\n")
+				b.WriteString(fmt.Sprintf("bind_addr = %s\n\n", quoteTOML(tcpBind)))
 			}
-			b.WriteString(fmt.Sprintf("[server.services.%s]\n", svcName))
-			b.WriteString("type = \"udp\"\n")
-			b.WriteString(fmt.Sprintf("bind_addr = %s\n\n", quoteTOML(fmt.Sprintf("0.0.0.0:%d", cfg.ListenPort))))
+			if carryUDP {
+				svcName := svcBase + suffix
+				if carryTCP {
+					svcName = svcBase + suffix + "_udp"
+				}
+				b.WriteString(fmt.Sprintf("[server.services.%s]\n", svcName))
+				b.WriteString("type = \"udp\"\n")
+				b.WriteString(fmt.Sprintf("bind_addr = %s\n\n", quoteTOML(fmt.Sprintf("0.0.0.0:%d", fwd.ListenPort))))
+			}
 		}
 		return b.String(), nil
 	}
@@ -384,24 +418,27 @@ func GenerateRatholeTOMLWithBindAddr(cfg agenthub.SyncTunnelItem, certPath, keyP
 		b.WriteString("tls = false\n\n")
 	}
 
-	localTarget := net.JoinHostPort(targetHostOrLoopback(cfg), fmt.Sprintf("%d", cfg.TargetPort))
-	if carryTCP {
-		svcName := svcBase
-		if carryUDP {
-			svcName = svcBase + "_tcp"
-		}
-		b.WriteString(fmt.Sprintf("[client.services.%s]\n", svcName))
-		b.WriteString("type = \"tcp\"\n")
-		b.WriteString(fmt.Sprintf("local_addr = %s\n\n", quoteTOML(localTarget)))
-	}
-	if carryUDP {
-		svcName := svcBase
+	for idx, fwd := range cfg.EffectiveForwards() {
+		suffix := forwardServiceSuffix(cfg, fwd, idx)
+		localTarget := net.JoinHostPort(forwardTargetHost(cfg, fwd), fmt.Sprintf("%d", fwd.TargetPort))
 		if carryTCP {
-			svcName = svcBase + "_udp"
+			svcName := svcBase + suffix
+			if carryUDP {
+				svcName = svcBase + suffix + "_tcp"
+			}
+			b.WriteString(fmt.Sprintf("[client.services.%s]\n", svcName))
+			b.WriteString("type = \"tcp\"\n")
+			b.WriteString(fmt.Sprintf("local_addr = %s\n\n", quoteTOML(localTarget)))
 		}
-		b.WriteString(fmt.Sprintf("[client.services.%s]\n", svcName))
-		b.WriteString("type = \"udp\"\n")
-		b.WriteString(fmt.Sprintf("local_addr = %s\n\n", quoteTOML(localTarget)))
+		if carryUDP {
+			svcName := svcBase + suffix
+			if carryTCP {
+				svcName = svcBase + suffix + "_udp"
+			}
+			b.WriteString(fmt.Sprintf("[client.services.%s]\n", svcName))
+			b.WriteString("type = \"udp\"\n")
+			b.WriteString(fmt.Sprintf("local_addr = %s\n\n", quoteTOML(localTarget)))
+		}
 	}
 	return b.String(), nil
 }
@@ -443,26 +480,29 @@ func GenerateGOSTYAML(cfg agenthub.SyncTunnelItem, metricsPort int) (string, err
 			if peer == "" || cfg.ListenPort <= 0 || cfg.TargetPort <= 0 {
 				return "", fmt.Errorf("gost direct requires peer_host, listen_port, and target_port")
 			}
-			remoteTarget := net.JoinHostPort(peer, fmt.Sprintf("%d", cfg.TargetPort))
-			if carryTCP {
-				b.WriteString(fmt.Sprintf("  - name: %s_tcp\n", svcBase))
-				b.WriteString(fmt.Sprintf("    addr: %s\n", quoteYAML(fmt.Sprintf(":%d", cfg.ListenPort))))
-				b.WriteString("    handler:\n      type: tcp\n")
-				if cfg.SendProxyProtocol {
-					b.WriteString("      metadata:\n")
-					b.WriteString(fmt.Sprintf("        proxyProtocol: %d\n", ppVer))
+			for idx, fwd := range cfg.EffectiveForwards() {
+				suffix := forwardServiceSuffix(cfg, fwd, idx)
+				remoteTarget := net.JoinHostPort(peer, fmt.Sprintf("%d", fwd.TargetPort))
+				if carryTCP {
+					b.WriteString(fmt.Sprintf("  - name: %s%s_tcp\n", svcBase, suffix))
+					b.WriteString(fmt.Sprintf("    addr: %s\n", quoteYAML(fmt.Sprintf(":%d", fwd.ListenPort))))
+					b.WriteString("    handler:\n      type: tcp\n")
+					if cfg.SendProxyProtocol {
+						b.WriteString("      metadata:\n")
+						b.WriteString(fmt.Sprintf("        proxyProtocol: %d\n", ppVer))
+					}
+					b.WriteString("    listener:\n      type: tcp\n")
+					b.WriteString("    forwarder:\n      nodes:\n")
+					b.WriteString(fmt.Sprintf("        - name: target_tcp%s\n          addr: %s\n", suffix, quoteYAML(remoteTarget)))
 				}
-				b.WriteString("    listener:\n      type: tcp\n")
-				b.WriteString("    forwarder:\n      nodes:\n")
-				b.WriteString(fmt.Sprintf("        - name: target_tcp\n          addr: %s\n", quoteYAML(remoteTarget)))
-			}
-			if carryUDP {
-				b.WriteString(fmt.Sprintf("  - name: %s_udp\n", svcBase))
-				b.WriteString(fmt.Sprintf("    addr: %s\n", quoteYAML(fmt.Sprintf(":%d", cfg.ListenPort))))
-				b.WriteString("    handler:\n      type: udp\n")
-				b.WriteString("    listener:\n      type: udp\n")
-				b.WriteString("    forwarder:\n      nodes:\n")
-				b.WriteString(fmt.Sprintf("        - name: target_udp\n          addr: %s\n", quoteYAML(remoteTarget)))
+				if carryUDP {
+					b.WriteString(fmt.Sprintf("  - name: %s%s_udp\n", svcBase, suffix))
+					b.WriteString(fmt.Sprintf("    addr: %s\n", quoteYAML(fmt.Sprintf(":%d", fwd.ListenPort))))
+					b.WriteString("    handler:\n      type: udp\n")
+					b.WriteString("    listener:\n      type: udp\n")
+					b.WriteString("    forwarder:\n      nodes:\n")
+					b.WriteString(fmt.Sprintf("        - name: target_udp%s\n          addr: %s\n", suffix, quoteYAML(remoteTarget)))
+				}
 			}
 		} else {
 			b.WriteString(fmt.Sprintf("  - name: %s_noop\n", svcBase))
@@ -494,31 +534,34 @@ func GenerateGOSTYAML(cfg agenthub.SyncTunnelItem, metricsPort int) (string, err
 		if peer == "" || cfg.TransportPort <= 0 || cfg.ListenPort <= 0 || cfg.TargetPort <= 0 {
 			return "", fmt.Errorf("gost reverse client requires peer_host, transport_port, listen_port, and target_port")
 		}
-		localTarget := net.JoinHostPort(targetHostOrLoopback(cfg), fmt.Sprintf("%d", cfg.TargetPort))
 		chainName := svcBase + "_chain"
-		if carryTCP {
-			b.WriteString(fmt.Sprintf("  - name: %s_rtcp\n", svcBase))
-			b.WriteString(fmt.Sprintf("    addr: %s\n", quoteYAML(fmt.Sprintf(":%d", cfg.ListenPort))))
-			b.WriteString("    handler:\n      type: rtcp\n")
-			if cfg.SendProxyProtocol {
-				b.WriteString("      metadata:\n")
-				b.WriteString(fmt.Sprintf("        proxyProtocol: %d\n", ppVer))
+		for idx, fwd := range cfg.EffectiveForwards() {
+			suffix := forwardServiceSuffix(cfg, fwd, idx)
+			localTarget := net.JoinHostPort(forwardTargetHost(cfg, fwd), fmt.Sprintf("%d", fwd.TargetPort))
+			if carryTCP {
+				b.WriteString(fmt.Sprintf("  - name: %s%s_rtcp\n", svcBase, suffix))
+				b.WriteString(fmt.Sprintf("    addr: %s\n", quoteYAML(fmt.Sprintf(":%d", fwd.ListenPort))))
+				b.WriteString("    handler:\n      type: rtcp\n")
+				if cfg.SendProxyProtocol {
+					b.WriteString("      metadata:\n")
+					b.WriteString(fmt.Sprintf("        proxyProtocol: %d\n", ppVer))
+				}
+				b.WriteString("    listener:\n")
+				b.WriteString("      type: rtcp\n")
+				b.WriteString(fmt.Sprintf("      chain: %s\n", chainName))
+				b.WriteString("    forwarder:\n      nodes:\n")
+				b.WriteString(fmt.Sprintf("        - name: local_tcp%s\n          addr: %s\n", suffix, quoteYAML(localTarget)))
 			}
-			b.WriteString("    listener:\n")
-			b.WriteString("      type: rtcp\n")
-			b.WriteString(fmt.Sprintf("      chain: %s\n", chainName))
-			b.WriteString("    forwarder:\n      nodes:\n")
-			b.WriteString(fmt.Sprintf("        - name: local_tcp\n          addr: %s\n", quoteYAML(localTarget)))
-		}
-		if carryUDP {
-			b.WriteString(fmt.Sprintf("  - name: %s_rudp\n", svcBase))
-			b.WriteString(fmt.Sprintf("    addr: %s\n", quoteYAML(fmt.Sprintf(":%d", cfg.ListenPort))))
-			b.WriteString("    handler:\n      type: rudp\n")
-			b.WriteString("    listener:\n")
-			b.WriteString("      type: rudp\n")
-			b.WriteString(fmt.Sprintf("      chain: %s\n", chainName))
-			b.WriteString("    forwarder:\n      nodes:\n")
-			b.WriteString(fmt.Sprintf("        - name: local_udp\n          addr: %s\n", quoteYAML(localTarget)))
+			if carryUDP {
+				b.WriteString(fmt.Sprintf("  - name: %s%s_rudp\n", svcBase, suffix))
+				b.WriteString(fmt.Sprintf("    addr: %s\n", quoteYAML(fmt.Sprintf(":%d", fwd.ListenPort))))
+				b.WriteString("    handler:\n      type: rudp\n")
+				b.WriteString("    listener:\n")
+				b.WriteString("      type: rudp\n")
+				b.WriteString(fmt.Sprintf("      chain: %s\n", chainName))
+				b.WriteString("    forwarder:\n      nodes:\n")
+				b.WriteString(fmt.Sprintf("        - name: local_udp%s\n          addr: %s\n", suffix, quoteYAML(localTarget)))
+			}
 		}
 
 		b.WriteString("chains:\n")

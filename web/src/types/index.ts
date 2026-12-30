@@ -313,6 +313,9 @@ export interface Inbound {
   tx_rate?: number;
   expiry_time?: number;
   traffic_reset?: 'never' | 'daily' | 'weekly' | 'monthly' | string;
+  traffic_coefficient?: number;
+  effective_coefficient?: number;
+  coefficient_source?: string;
   last_reset_at?: number;
   client_count: number;
   client_stats?: InboundClientStats;
@@ -885,6 +888,22 @@ export interface TunnelTestResponse {
   tunnel?: TunnelItem;
 }
 
+export interface TunnelInboundLink {
+  inbound_id: number;
+  inbound_tag?: string;
+  inbound_protocol?: string;
+  domain?: string;
+  listen_port?: number;
+  target_port?: number;
+}
+
+export interface TunnelInboundInput {
+  inbound_id: number;
+  domain?: string;
+  listen_port?: number;
+  target_port?: number;
+}
+
 export interface TunnelItem {
   id: number;
   name: string;
@@ -897,6 +916,7 @@ export interface TunnelItem {
   inbound_id: number | null;
   inbound_tag?: string;
   inbound_protocol?: string;
+  inbounds?: TunnelInboundLink[];
   engine: TunnelEngine;
   mode: TunnelMode;
   protocol: TunnelProtocol;

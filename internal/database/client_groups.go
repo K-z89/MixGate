@@ -532,13 +532,21 @@ func (s *Store) ApplyClientInboundDeltaTelemetry(
 		return 0, false, "", "", err
 	}
 	clientName = c.EmailOrName
-	deltaBytes = deltaRxBytes + deltaTxBytes
+	rawDeltaBytes := deltaRxBytes + deltaTxBytes
+	coeffInboundID := inboundID
+	if coeffInboundID <= 0 {
+		coeffInboundID = c.InboundID
+	}
+	effCoeff, _ := s.EffectiveCoefficientForInbound(ctx, coeffInboundID)
+	scaledRxBytes := scaleBytesByCoefficient(deltaRxBytes, effCoeff)
+	scaledTxBytes := scaleBytesByCoefficient(deltaTxBytes, effCoeff)
+	deltaBytes = scaledRxBytes + scaledTxBytes
 	newUsed := c.TrafficUsedBytes + deltaBytes
 
 	now := time.Now().UTC()
 	firstConn := c.FirstConnectedAt
 	expiry := c.ExpiryTime
-	if c.OnHold && firstConn == nil && (deltaBytes > 0 || (handshake != nil && !handshake.IsZero()) || online) {
+	if c.OnHold && firstConn == nil && (rawDeltaBytes > 0 || (handshake != nil && !handshake.IsZero()) || online) {
 		t := now
 		firstConn = &t
 		if c.OnHoldDurationSec > 0 {
@@ -571,7 +579,7 @@ func (s *Store) ApplyClientInboundDeltaTelemetry(
 	} else if c.LastHandshake != nil {
 		handshakeVal = c.LastHandshake.UTC().Format(time.RFC3339)
 	}
-	if online || deltaBytes > 0 {
+	if online || rawDeltaBytes > 0 {
 		lastOnlineVal = now.Format(time.RFC3339)
 	} else if c.LastOnlineAt != nil {
 		lastOnlineVal = c.LastOnlineAt.UTC().Format(time.RFC3339)
@@ -590,7 +598,7 @@ func (s *Store) ApplyClientInboundDeltaTelemetry(
 			SET upload_bytes = upload_bytes + ?,
 				download_bytes = download_bytes + ?
 			WHERE client_id = ? AND inbound_id = ?
-		`, deltaTxBytes, deltaRxBytes, clientID, inboundID)
+		`, scaledTxBytes, scaledRxBytes, clientID, inboundID)
 	}
 
 	_, err = s.exec(ctx, `
@@ -606,7 +614,7 @@ func (s *Store) ApplyClientInboundDeltaTelemetry(
 			expiry_time = ?,
 			enabled = ?
 		WHERE id = ?
-	`, deltaBytes, deltaTxBytes, deltaRxBytes, boolToInt(online), lastOnlineVal, marshalStringList(ipsToStore), handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
+	`, deltaBytes, scaledTxBytes, scaledRxBytes, boolToInt(online), lastOnlineVal, marshalStringList(ipsToStore), handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
 	if err != nil {
 		return 0, false, "", clientName, err
 	}
@@ -676,13 +684,17 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 	if deltaTx < 0 {
 		deltaTx = 0
 	}
-	deltaBytes = deltaRx + deltaTx
+	rawDeltaBytes := deltaRx + deltaTx
+	effCoeff, _ := s.EffectiveCoefficientForInbound(ctx, inboundID)
+	scaledRx := scaleBytesByCoefficient(deltaRx, effCoeff)
+	scaledTx := scaleBytesByCoefficient(deltaTx, effCoeff)
+	deltaBytes = scaledRx + scaledTx
 	newUsed := c.TrafficUsedBytes + deltaBytes
 
 	now := time.Now().UTC()
 	firstConn := c.FirstConnectedAt
 	expiry := c.ExpiryTime
-	if c.OnHold && firstConn == nil && (deltaBytes > 0 || (handshake != nil && !handshake.IsZero()) || online) {
+	if c.OnHold && firstConn == nil && (rawDeltaBytes > 0 || (handshake != nil && !handshake.IsZero()) || online) {
 		t := now
 		firstConn = &t
 		if c.OnHoldDurationSec > 0 {
@@ -715,7 +727,7 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 	} else if c.LastHandshake != nil {
 		handshakeVal = c.LastHandshake.UTC().Format(time.RFC3339)
 	}
-	if online || deltaBytes > 0 {
+	if online || rawDeltaBytes > 0 {
 		lastOnlineVal = now.Format(time.RFC3339)
 	} else if c.LastOnlineAt != nil {
 		lastOnlineVal = c.LastOnlineAt.UTC().Format(time.RFC3339)
@@ -728,7 +740,7 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 				upload_bytes = upload_bytes + ?,
 				download_bytes = download_bytes + ?
 			WHERE client_id = ? AND inbound_id = ?
-		`, rxBytes, txBytes, deltaTx, deltaRx, clientID, inboundID)
+		`, rxBytes, txBytes, scaledTx, scaledRx, clientID, inboundID)
 	}
 
 	_, err = s.exec(ctx, `
@@ -745,7 +757,7 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 			expiry_time = ?,
 			enabled = ?
 		WHERE id = ?
-	`, deltaBytes, deltaTx, deltaRx, inboundID, rxBytes, inboundID, txBytes, boolToInt(online), lastOnlineVal, handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
+	`, deltaBytes, scaledTx, scaledRx, inboundID, rxBytes, inboundID, txBytes, boolToInt(online), lastOnlineVal, handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
 	if err != nil {
 		return 0, false, "", clientName, err
 	}

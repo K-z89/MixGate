@@ -27,6 +27,10 @@ type StatsSink interface {
 	SetError(msg string)
 }
 
+type LinkErrorSink interface {
+	SetLinkError(inboundID int64, msg string)
+}
+
 type ProcessRunner struct {
 	cfg        agenthub.SyncTunnelItem
 	dataDir    string
@@ -42,7 +46,9 @@ type ProcessRunner struct {
 	configPath string
 	statsPort  int
 	ppShim     *ProxyProtoShim
+	ppShims    []*ProxyProtoShim
 	dupShim    *DupShim
+	muxShim    *UDPMuxShim
 
 	mu          sync.RWMutex
 	running     bool
@@ -122,23 +128,35 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 			}
 			certPath, keyPath = cPath, kPath
 		}
-		tcpBindOverride := ""
+		tcpBindOverrides := make(map[int]string)
 		carryTCP := cfg.CarryTCP || (!cfg.CarryTCP && !cfg.CarryUDP)
 		if cfg.Role == "iran" && cfg.SendProxyProtocol && carryTCP {
-			internalPort := allocateEphemeralLoopbackPort()
-			if internalPort <= 0 {
-				cancel()
-				return nil, fmt.Errorf("allocate rathole proxyproto internal port failed")
+			for _, fwd := range cfg.EffectiveForwards() {
+				internalPort := allocateEphemeralLoopbackPort()
+				if internalPort <= 0 {
+					r.stopShims()
+					cancel()
+					return nil, fmt.Errorf("allocate rathole proxyproto internal port failed")
+				}
+				bindOverride := fmt.Sprintf("127.0.0.1:%d", internalPort)
+				shim, sErr := StartProxyProtoShim(ctx, fmt.Sprintf("0.0.0.0:%d", fwd.ListenPort), bindOverride, cfg.ProxyProtocolVersion)
+				if sErr != nil {
+					if sink, ok := r.sink.(LinkErrorSink); ok && len(cfg.EffectiveForwards()) > 1 {
+						sink.SetLinkError(fwd.InboundID, sErr.Error())
+						continue
+					}
+					r.stopShims()
+					cancel()
+					return nil, sErr
+				}
+				tcpBindOverrides[fwd.ListenPort] = bindOverride
+				r.ppShims = append(r.ppShims, shim)
+				if r.ppShim == nil {
+					r.ppShim = shim
+				}
 			}
-			tcpBindOverride = fmt.Sprintf("127.0.0.1:%d", internalPort)
-			shim, sErr := StartProxyProtoShim(ctx, fmt.Sprintf("0.0.0.0:%d", cfg.ListenPort), tcpBindOverride, cfg.ProxyProtocolVersion)
-			if sErr != nil {
-				cancel()
-				return nil, sErr
-			}
-			r.ppShim = shim
 		}
-		cfgContent, err = GenerateRatholeTOMLWithBindAddr(cfg, certPath, keyPath, tcpBindOverride)
+		cfgContent, err = GenerateRatholeTOMLWithBindAddrs(cfg, certPath, keyPath, tcpBindOverrides)
 	case "gost":
 		ext = "yaml"
 		r.statsPort = allocateEphemeralLoopbackPort()
@@ -147,7 +165,35 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 		ext = "conf"
 		localPort := cfg.ListenPort
 		remotePort := cfg.TargetPort
-		if cfg.GamingStability {
+		if cfg.IsMultiForward() {
+			if cfg.Role == "iran" {
+				internalPort := allocateEphemeralUDPPort()
+				if internalPort <= 0 {
+					cancel()
+					return nil, fmt.Errorf("allocate udp2raw mux carrier port failed")
+				}
+				mux, mErr := StartUDPMuxIran(ctx, cfg, internalPort)
+				if mErr != nil {
+					cancel()
+					return nil, mErr
+				}
+				r.muxShim = mux
+				localPort = internalPort
+				if sink, ok := r.sink.(LinkErrorSink); ok {
+					for inboundID, msg := range mux.LinkErrors() {
+						sink.SetLinkError(inboundID, msg)
+					}
+				}
+			} else {
+				mux, mErr := StartUDPMuxForeign(ctx, cfg)
+				if mErr != nil {
+					cancel()
+					return nil, mErr
+				}
+				r.muxShim = mux
+				remotePort = mux.EntryPort()
+			}
+		} else if cfg.GamingStability {
 			factor := NormalizeDupFactor(true, cfg.GamingDupFactor)
 			if cfg.Role == "iran" {
 				internalPort := allocateEphemeralUDPPort()
@@ -188,12 +234,7 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 		return nil, fmt.Errorf("unsupported external engine: %s", cfg.Engine)
 	}
 	if err != nil {
-		if r.ppShim != nil {
-			r.ppShim.Stop()
-		}
-		if r.dupShim != nil {
-			r.dupShim.Stop()
-		}
+		r.stopShims()
 		cancel()
 		return nil, err
 	}
@@ -207,7 +248,7 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 	r.wg.Add(1)
 	go r.superviseLoop()
 
-	if r.statsPort > 0 || r.dupShim != nil {
+	if r.statsPort > 0 || r.dupShim != nil || r.muxShim != nil {
 		r.wg.Add(1)
 		go r.scrapeStatsLoop()
 	}
@@ -215,14 +256,28 @@ func StartProcessRunnerWithOptions(parent context.Context, dataDir, enginesDir s
 	return r, nil
 }
 
-func (r *ProcessRunner) Stop() {
-	r.cancel()
-	if r.ppShim != nil {
+func (r *ProcessRunner) stopShims() {
+	seen := make(map[*ProxyProtoShim]bool)
+	for _, shim := range r.ppShims {
+		if shim != nil && !seen[shim] {
+			seen[shim] = true
+			shim.Stop()
+		}
+	}
+	if r.ppShim != nil && !seen[r.ppShim] {
 		r.ppShim.Stop()
 	}
 	if r.dupShim != nil {
 		r.dupShim.Stop()
 	}
+	if r.muxShim != nil {
+		r.muxShim.Stop()
+	}
+}
+
+func (r *ProcessRunner) Stop() {
+	r.cancel()
+	r.stopShims()
 	done := make(chan struct{})
 	go func() {
 		r.wg.Wait()
@@ -472,6 +527,18 @@ func (r *ProcessRunner) scrapeOnce() {
 	if !r.IsRunning() || r.sink == nil {
 		return
 	}
+	if r.muxShim != nil {
+		rx, tx, sessions := r.muxShim.Stats()
+		r.lastRxBytes.Store(rx)
+		r.lastTxBytes.Store(tx)
+		r.lastConns.Store(int64(sessions))
+		r.sink.SetRxTx(rx, tx)
+		r.sink.SetActiveConns(int64(sessions))
+		if rx > 0 || tx > 0 {
+			r.sink.SetError("")
+		}
+		return
+	}
 	if r.dupShim != nil {
 		rx, tx, sessions := r.dupShim.Stats()
 		r.lastRxBytes.Store(rx)
@@ -632,11 +699,25 @@ func (r *ProcessRunner) Probe(ctx context.Context, count int, timeout time.Durat
 			}
 			return 1.0, 0, 0, nil
 		}
-		if r.cfg.Role == "iran" && udpPortBound(r.cfg.ListenPort) {
-			if r.sink != nil {
-				r.sink.SetError("")
+		if r.cfg.Role == "iran" {
+			bound := 0
+			forwards := r.cfg.EffectiveForwards()
+			for _, fwd := range forwards {
+				if udpPortBound(fwd.ListenPort) {
+					bound++
+				} else if sink, ok := r.sink.(LinkErrorSink); ok && len(forwards) > 1 {
+					sink.SetLinkError(fwd.InboundID, fmt.Sprintf("UDP forward port %d is not bound on Iran yet", fwd.ListenPort))
+				}
 			}
-			return 1.0, 0, 0, nil
+			if bound == len(forwards) {
+				if r.sink != nil {
+					r.sink.SetError("")
+				}
+				return 1.0, 0, 0, nil
+			}
+			if bound > 0 {
+				return 1.0, 0, float64(len(forwards)-bound) / float64(len(forwards)) * 100.0, nil
+			}
 		}
 		msg := fmt.Sprintf("%s UDP forward port %d is not bound on Iran yet (waiting for kharej carrier/bind)", r.cfg.Engine, r.cfg.ListenPort)
 		if r.sink != nil {
@@ -648,19 +729,32 @@ func (r *ProcessRunner) Probe(ctx context.Context, count int, timeout time.Durat
 	if r.cfg.ListenPort <= 0 {
 		return 0, 0, 100, fmt.Errorf("%s tunnel has no listen_port to probe", r.cfg.Engine)
 	}
+	forwards := r.cfg.EffectiveForwards()
 	target := fmt.Sprintf("127.0.0.1:%d", r.cfg.ListenPort)
 	samples := make([]float64, 0, count)
+	attempts := 0
 	for i := 0; i < count; i++ {
-		if ctx.Err() != nil {
-			break
+		for _, fwd := range forwards {
+			if ctx.Err() != nil {
+				break
+			}
+			attempts++
+			start := time.Now()
+			d := &net.Dialer{Timeout: timeout}
+			c, dErr := d.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", fwd.ListenPort))
+			if dErr == nil {
+				_ = c.Close()
+				samples = append(samples, float64(time.Since(start).Microseconds())/1000.0)
+				if sink, ok := r.sink.(LinkErrorSink); ok && len(forwards) > 1 {
+					sink.SetLinkError(fwd.InboundID, "")
+				}
+			} else if sink, ok := r.sink.(LinkErrorSink); ok && len(forwards) > 1 && r.cfg.Role == "iran" {
+				sink.SetLinkError(fwd.InboundID, fmt.Sprintf("TCP forward port %d unreachable: %v", fwd.ListenPort, dErr))
+			}
 		}
-		start := time.Now()
-		d := &net.Dialer{Timeout: timeout}
-		c, dErr := d.DialContext(ctx, "tcp", target)
-		if dErr == nil {
-			_ = c.Close()
-			samples = append(samples, float64(time.Since(start).Microseconds())/1000.0)
-		}
+	}
+	if attempts > count {
+		count = attempts
 	}
 	if len(samples) == 0 {
 		if r.lastRxBytes.Load() > 0 || r.lastTxBytes.Load() > 0 || r.lastConns.Load() > 0 {

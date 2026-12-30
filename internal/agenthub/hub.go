@@ -339,6 +339,24 @@ func (h *Hub) EnrichNodesWithUpdateState(nodes []models.Node) {
 	}
 }
 
+func resolveSyncTargetHost(settingsJSON, fallback string) string {
+	if strings.TrimSpace(settingsJSON) != "" {
+		var obj struct {
+			ListenIP string `json:"listen_ip"`
+		}
+		if err := json.Unmarshal([]byte(settingsJSON), &obj); err == nil {
+			ip := strings.TrimSpace(obj.ListenIP)
+			if ip != "" && ip != "0.0.0.0" && ip != "::" {
+				return ip
+			}
+		}
+	}
+	if strings.TrimSpace(fallback) != "" {
+		return fallback
+	}
+	return "127.0.0.1"
+}
+
 func (h *Hub) PushSyncStateAll(ctx context.Context) {
 	h.mu.RLock()
 	ids := make([]int64, 0, len(h.conns))
@@ -1225,10 +1243,31 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 			}
 		}
 		targetAcceptProxy := t.SendProxyProtocol
-		if t.InboundID != nil && *t.InboundID > 0 {
-			if linkedInb, iErr := h.store.GetInboundByID(ctx, *t.InboundID); iErr == nil && linkedInb != nil {
-				targetAcceptProxy = linkedInb.AcceptProxyProtocol
+		forwards := make([]SyncTunnelForward, 0, len(t.Inbounds))
+		for _, link := range t.Inbounds {
+			fwd := SyncTunnelForward{
+				InboundID:       link.InboundID,
+				InboundTag:      link.InboundTag,
+				InboundProtocol: link.InboundProtocol,
+				Domain:          link.Domain,
+				ListenPort:      link.ListenPort,
+				TargetHost:      t.Config.TargetHost,
+				TargetPort:      link.TargetPort,
 			}
+			if linkedInb, iErr := h.store.GetInboundByID(ctx, link.InboundID); iErr == nil && linkedInb != nil {
+				fwd.AcceptProxyProtocol = linkedInb.AcceptProxyProtocol
+				fwd.TargetHost = resolveSyncTargetHost(linkedInb.SettingsJSON, t.Config.TargetHost)
+				if fwd.InboundTag == "" {
+					fwd.InboundTag = linkedInb.Tag
+				}
+				if fwd.InboundProtocol == "" {
+					fwd.InboundProtocol = linkedInb.Protocol
+				}
+			}
+			forwards = append(forwards, fwd)
+		}
+		if len(forwards) > 0 {
+			targetAcceptProxy = forwards[0].AcceptProxyProtocol
 		}
 		ppVer := t.ProxyProtocolVersion
 		if ppVer != 1 && ppVer != 2 {
@@ -1285,6 +1324,7 @@ func (h *Hub) BuildSyncTunnels(ctx context.Context, nodeID int64) (*SyncTunnelsP
 			TargetAcceptProxyProtocol: targetAcceptProxy,
 			GamingStability:           t.Config.GamingStability,
 			GamingDupFactor:           t.Config.GamingDupFactor,
+			Forwards:                  forwards,
 			Enabled:                   t.Enabled,
 		})
 	}
@@ -1739,6 +1779,27 @@ func (h *Hub) applyTunnelTelemetry(ctx context.Context, nodeID int64, item Tunne
 	}
 	if role == "foreign" && prev.ForeignNodeID != nodeID {
 		return
+	}
+	if len(item.Links) > 1 {
+		upLinks := 0
+		downLinks := 0
+		linkErrs := make([]string, 0)
+		for _, link := range item.Links {
+			if link.Status == "down" {
+				downLinks++
+				if link.LastError != "" {
+					linkErrs = append(linkErrs, fmt.Sprintf("inbound %d :%d: %s", link.InboundID, link.ListenPort, link.LastError))
+				}
+			} else {
+				upLinks++
+			}
+		}
+		if downLinks > 0 && upLinks > 0 && item.Status == "up" {
+			item.Status = "degraded"
+		}
+		if len(linkErrs) > 0 && item.LastError == "" {
+			item.LastError = strings.Join(linkErrs, "; ")
+		}
 	}
 	_ = h.store.UpdateTunnelRoleTelemetry(ctx, item.TunnelID, role, item.Status, item.LatencyMs, item.PacketLoss, item.RxBytes, item.TxBytes, item.ActiveConns, item.LastError)
 	if role != "iran" || prevErr != nil || h.events == nil || prev.Status == item.Status {
@@ -2222,12 +2283,14 @@ func (h *Hub) ProcessHeartbeat(ctx context.Context, nodeID int64, hb HeartbeatPa
 			deltaApplied, autoDisabled, reason, clientName, err = h.store.ApplyClientInboundDeltaTelemetry(
 				ctx, stat.ClientID, stat.InboundID, stat.RxBytes, stat.TxBytes, effectiveOnline, mergedIPs, hs,
 			)
-			if stat.InboundID > 0 {
-				if stat.RxBytes > 0 {
-					peerInboundRxDelta[stat.InboundID] += stat.RxBytes
-				}
-				if stat.TxBytes > 0 {
-					peerInboundTxDelta[stat.InboundID] += stat.TxBytes
+			if stat.InboundID > 0 && deltaApplied > 0 {
+				totalRaw := stat.RxBytes + stat.TxBytes
+				if totalRaw > 0 {
+					rxShare := int64(float64(deltaApplied) * (float64(stat.RxBytes) / float64(totalRaw)))
+					peerInboundRxDelta[stat.InboundID] += rxShare
+					peerInboundTxDelta[stat.InboundID] += deltaApplied - rxShare
+				} else {
+					peerInboundRxDelta[stat.InboundID] += deltaApplied
 				}
 			}
 		} else {

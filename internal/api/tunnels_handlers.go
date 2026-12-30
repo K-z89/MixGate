@@ -20,54 +20,62 @@ import (
 	"mixgate/internal/tunnelengine/external"
 )
 
+type tunnelInboundPayload struct {
+	InboundID  flexInt64 `json:"inbound_id"`
+	Domain     string    `json:"domain"`
+	ListenPort int       `json:"listen_port"`
+	TargetPort int       `json:"target_port"`
+}
+
 type tunnelPayload struct {
-	Name                     string     `json:"name"`
-	IranNodeID               flexInt64  `json:"iran_node_id"`
-	ForeignNodeID            flexInt64  `json:"foreign_node_id"`
-	InboundID                *flexInt64 `json:"inbound_id"`
-	Engine                   string     `json:"engine"`
-	Mode                     string     `json:"mode"`
-	Protocol                 string     `json:"protocol"`
-	CarryTCP                 *bool      `json:"carry_tcp"`
-	CarryUDP                 *bool      `json:"carry_udp"`
-	Preset                   string     `json:"preset"`
-	ListenPort               int        `json:"listen_port"`
-	TargetHost               string     `json:"target_host"`
-	TargetPort               int        `json:"target_port"`
-	TransportPort            int        `json:"transport_port"`
-	MTU                      int        `json:"mtu"`
-	KeepaliveSec             int        `json:"keepalive_sec"`
-	HeartbeatSec             int        `json:"heartbeat_sec"`
-	MuxConns                 int        `json:"mux_conns"`
-	ConnectionPool           int        `json:"connection_pool"`
-	ChannelSize              int        `json:"channel_size"`
-	NoDelay                  *bool      `json:"nodelay"`
-	ObfsTLS                  *bool      `json:"obfs_tls"`
-	WSPath                   string     `json:"ws_path"`
-	TrafficLimitBytes        *int64     `json:"traffic_limit_bytes"`
-	FallbackMode             string     `json:"fallback_mode"`
-	NoisePrivateKey          string     `json:"noise_private_key"`
-	NoisePublicKey           string     `json:"noise_public_key"`
-	TLSCertPath              string     `json:"tls_cert_path"`
-	TLSKeyPath               string     `json:"tls_key_path"`
-	SNI                      string     `json:"sni"`
-	AggressivePool           *bool      `json:"aggressive_pool"`
-	MuxVersion               int        `json:"mux_version"`
-	MuxFrameSize             int        `json:"mux_framesize"`
-	MuxReceiveBuffer         int        `json:"mux_recievebuffer"`
-	MuxStreamBuffer          int        `json:"mux_streambuffer"`
-	MSS                      int        `json:"mss"`
-	SoRcvBuf                 int        `json:"so_rcvbuf"`
-	SoSndBuf                 int        `json:"so_sndbuf"`
-	DialTimeout              int        `json:"dial_timeout"`
-	RetryInterval            int        `json:"retry_interval"`
-	GamingStability          *bool      `json:"gaming_stability"`
-	GamingDupFactor          int        `json:"gaming_dup_factor"`
-	SendProxyProtocol        *bool      `json:"send_proxy_protocol"`
-	ProxyProtocolVersion     int        `json:"proxy_protocol_version"`
-	SyncInboundProxyProtocol bool       `json:"sync_inbound_proxy_protocol"`
-	Enabled                  *bool      `json:"enabled"`
-	AutoCreateHost           bool       `json:"auto_create_host"`
+	Name                     string                  `json:"name"`
+	IranNodeID               flexInt64               `json:"iran_node_id"`
+	ForeignNodeID            flexInt64               `json:"foreign_node_id"`
+	InboundID                *flexInt64              `json:"inbound_id"`
+	Inbounds                 *[]tunnelInboundPayload `json:"inbounds"`
+	Engine                   string                  `json:"engine"`
+	Mode                     string                  `json:"mode"`
+	Protocol                 string                  `json:"protocol"`
+	CarryTCP                 *bool                   `json:"carry_tcp"`
+	CarryUDP                 *bool                   `json:"carry_udp"`
+	Preset                   string                  `json:"preset"`
+	ListenPort               int                     `json:"listen_port"`
+	TargetHost               string                  `json:"target_host"`
+	TargetPort               int                     `json:"target_port"`
+	TransportPort            int                     `json:"transport_port"`
+	MTU                      int                     `json:"mtu"`
+	KeepaliveSec             int                     `json:"keepalive_sec"`
+	HeartbeatSec             int                     `json:"heartbeat_sec"`
+	MuxConns                 int                     `json:"mux_conns"`
+	ConnectionPool           int                     `json:"connection_pool"`
+	ChannelSize              int                     `json:"channel_size"`
+	NoDelay                  *bool                   `json:"nodelay"`
+	ObfsTLS                  *bool                   `json:"obfs_tls"`
+	WSPath                   string                  `json:"ws_path"`
+	TrafficLimitBytes        *int64                  `json:"traffic_limit_bytes"`
+	FallbackMode             string                  `json:"fallback_mode"`
+	NoisePrivateKey          string                  `json:"noise_private_key"`
+	NoisePublicKey           string                  `json:"noise_public_key"`
+	TLSCertPath              string                  `json:"tls_cert_path"`
+	TLSKeyPath               string                  `json:"tls_key_path"`
+	SNI                      string                  `json:"sni"`
+	AggressivePool           *bool                   `json:"aggressive_pool"`
+	MuxVersion               int                     `json:"mux_version"`
+	MuxFrameSize             int                     `json:"mux_framesize"`
+	MuxReceiveBuffer         int                     `json:"mux_recievebuffer"`
+	MuxStreamBuffer          int                     `json:"mux_streambuffer"`
+	MSS                      int                     `json:"mss"`
+	SoRcvBuf                 int                     `json:"so_rcvbuf"`
+	SoSndBuf                 int                     `json:"so_sndbuf"`
+	DialTimeout              int                     `json:"dial_timeout"`
+	RetryInterval            int                     `json:"retry_interval"`
+	GamingStability          *bool                   `json:"gaming_stability"`
+	GamingDupFactor          int                     `json:"gaming_dup_factor"`
+	SendProxyProtocol        *bool                   `json:"send_proxy_protocol"`
+	ProxyProtocolVersion     int                     `json:"proxy_protocol_version"`
+	SyncInboundProxyProtocol bool                    `json:"sync_inbound_proxy_protocol"`
+	Enabled                  *bool                   `json:"enabled"`
+	AutoCreateHost           bool                    `json:"auto_create_host"`
 }
 
 func (s *Server) handleListTunnels(w http.ResponseWriter, r *http.Request) {
@@ -102,6 +110,40 @@ func (s *Server) handleListTunnels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"tunnels": tunnels})
 }
 
+func canAccessTunnelLinks(admin *models.Admin, tun *models.Tunnel) bool {
+	if tun == nil {
+		return false
+	}
+	for _, link := range tun.Inbounds {
+		if !canAccessInboundID(admin, link.InboundID, tun.ForeignNodeID) {
+			return false
+		}
+	}
+	return true
+}
+
+func validTunnelDomain(raw string) bool {
+	d := strings.TrimSpace(strings.ToLower(raw))
+	if d == "" {
+		return true
+	}
+	d = strings.TrimPrefix(d, "*.")
+	if len(d) > 253 || !strings.Contains(d, ".") || strings.HasPrefix(d, ".") || strings.HasSuffix(d, ".") {
+		return false
+	}
+	for _, label := range strings.Split(d, ".") {
+		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func normalizeLoadedTunnelConfig(t *models.Tunnel) {
 	if strings.TrimSpace(t.Engine) == "" {
 		t.Engine = "native"
@@ -128,6 +170,77 @@ func normalizeLoadedTunnelConfig(t *models.Tunnel) {
 	}
 }
 
+func tunnelLinkHostAddress(link models.TunnelInboundLink, iranNode *models.Node) string {
+	if strings.TrimSpace(link.Domain) != "" {
+		return strings.TrimSpace(link.Domain)
+	}
+	return iranNode.Host
+}
+
+func (s *Server) ensureTunnelLinkHosts(ctx context.Context, tun *models.Tunnel, iranNode *models.Node) *models.InboundHost {
+	var firstHost *models.InboundHost
+	for i, link := range tun.Inbounds {
+		address := tunnelLinkHostAddress(link, iranNode)
+		remark := fmt.Sprintf("%s (%s Tunnel)", link.InboundTag, iranNode.Name)
+		if i == 0 && tun.Config.AutoHostID != "" {
+			if host, hErr := s.store.GetInboundHostByID(ctx, tun.Config.AutoHostID); hErr == nil && host != nil {
+				host.InboundID = link.InboundID
+				host.Remark = remark
+				host.Address = address
+				host.Port = link.ListenPort
+				host.Enabled = tun.Enabled
+				_ = s.store.UpdateInboundHost(ctx, host)
+				firstHost = host
+				continue
+			}
+		}
+		existingHosts, _ := s.store.ListInboundHosts(ctx, link.InboundID)
+		found := false
+		for _, h := range existingHosts {
+			if h.Port == link.ListenPort && h.Address == address && h.Remark == remark {
+				found = true
+				if i == 0 {
+					hCopy := h
+					firstHost = &hCopy
+					tun.Config.AutoHostID = h.ID
+				}
+				break
+			}
+		}
+		if found {
+			continue
+		}
+		host, hErr := s.store.CreateInboundHost(ctx, &models.InboundHost{
+			InboundID: link.InboundID,
+			Remark:    remark,
+			Address:   address,
+			Port:      link.ListenPort,
+			Security:  "same",
+			Enabled:   tun.Enabled,
+		})
+		if hErr == nil && host != nil && i == 0 {
+			firstHost = host
+			tun.Config.AutoHostID = host.ID
+		}
+	}
+	return firstHost
+}
+
+func (s *Server) syncTunnelLinksProxyProtocol(ctx context.Context, tun *models.Tunnel) {
+	for _, link := range tun.Inbounds {
+		inb, err := s.store.GetInboundByID(ctx, link.InboundID)
+		if err != nil || inb == nil || inb.Engine != "xray" {
+			continue
+		}
+		if inb.AcceptProxyProtocol != tun.SendProxyProtocol {
+			inb.AcceptProxyProtocol = tun.SendProxyProtocol
+			if uErr := s.store.UpdateInbound(ctx, inb); uErr == nil && s.hub != nil {
+				_ = s.hub.PushSyncState(ctx, inb.NodeID)
+			}
+		}
+	}
+}
+
 func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 	admin, ok := middleware.AuthAdminFromContext(r.Context())
 	if !ok {
@@ -145,7 +258,7 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, statusCode, errMsg)
 		return
 	}
-	if !canAccessTunnel(admin, tun) || (inb != nil && !canAccessInbound(admin, inb)) {
+	if !canAccessTunnel(admin, tun) || !canAccessTunnelLinks(admin, tun) || (inb != nil && !canAccessInbound(admin, inb)) {
 		writeError(w, http.StatusForbidden, "tunnel nodes or inbound are outside your allowed scope")
 		return
 	}
@@ -158,19 +271,8 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 	tun.PSK = psk
 
 	var createdHost *models.InboundHost
-	if req.AutoCreateHost && inb != nil {
-		host, hErr := s.store.CreateInboundHost(r.Context(), &models.InboundHost{
-			InboundID: inb.ID,
-			Remark:    fmt.Sprintf("%s (%s Tunnel)", inb.Tag, iranNode.Name),
-			Address:   iranNode.Host,
-			Port:      tun.ListenPort,
-			Security:  "same",
-			Enabled:   tun.Enabled,
-		})
-		if hErr == nil && host != nil {
-			createdHost = host
-			tun.Config.AutoHostID = host.ID
-		}
+	if req.AutoCreateHost && len(tun.Inbounds) > 0 {
+		createdHost = s.ensureTunnelLinkHosts(r.Context(), tun, iranNode)
 	}
 
 	saved, err := s.store.CreateTunnel(r.Context(), tun)
@@ -186,13 +288,8 @@ func (s *Server) handleCreateTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.SyncInboundProxyProtocol && inb != nil && inb.Engine == "xray" {
-		if inb.AcceptProxyProtocol != saved.SendProxyProtocol {
-			inb.AcceptProxyProtocol = saved.SendProxyProtocol
-			if uErr := s.store.UpdateInbound(r.Context(), inb); uErr == nil && s.hub != nil {
-				_ = s.hub.PushSyncState(r.Context(), inb.NodeID)
-			}
-		}
+	if req.SyncInboundProxyProtocol {
+		s.syncTunnelLinksProxyProtocol(r.Context(), saved)
 	}
 
 	syncResult := s.pushTunnelSync(r.Context(), saved.IranNodeID, saved.ForeignNodeID)
@@ -241,7 +338,7 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, statusCode, errMsg)
 		return
 	}
-	if !canAccessTunnel(admin, tun) || (inb != nil && !canAccessInbound(admin, inb)) {
+	if !canAccessTunnel(admin, tun) || !canAccessTunnelLinks(admin, tun) || (inb != nil && !canAccessInbound(admin, inb)) {
 		writeError(w, http.StatusForbidden, "tunnel nodes or inbound are outside your allowed scope")
 		return
 	}
@@ -250,35 +347,8 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 	tun.PSK = ""
 	tun.Config.AutoHostID = existing.Config.AutoHostID
 
-	if req.AutoCreateHost && inb != nil {
-		if existing.Config.AutoHostID != "" {
-			if host, hErr := s.store.GetInboundHostByID(r.Context(), existing.Config.AutoHostID); hErr == nil {
-				host.InboundID = inb.ID
-				host.Remark = fmt.Sprintf("%s (%s Tunnel)", inb.Tag, iranNode.Name)
-				host.Address = iranNode.Host
-				host.Port = tun.ListenPort
-				host.Enabled = tun.Enabled
-				_ = s.store.UpdateInboundHost(r.Context(), host)
-			} else if newHost, cErr := s.store.CreateInboundHost(r.Context(), &models.InboundHost{
-				InboundID: inb.ID,
-				Remark:    fmt.Sprintf("%s (%s Tunnel)", inb.Tag, iranNode.Name),
-				Address:   iranNode.Host,
-				Port:      tun.ListenPort,
-				Security:  "same",
-				Enabled:   tun.Enabled,
-			}); cErr == nil && newHost != nil {
-				tun.Config.AutoHostID = newHost.ID
-			}
-		} else if newHost, cErr := s.store.CreateInboundHost(r.Context(), &models.InboundHost{
-			InboundID: inb.ID,
-			Remark:    fmt.Sprintf("%s (%s Tunnel)", inb.Tag, iranNode.Name),
-			Address:   iranNode.Host,
-			Port:      tun.ListenPort,
-			Security:  "same",
-			Enabled:   tun.Enabled,
-		}); cErr == nil && newHost != nil {
-			tun.Config.AutoHostID = newHost.ID
-		}
+	if req.AutoCreateHost && len(tun.Inbounds) > 0 {
+		s.ensureTunnelLinkHosts(r.Context(), tun, iranNode)
 	}
 
 	saved, err := s.store.UpdateTunnel(r.Context(), tun)
@@ -291,13 +361,8 @@ func (s *Server) handleUpdateTunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.SyncInboundProxyProtocol && inb != nil && inb.Engine == "xray" {
-		if inb.AcceptProxyProtocol != saved.SendProxyProtocol {
-			inb.AcceptProxyProtocol = saved.SendProxyProtocol
-			if uErr := s.store.UpdateInbound(r.Context(), inb); uErr == nil && s.hub != nil {
-				_ = s.hub.PushSyncState(r.Context(), inb.NodeID)
-			}
-		}
+	if req.SyncInboundProxyProtocol {
+		s.syncTunnelLinksProxyProtocol(r.Context(), saved)
 	}
 
 	syncResult := s.pushTunnelSync(r.Context(), saved.IranNodeID, saved.ForeignNodeID)
@@ -710,25 +775,79 @@ func (s *Server) validateAndBuildTunnel(
 		return nil, nil, nil, http.StatusBadRequest, fmt.Sprintf("mode %q is not valid for engine %q", rawMode, engine)
 	}
 
-	var inboundID *int64
-	var linkedInbound *models.Inbound
-	if req.InboundID != nil {
+	type linkReq struct {
+		inboundID  int64
+		domain     string
+		listenPort int
+		targetPort int
+	}
+	linkReqs := make([]linkReq, 0)
+	if req.Inbounds != nil {
+		for _, item := range *req.Inbounds {
+			linkReqs = append(linkReqs, linkReq{inboundID: int64(item.InboundID), domain: strings.TrimSpace(strings.ToLower(item.Domain)), listenPort: item.ListenPort, targetPort: item.TargetPort})
+		}
+	} else if req.InboundID != nil {
 		if int64(*req.InboundID) > 0 {
-			v := int64(*req.InboundID)
-			inboundID = &v
+			linkReqs = append(linkReqs, linkReq{inboundID: int64(*req.InboundID), listenPort: req.ListenPort, targetPort: req.TargetPort})
 		}
 	} else if existing != nil {
-		inboundID = existing.InboundID
+		for _, link := range existing.Inbounds {
+			linkReqs = append(linkReqs, linkReq{inboundID: link.InboundID, domain: link.Domain, listenPort: link.ListenPort, targetPort: link.TargetPort})
+		}
+		if len(linkReqs) == 0 && existing.InboundID != nil && *existing.InboundID > 0 {
+			linkReqs = append(linkReqs, linkReq{inboundID: *existing.InboundID, listenPort: existing.ListenPort, targetPort: existing.TargetPort})
+		}
+		if len(linkReqs) > 0 {
+			if req.ListenPort > 0 {
+				linkReqs[0].listenPort = req.ListenPort
+			}
+			if req.TargetPort > 0 {
+				linkReqs[0].targetPort = req.TargetPort
+			}
+		}
 	}
-	if inboundID != nil {
-		inb, iErr := s.store.GetInboundByID(ctx, *inboundID)
+	if req.Inbounds != nil && req.InboundID != nil && int64(*req.InboundID) > 0 {
+		found := false
+		for _, lr := range linkReqs {
+			if lr.inboundID == int64(*req.InboundID) {
+				found = true
+			}
+		}
+		if !found {
+			linkReqs = append([]linkReq{{inboundID: int64(*req.InboundID), listenPort: req.ListenPort, targetPort: req.TargetPort}}, linkReqs...)
+		}
+	}
+	linkedInbounds := make([]*models.Inbound, 0, len(linkReqs))
+	seenInbound := make(map[int64]bool, len(linkReqs))
+	for _, lr := range linkReqs {
+		if lr.inboundID <= 0 {
+			return nil, nil, nil, http.StatusBadRequest, "inbounds[].inbound_id must be positive"
+		}
+		if seenInbound[lr.inboundID] {
+			return nil, nil, nil, http.StatusBadRequest, "inbounds must not contain duplicate inbound_id values"
+		}
+		seenInbound[lr.inboundID] = true
+		if !validTunnelDomain(lr.domain) {
+			return nil, nil, nil, http.StatusBadRequest, "inbounds[].domain must be a valid hostname"
+		}
+		if lr.listenPort < 0 || lr.listenPort > 65535 || lr.targetPort < 0 || lr.targetPort > 65535 {
+			return nil, nil, nil, http.StatusBadRequest, "inbounds[].listen_port and target_port must be between 1 and 65535"
+		}
+		inb, iErr := s.store.GetInboundByID(ctx, lr.inboundID)
 		if iErr != nil {
 			return nil, nil, nil, http.StatusNotFound, "linked inbound not found"
 		}
 		if inb.NodeID != foreignNodeID {
 			return nil, nil, nil, http.StatusBadRequest, "linked inbound must belong to the selected foreign node"
 		}
-		linkedInbound = inb
+		linkedInbounds = append(linkedInbounds, inb)
+	}
+	var inboundID *int64
+	var linkedInbound *models.Inbound
+	if len(linkedInbounds) > 0 {
+		linkedInbound = linkedInbounds[0]
+		v := linkedInbound.ID
+		inboundID = &v
 	}
 
 	carryTCP := true
@@ -737,8 +856,16 @@ func (s *Server) validateAndBuildTunnel(
 		normalizeLoadedTunnelConfig(existing)
 		carryTCP = existing.Config.CarryTCP
 		carryUDP = existing.Config.CarryUDP
-	} else if linkedInbound != nil {
-		carryUDP = isUDPInboundProto(linkedInbound.Protocol)
+	} else if len(linkedInbounds) > 0 {
+		carryTCP = false
+		carryUDP = false
+		for _, inb := range linkedInbounds {
+			if isUDPInboundProto(inb.Protocol) {
+				carryUDP = true
+			} else {
+				carryTCP = true
+			}
+		}
 	}
 
 	rawProto := strings.TrimSpace(strings.ToLower(req.Protocol))
@@ -767,8 +894,10 @@ func (s *Server) validateAndBuildTunnel(
 		if req.CarryTCP != nil && *req.CarryTCP {
 			return nil, nil, nil, http.StatusBadRequest, "udp2raw FakeTCP carries UDP only (WireGuard/AmneziaWG/Hysteria2); carry_tcp must be false"
 		}
-		if linkedInbound != nil && !isUDPInboundProto(linkedInbound.Protocol) {
-			return nil, nil, nil, http.StatusBadRequest, "udp2raw FakeTCP carries UDP only; link a WireGuard, AmneziaWG, or Hysteria2 inbound or choose another engine"
+		for _, inb := range linkedInbounds {
+			if !isUDPInboundProto(inb.Protocol) {
+				return nil, nil, nil, http.StatusBadRequest, "udp2raw FakeTCP carries UDP only; link a WireGuard, AmneziaWG, or Hysteria2 inbound or choose another engine"
+			}
 		}
 		carryTCP = false
 		carryUDP = true
@@ -813,35 +942,103 @@ func (s *Server) validateAndBuildTunnel(
 		protocol = "udp"
 	}
 
-	listenPort := req.ListenPort
-	if listenPort == 0 && existing != nil {
-		listenPort = existing.ListenPort
-	}
-	if listenPort < 1 || listenPort > 65535 {
-		return nil, nil, nil, http.StatusBadRequest, "listen_port must be between 1 and 65535"
-	}
-
-	targetPort := req.TargetPort
-	if targetPort == 0 {
-		if linkedInbound != nil {
-			targetPort = linkedInbound.ListenPort
-		} else if existing != nil {
-			targetPort = existing.TargetPort
-		}
-	}
-	if targetPort < 1 || targetPort > 65535 {
-		return nil, nil, nil, http.StatusBadRequest, "target_port must be between 1 and 65535"
-	}
-
 	excludeID := int64(0)
 	if existing != nil {
 		excludeID = existing.ID
 	}
-
-	if conflict, cErr := s.store.HasTunnelPortConflict(ctx, iranNodeID, listenPort, excludeID); cErr != nil {
+	usedIranPorts, usedErr := s.store.UsedPortsOnNode(ctx, iranNodeID)
+	if usedErr != nil {
 		return nil, nil, nil, http.StatusInternalServerError, "failed to check iran port conflict"
-	} else if conflict {
-		return nil, nil, nil, http.StatusConflict, fmt.Sprintf("listen_port %d is already in use on Iran relay server", listenPort)
+	}
+	if existing != nil {
+		for _, link := range existing.Inbounds {
+			delete(usedIranPorts, link.ListenPort)
+		}
+		delete(usedIranPorts, existing.ListenPort)
+		delete(usedIranPorts, existing.TransportPort)
+	}
+	reservedPorts := make(map[int]bool)
+	if req.TransportPort > 0 {
+		reservedPorts[req.TransportPort] = true
+	}
+	links := make([]models.TunnelInboundLink, 0, len(linkReqs))
+	seenListen := make(map[int]bool, len(linkReqs))
+	for i, lr := range linkReqs {
+		listenPort := lr.listenPort
+		if listenPort == 0 && i == 0 {
+			listenPort = req.ListenPort
+		}
+		if listenPort == 0 && existing != nil && i == 0 {
+			listenPort = existing.ListenPort
+		}
+		if listenPort == 0 {
+			p, pErr := s.allocateFreeIranPort(ctx, iranNodeID, foreignNodeID, usedIranPorts, reservedPorts)
+			if pErr != nil {
+				return nil, nil, nil, http.StatusInternalServerError, "failed to allocate listen_port for linked inbound"
+			}
+			listenPort = p
+		}
+		if listenPort < 1 || listenPort > 65535 {
+			return nil, nil, nil, http.StatusBadRequest, "listen_port must be between 1 and 65535"
+		}
+		if seenListen[listenPort] {
+			return nil, nil, nil, http.StatusConflict, fmt.Sprintf("listen_port %d is used by more than one linked inbound in this tunnel", listenPort)
+		}
+		seenListen[listenPort] = true
+		reservedPorts[listenPort] = true
+		targetPort := lr.targetPort
+		if targetPort == 0 {
+			targetPort = linkedInbounds[i].ListenPort
+		}
+		if targetPort < 1 || targetPort > 65535 {
+			return nil, nil, nil, http.StatusBadRequest, "target_port must be between 1 and 65535"
+		}
+		if conflict, cErr := s.store.HasTunnelPortConflict(ctx, iranNodeID, listenPort, excludeID); cErr != nil {
+			return nil, nil, nil, http.StatusInternalServerError, "failed to check iran port conflict"
+		} else if conflict {
+			return nil, nil, nil, http.StatusConflict, fmt.Sprintf("listen_port %d is already in use on Iran relay server", listenPort)
+		}
+		links = append(links, models.TunnelInboundLink{
+			InboundID:       lr.inboundID,
+			InboundTag:      linkedInbounds[i].Tag,
+			InboundProtocol: linkedInbounds[i].Protocol,
+			Domain:          lr.domain,
+			ListenPort:      listenPort,
+			TargetPort:      targetPort,
+		})
+	}
+	listenPort := req.ListenPort
+	if len(links) > 0 {
+		listenPort = links[0].ListenPort
+	} else if listenPort == 0 && existing != nil {
+		listenPort = existing.ListenPort
+	}
+	if listenPort == 0 {
+		p, pErr := s.allocateFreeIranPort(ctx, iranNodeID, foreignNodeID, usedIranPorts, reservedPorts)
+		if pErr != nil {
+			return nil, nil, nil, http.StatusInternalServerError, "failed to allocate listen_port"
+		}
+		listenPort = p
+		reservedPorts[listenPort] = true
+	}
+	if listenPort < 1 || listenPort > 65535 {
+		return nil, nil, nil, http.StatusBadRequest, "listen_port must be between 1 and 65535"
+	}
+	targetPort := req.TargetPort
+	if len(links) > 0 {
+		targetPort = links[0].TargetPort
+	} else if targetPort == 0 && existing != nil {
+		targetPort = existing.TargetPort
+	}
+	if targetPort < 1 || targetPort > 65535 {
+		return nil, nil, nil, http.StatusBadRequest, "target_port must be between 1 and 65535"
+	}
+	if len(links) == 0 {
+		if conflict, cErr := s.store.HasTunnelPortConflict(ctx, iranNodeID, listenPort, excludeID); cErr != nil {
+			return nil, nil, nil, http.StatusInternalServerError, "failed to check iran port conflict"
+		} else if conflict {
+			return nil, nil, nil, http.StatusConflict, fmt.Sprintf("listen_port %d is already in use on Iran relay server", listenPort)
+		}
 	}
 
 	transportPort := req.TransportPort
@@ -849,7 +1046,7 @@ func (s *Server) validateAndBuildTunnel(
 		transportPort = existing.TransportPort
 	}
 	if transportPort == 0 {
-		p, pErr := s.pickFreeTransportPort(ctx, iranNodeID, foreignNodeID, listenPort)
+		p, pErr := s.allocateFreeIranPort(ctx, iranNodeID, foreignNodeID, usedIranPorts, reservedPorts)
 		if pErr != nil {
 			return nil, nil, nil, http.StatusInternalServerError, "failed to allocate transport_port"
 		}
@@ -861,8 +1058,18 @@ func (s *Server) validateAndBuildTunnel(
 	if transportPort == listenPort {
 		return nil, nil, nil, http.StatusBadRequest, "transport_port must differ from listen_port"
 	}
+	for _, link := range links {
+		if transportPort == link.ListenPort {
+			return nil, nil, nil, http.StatusBadRequest, "transport_port must differ from every linked listen_port"
+		}
+	}
 	if conflict, cErr := s.store.HasTunnelPortConflict(ctx, iranNodeID, transportPort, excludeID); cErr == nil && conflict {
 		return nil, nil, nil, http.StatusConflict, fmt.Sprintf("transport_port %d is already in use on Iran relay server", transportPort)
+	}
+	if existing == nil || transportPort != existing.TransportPort {
+		if conflict, cErr := s.store.HasTunnelPortConflict(ctx, foreignNodeID, transportPort, excludeID); cErr == nil && conflict {
+			return nil, nil, nil, http.StatusConflict, fmt.Sprintf("transport_port %d is already in use on foreign server", transportPort)
+		}
 	}
 
 	preset := normalizeTunnelPreset(req.Preset)
@@ -1068,6 +1275,7 @@ func (s *Server) validateAndBuildTunnel(
 		IranNodeID:           iranNodeID,
 		ForeignNodeID:        foreignNodeID,
 		InboundID:            inboundID,
+		Inbounds:             links,
 		Engine:               engine,
 		Mode:                 mode,
 		Protocol:             protocol,
@@ -1131,6 +1339,32 @@ func defaultMTUForTunnelMode(mode string) int {
 	default:
 		return 1280
 	}
+}
+
+func (s *Server) allocateFreeIranPort(ctx context.Context, iranNodeID, foreignNodeID int64, usedIran, reserved map[int]bool) (int, error) {
+	usedForeign, err := s.store.UsedPortsOnNode(ctx, foreignNodeID)
+	if err != nil {
+		return 0, err
+	}
+	for i := 0; i < 128; i++ {
+		n, err := rand.Int(rand.Reader, big.NewInt(25000))
+		if err != nil {
+			return 0, err
+		}
+		p := int(n.Int64()) + 30000
+		if reserved[p] || usedIran[p] || usedForeign[p] {
+			continue
+		}
+		reserved[p] = true
+		return p, nil
+	}
+	for p := 20000; p <= 65535; p++ {
+		if !reserved[p] && !usedIran[p] && !usedForeign[p] {
+			reserved[p] = true
+			return p, nil
+		}
+	}
+	return 0, errors.New("no free port found")
 }
 
 func (s *Server) pickFreeTransportPort(ctx context.Context, iranNodeID, foreignNodeID int64, excludePort int) (int, error) {

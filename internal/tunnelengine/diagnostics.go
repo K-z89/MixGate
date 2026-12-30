@@ -25,8 +25,10 @@ type PortCheckResult struct {
 func RequiredIranPorts(cfg agenthub.SyncTunnelItem) []string {
 	ports := make([]string, 0, 3)
 	if NormalizeEngine(cfg.Engine) == "udp2raw" {
-		if cfg.ListenPort > 0 {
-			ports = append(ports, fmt.Sprintf("%d/UDP (Iran Forward)", cfg.ListenPort))
+		for _, fwd := range cfg.EffectiveForwards() {
+			if fwd.ListenPort > 0 {
+				ports = append(ports, fmt.Sprintf("%d/UDP (Iran Forward)", fwd.ListenPort))
+			}
 		}
 		if cfg.TransportPort > 0 {
 			ports = append(ports, fmt.Sprintf("%d/TCP (Kharej FakeTCP Transport)", cfg.TransportPort))
@@ -43,13 +45,16 @@ func RequiredIranPorts(cfg agenthub.SyncTunnelItem) []string {
 			ports = append(ports, fmt.Sprintf("%d/TCP (Transport)", cfg.TransportPort))
 		}
 	}
-	if cfg.ListenPort > 0 {
+	for _, fwd := range cfg.EffectiveForwards() {
+		if fwd.ListenPort <= 0 {
+			continue
+		}
 		if carryTCP && carryUDP {
-			ports = append(ports, fmt.Sprintf("%d/TCP+UDP (Forward)", cfg.ListenPort))
+			ports = append(ports, fmt.Sprintf("%d/TCP+UDP (Forward)", fwd.ListenPort))
 		} else if carryUDP {
-			ports = append(ports, fmt.Sprintf("%d/UDP (Forward)", cfg.ListenPort))
+			ports = append(ports, fmt.Sprintf("%d/UDP (Forward)", fwd.ListenPort))
 		} else {
-			ports = append(ports, fmt.Sprintf("%d/TCP (Forward)", cfg.ListenPort))
+			ports = append(ports, fmt.Sprintf("%d/TCP (Forward)", fwd.ListenPort))
 		}
 	}
 	return ports

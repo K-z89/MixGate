@@ -292,6 +292,7 @@ func (h *Handler) handleInbounds(w http.ResponseWriter, r *http.Request, p *prin
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to load inbounds")
 		return
 	}
+	_ = h.deps.Store.PopulateInboundCoefficients(r.Context(), list)
 	onlyEnabled := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("enabled")), "true")
 	out := make([]map[string]any, 0, len(list))
 	for i := range list {
@@ -312,21 +313,24 @@ func (h *Handler) handleInbounds(w http.ResponseWriter, r *http.Request, p *prin
 			clientCount = int64(len(own))
 		}
 		out = append(out, map[string]any{
-			"id":             inb.ID,
-			"tag":            inb.Tag,
-			"remark":         inb.DisplayRemark(),
-			"protocol":       inb.Protocol,
-			"engine":         inb.Engine,
-			"node_id":        inb.NodeID,
-			"node_name":      inb.NodeName,
-			"port":           inb.ListenPort,
-			"listen_port":    inb.ListenPort,
-			"enabled":        inb.Enabled,
-			"total_bytes":    inb.TotalBytes,
-			"used_bytes":     inb.UsedBytes,
-			"expiry_time":    inb.ExpiryTime,
-			"client_count":   clientCount,
-			"active_clients": clientCount,
+			"id":                    inb.ID,
+			"tag":                   inb.Tag,
+			"remark":                inb.DisplayRemark(),
+			"protocol":              inb.Protocol,
+			"engine":                inb.Engine,
+			"node_id":               inb.NodeID,
+			"node_name":             inb.NodeName,
+			"port":                  inb.ListenPort,
+			"listen_port":           inb.ListenPort,
+			"enabled":               inb.Enabled,
+			"total_bytes":           inb.TotalBytes,
+			"used_bytes":            inb.UsedBytes,
+			"expiry_time":           inb.ExpiryTime,
+			"client_count":          clientCount,
+			"active_clients":        clientCount,
+			"traffic_coefficient":   inb.TrafficCoefficient,
+			"effective_coefficient": inb.EffectiveCoefficient,
+			"coefficient_source":    inb.CoefficientSource,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"inbounds": out})

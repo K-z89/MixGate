@@ -23,6 +23,7 @@ var TopologicalTables = []string{
 	"outbounds",
 	"routing_rules",
 	"tunnels",
+	"tunnel_inbounds",
 	"clients",
 	"client_inbounds",
 	"remote_client_bindings",

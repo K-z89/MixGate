@@ -162,15 +162,38 @@ func (r *quicReverseRunner) startIranServer() error {
 		}
 	}()
 
-	if r.carryTCP {
-		if err := r.startIranTCPListener(); err != nil {
-			return err
+	started := 0
+	var startErrs []string
+	for _, fwd := range r.cfg.EffectiveForwards() {
+		linkStarted := false
+		if r.carryTCP {
+			if err := r.startIranTCPListenerFor(fwd); err != nil {
+				r.stats.SetLinkError(fwd.InboundID, err.Error())
+				startErrs = append(startErrs, err.Error())
+			} else {
+				linkStarted = true
+			}
+		}
+		if r.carryUDP {
+			if err := r.startIranUDPListenerFor(fwd); err != nil {
+				r.stats.SetLinkError(fwd.InboundID, err.Error())
+				startErrs = append(startErrs, err.Error())
+			} else {
+				linkStarted = true
+			}
+		}
+		if linkStarted {
+			started++
+			if len(r.cfg.EffectiveForwards()) > 1 {
+				r.stats.SetLinkError(fwd.InboundID, "")
+			}
 		}
 	}
-	if r.carryUDP {
-		if err := r.startIranUDPListener(); err != nil {
-			return err
-		}
+	if started == 0 && len(startErrs) > 0 {
+		return errors.New(startErrs[0])
+	}
+	if len(startErrs) > 0 {
+		r.stats.setError("partial forward failure: " + startErrs[0])
 	}
 	return nil
 }
@@ -233,6 +256,10 @@ func (r *quicReverseRunner) pickConn() *quic.Conn {
 }
 
 func (r *quicReverseRunner) acquireIranStream(ctx context.Context, cmd byte) (net.Conn, error) {
+	return r.acquireIranStreamFor(ctx, cmd, r.cfg.TargetPort)
+}
+
+func (r *quicReverseRunner) acquireIranStreamFor(ctx context.Context, cmd byte, targetPort int) (net.Conn, error) {
 	qc := r.pickConn()
 	if qc == nil {
 		return nil, fmt.Errorf("listening on :%d, waiting for kharej QUIC carrier on UDP :%d", r.cfg.ListenPort, r.cfg.TransportPort)
@@ -244,7 +271,7 @@ func (r *quicReverseRunner) acquireIranStream(ctx context.Context, cmd byte) (ne
 		return nil, err
 	}
 	nc := &quicStreamNetConn{stream: st, local: qc.LocalAddr(), remote: qc.RemoteAddr()}
-	if err := writeAll(nc, []byte{cmd}); err != nil {
+	if err := writeStreamCommand(nc, r.cfg, cmd, targetPort); err != nil {
 		_ = nc.Close()
 		return nil, err
 	}
@@ -252,9 +279,13 @@ func (r *quicReverseRunner) acquireIranStream(ctx context.Context, cmd byte) (ne
 }
 
 func (r *quicReverseRunner) startIranTCPListener() error {
-	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", r.cfg.ListenPort))
+	return r.startIranTCPListenerFor(r.cfg.EffectiveForwards()[0])
+}
+
+func (r *quicReverseRunner) startIranTCPListenerFor(fwd agenthub.SyncTunnelForward) error {
+	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", fwd.ListenPort))
 	if err != nil {
-		return fmt.Errorf("udp_quic tcp listen :%d: %w", r.cfg.ListenPort, err)
+		return fmt.Errorf("udp_quic tcp listen :%d: %w", fwd.ListenPort, err)
 	}
 	r.addCloser(ln)
 
@@ -279,7 +310,7 @@ func (r *quicReverseRunner) startIranTCPListener() error {
 			go func(uc net.Conn) {
 				defer r.wg.Done()
 				defer uc.Close()
-				stream, sErr := r.acquireIranStream(r.ctx, streamTCP)
+				stream, sErr := r.acquireIranStreamFor(r.ctx, streamTCP, fwd.TargetPort)
 				if sErr != nil {
 					r.stats.setError(sErr.Error())
 					return
@@ -299,13 +330,17 @@ func (r *quicReverseRunner) startIranTCPListener() error {
 }
 
 func (r *quicReverseRunner) startIranUDPListener() error {
-	addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", r.cfg.ListenPort))
+	return r.startIranUDPListenerFor(r.cfg.EffectiveForwards()[0])
+}
+
+func (r *quicReverseRunner) startIranUDPListenerFor(fwd agenthub.SyncTunnelForward) error {
+	addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("0.0.0.0:%d", fwd.ListenPort))
 	if err != nil {
 		return err
 	}
 	uConn, err := net.ListenUDP("udp", addr)
 	if err != nil {
-		return fmt.Errorf("udp_quic udp listen :%d: %w", r.cfg.ListenPort, err)
+		return fmt.Errorf("udp_quic udp listen :%d: %w", fwd.ListenPort, err)
 	}
 	tuneUDPSocket(uConn, r.preset.SockBufBytes)
 	r.addCloser(uConn)
@@ -364,7 +399,7 @@ func (r *quicReverseRunner) startIranUDPListener() error {
 			sessMu.RUnlock()
 
 			if !ok {
-				st, aErr := r.acquireIranStream(r.ctx, streamUDP)
+				st, aErr := r.acquireIranStreamFor(r.ctx, streamUDP, fwd.TargetPort)
 				if aErr != nil {
 					r.stats.setError(aErr.Error())
 					continue
@@ -541,16 +576,57 @@ func (r *quicReverseRunner) TestLink(ctx context.Context, timeout time.Duration)
 	if timeout <= 0 {
 		timeout = 4 * time.Second
 	}
-	stream, err := r.acquireIranStream(ctx, streamLinkTest)
-	if err != nil {
-		return LinkTestResult{
-			Reachable:  false,
-			PacketLoss: 100,
-			Error:      err.Error(),
+	forwards := r.cfg.EffectiveForwards()
+	if len(forwards) <= 1 {
+		stream, err := r.acquireIranStream(ctx, streamLinkTest)
+		if err != nil {
+			return LinkTestResult{Reachable: false, PacketLoss: 100, Error: err.Error()}
+		}
+		defer stream.Close()
+		res := runLinkTestOverStream(stream, "udp_quic", r.cfg.TargetPort, timeout)
+		res.LatencyMs = math.Round(res.LatencyMs*100) / 100
+		return res
+	}
+	var agg LinkTestResult
+	openCount := 0
+	var errs []string
+	for _, fwd := range forwards {
+		stream, err := r.acquireIranStreamFor(ctx, streamLinkTest, fwd.TargetPort)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("inbound %d :%d: %v", fwd.InboundID, fwd.ListenPort, err))
+			r.stats.SetLinkError(fwd.InboundID, err.Error())
+			continue
+		}
+		res := runLinkTestOverStream(stream, "udp_quic", fwd.TargetPort, timeout)
+		_ = stream.Close()
+		if res.Reachable {
+			agg.Reachable = true
+			agg.LatencyMs = math.Round(res.LatencyMs*100) / 100
+		}
+		if res.TargetPortOpen {
+			openCount++
+			r.stats.SetLinkError(fwd.InboundID, "")
+		} else {
+			msg := res.Error
+			if msg == "" {
+				msg = fmt.Sprintf("target port %d is not open on Kharej", fwd.TargetPort)
+			}
+			errs = append(errs, fmt.Sprintf("inbound %d :%d: %s", fwd.InboundID, fwd.ListenPort, msg))
+			r.stats.SetLinkError(fwd.InboundID, msg)
 		}
 	}
-	defer stream.Close()
-	res := runLinkTestOverStream(stream, "udp_quic", r.cfg.TargetPort, timeout)
-	res.LatencyMs = math.Round(res.LatencyMs*100) / 100
-	return res
+	agg.TargetPortOpen = openCount == len(forwards)
+	if !agg.Reachable {
+		agg.PacketLoss = 100
+	} else if openCount < len(forwards) {
+		agg.PacketLoss = float64(len(forwards)-openCount) / float64(len(forwards)) * 100
+	}
+	for i, e := range errs {
+		if i > 0 {
+			agg.Error += "; "
+		}
+		agg.Error += e
+	}
+	agg.Detail = fmt.Sprintf("QUIC carrier active; %d/%d forwards open", openCount, len(forwards))
+	return agg
 }
