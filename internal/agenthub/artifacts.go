@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -414,6 +415,33 @@ func (c *ArtifactCache) resolveSpec(ctx context.Context, kind, ver, arch, hubRel
 	}
 }
 
+
+var safeAssetNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
+
+// safeAssetName rejects path separators / traversal in upstream-supplied
+// asset names before they are used as cache file names.
+func safeAssetName(name string) (string, error) {
+	n := strings.TrimSpace(name)
+	if n == "" || n != filepath.Base(n) || strings.Contains(n, "..") || !safeAssetNameRe.MatchString(n) {
+		return "", fmt.Errorf("unsafe artifact asset name %q", name)
+	}
+	return n, nil
+}
+
+// validateArtifactDownloadURL only allows https downloads from GitHub hosts
+// for API-resolved assets, preventing SSRF via a manipulated API response.
+func validateArtifactDownloadURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" {
+		return fmt.Errorf("artifact download URL must be https")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "github.com" || host == "api.github.com" || strings.HasSuffix(host, ".githubusercontent.com") {
+		return nil
+	}
+	return fmt.Errorf("artifact download host %q is not allowed", host)
+}
+
 func fetchGitHubReleaseAsset(ctx context.Context, client *http.Client, apiBase, repo, targetVer, engine, mappedArch string) (string, string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -509,7 +537,14 @@ func fetchGitHubReleaseAsset(ctx context.Context, client *http.Client, apiBase, 
 	if bestURL == "" {
 		return "", "", fmt.Errorf("no matching release asset for %s/%s", engine, mappedArch)
 	}
-	return bestURL, bestName, nil
+	cleanName, err := safeAssetName(bestName)
+	if err != nil {
+		return "", "", err
+	}
+	if err := validateArtifactDownloadURL(bestURL); err != nil {
+		return "", "", err
+	}
+	return bestURL, cleanName, nil
 }
 
 func fetchGitHubReleaseAssetDigest(ctx context.Context, client *http.Client, apiBase, repo, tag, assetName string) (string, error) {
@@ -628,6 +663,9 @@ func (c *ArtifactCache) EnsureCached(ctx context.Context, kind, ver, arch, hubRe
 		return "", "", false, "", fmt.Errorf("create artifact cache dir: %w", err)
 	}
 
+	if _, err := safeAssetName(spec.cacheFileName); err != nil {
+		return "", "", false, "", err
+	}
 	targetPath := filepath.Join(dir, spec.cacheFileName)
 	if sum, ok := readCachedFileSHA(targetPath); ok && (spec.expectedSHA256 == "" || sum == spec.expectedSHA256) {
 		if spec.version != "latest" {
