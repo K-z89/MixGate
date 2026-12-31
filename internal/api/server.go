@@ -170,6 +170,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/health/ready", s.handleHealthReady)
 	mux.HandleFunc("GET /api/version", s.handleVersion)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/enroll", s.enrollRateLimit(s.handleEnrollAgent))
@@ -261,6 +262,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/settings/backup/restore", superOnly(s.handleRestoreBackup))
 	mux.Handle("POST /api/settings/restart-panel", superOnly(s.handleRestartPanel))
 	mux.Handle("GET /api/audit-logs", superOnly(s.handleListAuditLogs))
+	mux.Handle("GET /api/audit-logs/export", superOnly(s.handleExportAuditLogs))
 
 	mux.Handle("POST /api/migration/preview", superOnly(s.handleMigrationPreview))
 	mux.Handle("POST /api/migration/execute", superOnly(s.handleMigrationExecute))
@@ -535,6 +537,16 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
 		"service": "mixgate-master",
+	})
+}
+
+// handleHealthReady reports readiness: the database must answer a query.
+func (s *Server) handleHealthReady(w http.ResponseWriter, r *http.Request) {
+	_ = s.store.GetSettingOrDefault(r.Context(), "__health_probe__", "")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":   "ready",
+		"service":  "mixgate-master",
+		"database": "ok",
 	})
 }
 
