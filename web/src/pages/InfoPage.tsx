@@ -36,13 +36,14 @@ import {
 import type { Icon } from '../components/icons';
 import type { ComponentType } from 'react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { api, ApiError } from '../lib/api';
+import { api, ApiError, localizedErrorMessage } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import type { StepUpCreds } from '../lib/api';
 import { StepUpModal } from '../components/StepUpModal';
 import { useI18n } from '../i18n/I18nContext';
 import { useTheme } from '../theme/ThemeContext';
 import { cn, formatBytes } from '../lib/utils';
-import type { Admin, NodeServer, ReleaseEntry, TelemetryWindow, TunnelItem } from '../types';
+import type { Admin, NodeServer, PanelUpdateStatus, ReleaseEntry, TelemetryWindow, TunnelItem } from '../types';
 import { Badge, Button, Input, Modal } from '../components/ui/Primitives';
 import { useConfirm } from '../components/ui/ConfirmModal';
 import { FileDropButton } from '../components/ui/FileDropButton';
@@ -359,6 +360,9 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
   const [selectedXrayRelease, setSelectedXrayRelease] = useState<ReleaseEntry | null>(null);
   const [xrayTargetNodeId, setXrayTargetNodeId] = useState<string>('all');
   const [versionApplying, setVersionApplying] = useState(false);
+  const [panelUpdateStatus, setPanelUpdateStatus] = useState<PanelUpdateStatus | null>(null);
+  const [panelUpdateError, setPanelUpdateError] = useState<{ text: string; remediation: string; rolledBack: boolean } | null>(null);
+  const [remediationCopied, setRemediationCopied] = useState(false);
 
   const infoQuery = useQuery({
     queryKey: ['dashboard-info', windowRange],
@@ -429,7 +433,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     } catch (err) {
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Backup download failed',
+        text: localizedErrorMessage(err, t.operationFailed),
       });
     } finally {
       setBackupBusy(false);
@@ -450,7 +454,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     } catch (err) {
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Restore failed',
+        text: localizedErrorMessage(err, t.operationFailed),
       });
     } finally {
       setBackupBusy(false);
@@ -466,29 +470,104 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     } catch (err) {
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Restart request failed',
+        text: localizedErrorMessage(err, t.operationFailed),
       });
     }
   };
 
   const handleApplyPanelVersion = async () => {
-    if (!selectedPanelRelease) return;
+    if (!selectedPanelRelease || versionApplying) return;
+    const targetTag = selectedPanelRelease.tag_name;
     setVersionApplying(true);
     setOpsFeedback(null);
+    setPanelUpdateError(null);
+    setRemediationCopied(false);
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     try {
-      await api.changePanelVersion(selectedPanelRelease.tag_name);
-      setPanelVersionModalOpen(false);
-      setSelectedPanelRelease(null);
-      setOpsFeedback({
-        type: 'ok',
-        text: t.info.panelSwitchedMsg.replace('{tag}', selectedPanelRelease.tag_name),
+      const started = await api.changePanelVersion(targetTag);
+      setPanelUpdateStatus(started);
+      const deadline = Date.now() + 15 * 60 * 1000;
+      let restartingSince = 0;
+      while (Date.now() < deadline) {
+        await sleep(1500);
+        let status: PanelUpdateStatus | null = null;
+        try {
+          status = await api.getPanelUpdateStatus();
+          setPanelUpdateStatus(status);
+        } catch {
+          if (!restartingSince) restartingSince = Date.now();
+        }
+        if (status && (status.state === 'failed' || status.state === 'rolled_back')) {
+          setPanelUpdateError({
+            text: status.error || status.message || t.operationFailed,
+            remediation: status.remediation || status.preflight?.remediation || '',
+            rolledBack: status.state === 'rolled_back',
+          });
+          return;
+        }
+        if (status && status.state === 'succeeded') {
+          setOpsFeedback({ type: 'ok', text: t.info.updateStageSucceeded.replace('{tag}', targetTag) });
+          setPanelVersionModalOpen(false);
+          setSelectedPanelRelease(null);
+          window.location.reload();
+          return;
+        }
+        if ((status && status.state === 'restarting') || restartingSince) {
+          if (!restartingSince) restartingSince = Date.now();
+          try {
+            const liveVersion = await api.getPanelVersion();
+            if (liveVersion === targetTag) {
+              setOpsFeedback({ type: 'ok', text: t.info.updateStageSucceeded.replace('{tag}', targetTag) });
+              setPanelVersionModalOpen(false);
+              setSelectedPanelRelease(null);
+              window.location.reload();
+              return;
+            }
+            if (status && status.state === 'restarting' && Date.now() - restartingSince > 180_000) {
+              const finalStatus = await api.getPanelUpdateStatus().catch(() => null);
+              if (finalStatus && (finalStatus.state === 'failed' || finalStatus.state === 'rolled_back')) {
+                setPanelUpdateStatus(finalStatus);
+                setPanelUpdateError({
+                  text: finalStatus.error || finalStatus.message || t.operationFailed,
+                  remediation: finalStatus.remediation || '',
+                  rolledBack: finalStatus.state === 'rolled_back',
+                });
+              } else {
+                setPanelUpdateError({
+                  text: t.info.updateTimeout.replace('{tag}', targetTag),
+                  remediation: finalStatus?.remediation || status.remediation || '',
+                  rolledBack: false,
+                });
+              }
+              return;
+            }
+          } catch {
+            if (Date.now() - restartingSince > 180_000) {
+              setPanelUpdateError({
+                text: t.info.updateTimeout.replace('{tag}', targetTag),
+                remediation: status?.remediation || '',
+                rolledBack: false,
+              });
+              return;
+            }
+          }
+        }
+      }
+      setPanelUpdateError({
+        text: t.info.updateTimeout.replace('{tag}', targetTag),
+        remediation: panelUpdateStatus?.remediation || '',
+        rolledBack: false,
       });
-      setRestartingPanel(true);
     } catch (err) {
-      setOpsFeedback({
-        type: 'err',
-        text: err instanceof ApiError ? err.message : 'Failed to change panel version',
-      });
+      if (err instanceof ApiError && err.status === 409) {
+        setPanelUpdateError({ text: t.info.updateStillRunning, remediation: '', rolledBack: false });
+      } else {
+        setPanelUpdateError({
+          text: localizedErrorMessage(err, t.operationFailed),
+          remediation: err instanceof ApiError ? err.remediation : '',
+          rolledBack: false,
+        });
+      }
     } finally {
       setVersionApplying(false);
     }
@@ -520,7 +599,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     } catch (err) {
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Failed to change Xray version',
+        text: localizedErrorMessage(err, t.operationFailed),
       });
     } finally {
       setVersionApplying(false);
@@ -536,7 +615,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     onError: (err) =>
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Update dispatch failed',
+        text: localizedErrorMessage(err, t.operationFailed),
       }),
   });
 
@@ -549,7 +628,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
     onError: (err) =>
       setOpsFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Restart engine failed',
+        text: localizedErrorMessage(err, t.operationFailed),
       }),
   });
 
@@ -1566,9 +1645,11 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
                     disabled={!xrayConfigQuery.data?.config_json}
                     onClick={async () => {
                       if (!xrayConfigQuery.data?.config_json) return;
-                      await navigator.clipboard.writeText(xrayConfigQuery.data.config_json);
-                      setConfigCopied(true);
-                      setTimeout(() => setConfigCopied(false), 1800);
+                      const ok = await copyToClipboard(xrayConfigQuery.data.config_json);
+                      if (ok) {
+                        setConfigCopied(true);
+                        setTimeout(() => setConfigCopied(false), 1800);
+                      }
                     }}
                   >
                     {configCopied ? <Check size={14} /> : <CloneIcon size={14} />}
@@ -1801,6 +1882,7 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
         onClose={() => {
           setPanelVersionModalOpen(false);
           setSelectedPanelRelease(null);
+          setPanelUpdateError(null);
         }}
         size="lg"
       >
@@ -1890,6 +1972,63 @@ export function InfoPage({ currentAdmin }: { currentAdmin?: Admin }) {
           {selectedPanelRelease && (
             <div className="mg-sharp border-warn/30 bg-warn/10 p-2.5 text-xs text-warn">
               {t.info.panelSwitchConfirm.replace('{tag}', selectedPanelRelease.tag_name)}
+            </div>
+          )}
+
+          {releasesQuery.data?.update_preflight &&
+            releasesQuery.data.update_preflight.needs_privileged_helper &&
+            !releasesQuery.data.update_preflight.ready && (
+              <div className="mg-sharp space-y-2 border-warn/30 bg-warn/10 p-2.5 text-xs text-warn">
+                <div>
+                  {t.info.updatePreflightWarning.replace(
+                    '{message}',
+                    releasesQuery.data.update_preflight.message || releasesQuery.data.update_preflight.code || '',
+                  )}
+                </div>
+                {releasesQuery.data.update_preflight.remediation && (
+                  <div dir="ltr" className="break-all bg-surface p-2 font-mono text-[10px] text-ink">
+                    {releasesQuery.data.update_preflight.remediation}
+                  </div>
+                )}
+              </div>
+            )}
+
+          {versionApplying && (
+            <div className="mg-sharp flex items-center gap-2 bg-subtle p-2.5 text-xs text-inkSecondary">
+              <CircleNotch size={14} className="shrink-0 animate-spin" />
+              <span>
+                {panelUpdateStatus?.state === 'restarting'
+                  ? t.info.updateStageRestarting.replace('{tag}', panelUpdateStatus.target_version || selectedPanelRelease?.tag_name || '')
+                  : panelUpdateStatus?.state === 'verifying'
+                    ? t.info.updateStageVerifying
+                    : t.info.updateStageDownloading}
+              </span>
+            </div>
+          )}
+
+          {panelUpdateError && (
+            <div className="mg-sharp space-y-2 border-bad/30 bg-bad/10 p-2.5 text-xs text-bad">
+              <div className="font-semibold">
+                {panelUpdateError.rolledBack ? t.info.updateRolledBackTitle : t.info.updateFailedTitle}
+              </div>
+              <div dir="auto" className="break-words">{panelUpdateError.text}</div>
+              {panelUpdateError.remediation && (
+                <>
+                  <div>{t.info.updateRunAsRoot}</div>
+                  <div dir="ltr" className="break-all bg-surface p-2 font-mono text-[10px] text-ink">
+                    {panelUpdateError.remediation}
+                  </div>
+                  <Button
+                    variant="secondary"
+                    onClick={async () => {
+                      await copyToClipboard(panelUpdateError.remediation);
+                      setRemediationCopied(true);
+                    }}
+                  >
+                    {remediationCopied ? t.info.updateCommandCopied : t.info.updateCopyCommand}
+                  </Button>
+                </>
+              )}
             </div>
           )}
 

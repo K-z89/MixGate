@@ -94,6 +94,10 @@ type NodeEngineStatus struct {
 	TorVersion     string                      `json:"tor_version,omitempty"`
 	TorSocksPort   int                         `json:"tor_socks_port,omitempty"`
 	TorError       string                      `json:"tor_error,omitempty"`
+	TorInstances   int                         `json:"tor_instances,omitempty"`
+	TorDesired     int                         `json:"tor_desired,omitempty"`
+	TorQueued      int                         `json:"tor_queued,omitempty"`
+	TorCapacity    int                         `json:"tor_capacity,omitempty"`
 	ActiveInbounds int                         `json:"active_inbounds"`
 	UptimeSec      int64                       `json:"uptime_sec"`
 	OSUptimeSec    int64                       `json:"os_uptime_sec"`

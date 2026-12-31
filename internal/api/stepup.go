@@ -76,7 +76,7 @@ func (s *Server) requireStepUp(w http.ResponseWriter, r *http.Request) bool {
 			return fail(true, false)
 		}
 		secret, decErr := s.store.Encryptor().Decrypt(admin.TOTPSecretEnc)
-		if decErr != nil || !auth.VerifyTOTPCodeOnce(secret, code, time.Now().UTC()) {
+		if decErr != nil || !auth.VerifyTOTPCodeOnce(secret, code, time.Now().UTC(), fmt.Sprintf("admin:%d", admin.ID)) {
 			return fail(true, true)
 		}
 	}

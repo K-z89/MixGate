@@ -10,6 +10,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,21 +44,40 @@ var (
 	bearerPattern     = regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._\-]{8,}`)
 	geminiKeyPattern  = regexp.MustCompile(`\bAIza[0-9A-Za-z_\-]{20,}\b`)
 	adminIDDigitCheck = regexp.MustCompile(`^[0-9]{4,20}$`)
+	fullTokenPattern  = regexp.MustCompile(`^[0-9]{6,12}:[A-Za-z0-9_-]{20,}$`)
+	serviceNameCheck  = regexp.MustCompile(`^[A-Za-z0-9_.@-]+$`)
+	fingerprintCheck  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	logChanCheck      = regexp.MustCompile(`^-?[0-9]{4,20}$`)
 )
 
 type CmdRunner func(ctx context.Context, dir string, name string, args ...string) ([]byte, error)
+
+type limitedCommandBuffer struct {
+	buf bytes.Buffer
+}
+
+func (b *limitedCommandBuffer) Write(p []byte) (int, error) {
+	remaining := (1 << 20) - b.buf.Len()
+	if remaining > 0 {
+		if len(p) > remaining {
+			_, _ = b.buf.Write(p[:remaining])
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
 
 func defaultRunner(ctx context.Context, dir string, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	buf := &limitedCommandBuffer{}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
 	err := cmd.Run()
-	return buf.Bytes(), err
+	return buf.buf.Bytes(), err
 }
 
 type Manager struct {
@@ -241,6 +262,9 @@ func certFileSHA256(path string) string {
 }
 
 func NormalizeAdminIDs(raw string) (string, error) {
+	if len(raw) > 4096 {
+		return "", fmt.Errorf("%w: admin_ids is too long", ErrInvalidConfig)
+	}
 	cleaned := strings.NewReplacer(";", ",", " ", ",", "\t", ",").Replace(strings.TrimSpace(raw))
 	parts := strings.Split(cleaned, ",")
 	seen := make(map[string]bool)
@@ -260,6 +284,9 @@ func NormalizeAdminIDs(raw string) (string, error) {
 	}
 	if len(out) == 0 {
 		return "", fmt.Errorf("%w: at least one admin Telegram ID is required", ErrInvalidConfig)
+	}
+	if len(out) > 100 {
+		return "", fmt.Errorf("%w: at most 100 admin Telegram IDs are allowed", ErrInvalidConfig)
 	}
 	return strings.Join(out, ","), nil
 }
@@ -289,11 +316,29 @@ func ValidateInstallConfig(cfg InstallConfig, requireToken bool) (InstallConfig,
 		}
 	}
 	if requireToken {
-		if out.BotToken == "" || !tokenPattern.MatchString(out.BotToken) {
+		if out.BotToken == "" || !fullTokenPattern.MatchString(out.BotToken) {
 			return out, fmt.Errorf("%w: valid Telegram bot_token is required", ErrInvalidConfig)
 		}
-	} else if out.BotToken != "" && !tokenPattern.MatchString(out.BotToken) {
+	} else if out.BotToken != "" && !fullTokenPattern.MatchString(out.BotToken) {
 		return out, fmt.Errorf("%w: invalid Telegram bot_token format", ErrInvalidConfig)
+	}
+	if out.MixGateURL != "" {
+		parsed, err := url.Parse(out.MixGateURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || len(out.MixGateURL) > 2048 {
+			return out, fmt.Errorf("%w: mixgate_url is invalid", ErrInvalidConfig)
+		}
+	}
+	if len(out.MixGateAPIKey) > 512 || strings.ContainsAny(out.MixGateAPIKey, " \t") {
+		return out, fmt.Errorf("%w: mixgate_api_key is invalid", ErrInvalidConfig)
+	}
+	if len(out.MixGateCACert) > 4096 || strings.ContainsAny(out.MixGateCACert, "\r\n\x00") {
+		return out, fmt.Errorf("%w: mixgate_ca_cert is invalid", ErrInvalidConfig)
+	}
+	if out.MixGateCertFingerprint != "" && !fingerprintCheck.MatchString(out.MixGateCertFingerprint) {
+		return out, fmt.Errorf("%w: mixgate_cert_fingerprint must be a SHA-256 hex digest", ErrInvalidConfig)
+	}
+	if len(out.GeminiAPIKey) > 512 || strings.ContainsAny(out.GeminiAPIKey, " \t") {
+		return out, fmt.Errorf("%w: gemini_api_key is invalid", ErrInvalidConfig)
 	}
 	if strings.TrimSpace(out.AdminIDs) != "" || requireToken {
 		ids, err := NormalizeAdminIDs(out.AdminIDs)
@@ -353,8 +398,13 @@ func RenderEnvFile(cfg InstallConfig) []byte {
 
 func ParseEnvFile(path string) map[string]string {
 	out := make(map[string]string)
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
+		return out
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, (256<<10)+1))
+	if err != nil || len(data) > 256<<10 {
 		return out
 	}
 	lines := strings.Split(string(data), "\n")
@@ -417,8 +467,10 @@ func WriteEnvAtomic(path string, cfg InstallConfig) error {
 	if err := os.Rename(tmpPath, path); err != nil {
 		return err
 	}
-	_ = os.Chmod(path, 0o600)
 	ok = true
+	if err := os.Chmod(path, 0o600); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -593,7 +645,7 @@ func (m *Manager) Status(ctx context.Context) StatusReport {
 	if len(apiKey) > 14 {
 		prefix = apiKey[:14] + "..."
 	} else if apiKey != "" {
-		prefix = apiKey
+		prefix = "[REDACTED]"
 	}
 	lang := envMap["BOT_LANG"]
 	if lang != "en" {
@@ -780,6 +832,10 @@ ConditionPathExists=%s
 Type=simple
 User=mixgate
 Group=mixgate
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true
+UMask=0027
 WorkingDirectory=%s
 EnvironmentFile=%s
 ExecStart=%s %s
@@ -830,7 +886,23 @@ func (m *Manager) writeVersionMarker() error {
 	return os.WriteFile(filepath.Join(m.installDir, VersionFilename), []byte(m.hashFn()+"\n"), 0o644)
 }
 
+func (m *Manager) validateManagerPaths() error {
+	if strings.ContainsAny(m.installDir, "\r\n\x00") || strings.ContainsAny(m.serviceFile, "\r\n\x00") || !serviceNameCheck.MatchString(m.serviceName) {
+		return fmt.Errorf("%w: unsafe bot service configuration", ErrUnsafePath)
+	}
+	return nil
+}
+
+func (m *Manager) jobInProgress() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.jobRunning
+}
+
 func (m *Manager) StartInstall(cfg InstallConfig) error {
+	if err := m.validateManagerPaths(); err != nil {
+		return err
+	}
 	validated, err := ValidateInstallConfig(cfg, true)
 	if err != nil {
 		return err
@@ -949,6 +1021,12 @@ func (m *Manager) runInstallJob(cfg InstallConfig) {
 }
 
 func (m *Manager) UpdateConfig(ctx context.Context, next InstallConfig) error {
+	if err := m.validateManagerPaths(); err != nil {
+		return err
+	}
+	if m.jobInProgress() {
+		return ErrJobInProgress
+	}
 	existing := m.ReadEnvMap()
 	if strings.TrimSpace(next.BotToken) == "" {
 		next.BotToken = existing["BOT_TOKEN"]
@@ -978,16 +1056,30 @@ func (m *Manager) UpdateConfig(ctx context.Context, next InstallConfig) error {
 	if err != nil {
 		return err
 	}
-	if err := WriteEnvAtomic(filepath.Join(m.installDir, EnvFilename), validated); err != nil {
+	envPath := filepath.Join(m.installDir, EnvFilename)
+	previousEnv, previousErr := os.ReadFile(envPath)
+	hadPreviousEnv := previousErr == nil
+	if err := WriteEnvAtomic(envPath, validated); err != nil {
 		return err
 	}
 	if m.SystemdAvailable(ctx) {
-		_, _ = m.runSystemctlPrivileged(ctx, "restart", m.serviceName)
+		if out, err := m.runSystemctlPrivileged(ctx, "restart", m.serviceName); err != nil {
+			if hadPreviousEnv {
+				tmpPath := envPath + ".rollback"
+				if writeErr := os.WriteFile(tmpPath, previousEnv, 0o600); writeErr == nil {
+					_ = os.Rename(tmpPath, envPath)
+				}
+			}
+			return fmt.Errorf("systemctl restart failed: %w (%s)", err, RedactLogs(string(out)))
+		}
 	}
 	return nil
 }
 
 func (m *Manager) StartUpdate() error {
+	if err := m.validateManagerPaths(); err != nil {
+		return err
+	}
 	if !m.Installed() {
 		return errors.New("bot is not installed")
 	}
@@ -1043,6 +1135,12 @@ func (m *Manager) runUpdateJob() {
 }
 
 func (m *Manager) ServiceAction(ctx context.Context, action string) error {
+	if err := m.validateManagerPaths(); err != nil {
+		return err
+	}
+	if m.jobInProgress() {
+		return ErrJobInProgress
+	}
 	switch action {
 	case "start", "stop", "restart":
 		if !m.SystemdAvailable(ctx) {
@@ -1070,14 +1168,24 @@ func isSafeUninstallDir(dir string) bool {
 }
 
 func (m *Manager) Uninstall(ctx context.Context, keepData bool) error {
+	if err := m.validateManagerPaths(); err != nil {
+		return err
+	}
+	if m.jobInProgress() {
+		return ErrJobInProgress
+	}
 	if !isSafeUninstallDir(m.installDir) {
 		return fmt.Errorf("%w: refusing to remove %q", ErrUnsafePath, m.installDir)
 	}
 	if m.SystemdAvailable(ctx) {
 		_, _ = m.runSystemctlPrivileged(ctx, "stop", m.serviceName)
 		_, _ = m.runSystemctlPrivileged(ctx, "disable", m.serviceName)
-		_ = os.Remove(m.serviceFile)
-		_, _ = m.runSystemctlPrivileged(ctx, "daemon-reload")
+		if err := os.Remove(m.serviceFile); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if out, err := m.runSystemctlPrivileged(ctx, "daemon-reload"); err != nil {
+			return fmt.Errorf("systemctl daemon-reload failed: %w (%s)", err, RedactLogs(string(out)))
+		}
 	}
 
 	if !keepData {
@@ -1118,8 +1226,11 @@ func (m *Manager) Uninstall(ctx context.Context, keepData bool) error {
 }
 
 func (m *Manager) ReadLogs(ctx context.Context, lines int) ([]string, error) {
-	if lines < 20 {
-		lines = 20
+	if err := m.validateManagerPaths(); err != nil {
+		return nil, err
+	}
+	if lines < 1 {
+		lines = 100
 	}
 	if lines > 500 {
 		lines = 500

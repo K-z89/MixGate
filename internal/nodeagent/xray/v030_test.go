@@ -94,7 +94,7 @@ func TestAutoInboundVLESSRealityFullConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildFullConfigWithPolicy failed: %v", err)
 	}
-	if meta, ok := idx["alice@mixgate"]; !ok || meta.ClientID != 7 || meta.InboundID != 10 {
+	if meta, ok := idx[statsIdentity("alice@mixgate", 7, 10)]; !ok || meta.ClientID != 7 || meta.InboundID != 10 {
 		t.Fatalf("client index mismatch: %+v", idx)
 	}
 
@@ -157,7 +157,7 @@ func TestStatsQueryResetAndOnlineIPs(t *testing.T) {
 		"alice@mixgate": {ClientID: 42, InboundID: 9},
 	}
 	agg := ParseStatsQueryJSON(sample, idx)
-	st, ok := agg[42]
+	st, ok := agg[[2]int64{42, 9}]
 	if !ok {
 		t.Fatalf("expected stats for client 42")
 	}

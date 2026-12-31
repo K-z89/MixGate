@@ -123,7 +123,6 @@ async def send_sticker(
         reply_markup,
         logger,
     )
-    return None
 
 
 def generate_qr_code(data: str, order_id: int):

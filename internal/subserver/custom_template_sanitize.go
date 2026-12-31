@@ -45,8 +45,11 @@ func dangerousTemplateURL(raw string) bool {
 	lower := strings.ToLower(compact)
 	return strings.HasPrefix(lower, "javascript:") ||
 		strings.HasPrefix(lower, "vbscript:") ||
+		strings.HasPrefix(lower, "file:") ||
+		strings.HasPrefix(lower, "blob:") ||
 		strings.HasPrefix(lower, "data:text/html") ||
-		strings.HasPrefix(lower, "data:application/xhtml+xml")
+		strings.HasPrefix(lower, "data:application/xhtml+xml") ||
+		strings.HasPrefix(lower, "data:image/svg+xml")
 }
 
 func sanitizeTemplateNode(node *html.Node, nonce string) {

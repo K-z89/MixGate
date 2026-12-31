@@ -85,7 +85,10 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	customHTML := s.store.GetSettingOrDefault(ctx, subserver.SettingCustomTemplateHTML, "")
 	hasCustomTemplate := strings.TrimSpace(customHTML) != ""
 	customTemplateEnabled := hasCustomTemplate && strings.EqualFold(s.store.GetSettingOrDefault(ctx, subserver.SettingCustomTemplateEnabled, "false"), "true")
-	autoProfile := s.store.GetSettingOrDefault(ctx, "autoconfig_default_profile", "balanced")
+	autoProfile := normalizeAutoConfigProfile(s.store.GetSettingOrDefault(ctx, "autoconfig_default_profile", "hybrid_wg_reality"))
+	if autoProfile == "" {
+		autoProfile = "hybrid_wg_reality"
+	}
 	autoUpdateAgents := !strings.EqualFold(s.store.GetSettingOrDefault(ctx, "auto_update_agents", "true"), "false")
 	engineAlias := xray.ValidateEngineAlias(s.store.GetSettingOrDefault(ctx, "engine_stealth_alias", xray.DefaultStealthAlias))
 	antiBanPrivate := !strings.EqualFold(s.store.GetSettingOrDefault(ctx, "antiban_block_private", "true"), "false")
@@ -168,6 +171,18 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(req.GlobalDNS) > 512 {
+		writeError(w, http.StatusBadRequest, "global_dns is too long")
+		return
+	}
+	for _, value := range []string{req.GlobalDNS} {
+		for _, r := range value {
+			if r < 32 || r == 127 {
+				writeError(w, http.StatusBadRequest, "global_dns must not contain control characters")
+				return
+			}
+		}
+	}
 	ctx := r.Context()
 	updates := map[string]string{
 		"panel_domain":  strings.TrimSpace(req.PanelDomain),
@@ -182,10 +197,25 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		updates["strict_domain_lock"] = strconv.FormatBool(*req.StrictDomainLock)
 	}
 	if req.SubBrandTitle != nil {
-		updates["sub_brand_title"] = strings.TrimSpace(*req.SubBrandTitle)
+		brand := strings.TrimSpace(*req.SubBrandTitle)
+		if len([]rune(brand)) > 128 {
+			writeError(w, http.StatusBadRequest, "sub_brand_title is too long")
+			return
+		}
+		for _, r := range brand {
+			if r < 32 || r == 127 {
+				writeError(w, http.StatusBadRequest, "sub_brand_title must not contain control characters")
+				return
+			}
+		}
+		updates["sub_brand_title"] = brand
 	}
 	if req.SubSupportURL != nil {
 		support := strings.TrimSpace(*req.SubSupportURL)
+		if len(support) > 2048 || strings.ContainsAny(support, " \t\r\n") {
+			writeError(w, http.StatusBadRequest, "sub_support_url is invalid")
+			return
+		}
 		if support != "" && !strings.HasPrefix(support, "https://") && !strings.HasPrefix(support, "http://") && !strings.HasPrefix(support, "tg://") {
 			writeError(w, http.StatusBadRequest, "sub_support_url must start with https://, http://, or tg://")
 			return
@@ -193,7 +223,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		updates["sub_support_url"] = support
 	}
 	if req.SubAnnouncement != nil {
-		updates["sub_announcement"] = strings.TrimSpace(*req.SubAnnouncement)
+		announcement := strings.TrimSpace(*req.SubAnnouncement)
+		if len([]rune(announcement)) > 2000 {
+			writeError(w, http.StatusBadRequest, "sub_announcement is too long")
+			return
+		}
+		updates["sub_announcement"] = announcement
 	}
 	if req.SubCustomTemplateEnabled != nil {
 		if *req.SubCustomTemplateEnabled {
@@ -208,9 +243,15 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.AutoConfigProfile != nil {
-		prof := strings.TrimSpace(*req.AutoConfigProfile)
+		prof := strings.ToLower(strings.TrimSpace(*req.AutoConfigProfile))
 		if prof == "" {
-			prof = "balanced"
+			prof = "hybrid_wg_reality"
+		}
+		switch prof {
+		case "kernel_wireguard", "amneziawg", "vless_reality", "hybrid_wg_reality":
+		default:
+			writeError(w, http.StatusBadRequest, "autoconfig_default_profile is invalid")
+			return
 		}
 		updates["autoconfig_default_profile"] = prof
 	}
@@ -249,6 +290,16 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		preset := strings.TrimSpace(*req.RemarkPreset)
 		if preset == "" {
 			preset = DefaultRemarkPreset
+		}
+		if len([]rune(preset)) > 512 {
+			writeError(w, http.StatusBadRequest, "remark_preset is too long")
+			return
+		}
+		for _, r := range preset {
+			if r < 32 || r == 127 {
+				writeError(w, http.StatusBadRequest, "remark_preset must not contain control characters")
+				return
+			}
 		}
 		updates["remark_preset"] = preset
 	}
@@ -424,7 +475,13 @@ func (s *Server) handlePreviewSubTemplate(w http.ResponseWriter, r *http.Request
 			Lang  string `json:"lang"`
 		}
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, subserver.MaxCustomTemplateBytes+(64<<10)))
-		if err := dec.Decode(&req); err == nil {
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			if !errors.Is(err, io.EOF) {
+				writeError(w, http.StatusBadRequest, "invalid preview payload")
+				return
+			}
+		} else {
 			if strings.TrimSpace(req.Theme) != "" {
 				themeParam = strings.TrimSpace(req.Theme)
 			}
@@ -506,6 +563,14 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 		offset = v
 	}
 	search := r.URL.Query().Get("search")
+	if len(search) > 256 {
+		writeError(w, http.StatusBadRequest, "search is too long")
+		return
+	}
+	if offset > 1000000 {
+		writeError(w, http.StatusBadRequest, "offset is too large")
+		return
+	}
 
 	logs, total, err := s.store.SearchAuditLogs(r.Context(), search, limit, offset)
 	if err != nil {

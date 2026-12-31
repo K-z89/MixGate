@@ -82,11 +82,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	usernameMatch := strings.EqualFold(strings.TrimSpace(req.Username), routeAdmin.Username)
 	passOK := false
-	if usernameMatch {
-		okPass, err := crypto.VerifyPassword(req.Password, routeAdmin.PasswordHash)
-		if err == nil && okPass {
-			passOK = true
-		}
+	okPass, err := crypto.VerifyPassword(req.Password, routeAdmin.PasswordHash)
+	if usernameMatch && err == nil && okPass {
+		passOK = true
 	}
 
 	if !usernameMatch || !passOK {
@@ -123,7 +121,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		secret, err := s.store.Encryptor().Decrypt(routeAdmin.TOTPSecretEnc)
-		if err != nil || !auth.VerifyTOTPCodeOnce(secret, req.TOTPCode, time.Now().UTC()) {
+		if err != nil || !auth.VerifyTOTPCodeOnce(secret, req.TOTPCode, time.Now().UTC(), fmt.Sprintf("admin:%d", routeAdmin.ID)) {
 			banned, banDur := s.limiter.RecordFailureAll(ipKey, userKey)
 			adminID := routeAdmin.ID
 			_ = s.store.InsertAuditLog(r.Context(), &adminID, "auth.totp_failed", "admin", fmt.Sprintf("%d", routeAdmin.ID), ip, map[string]any{
@@ -229,12 +227,30 @@ func (s *Server) handleChangeOwnPassword(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-
+	ip := auth.ClientIP(r)
+	ipKey := "change-password:ip:" + ip
+	userKey := "change-password:ip-user:" + ip + ":" + strings.ToLower(strings.TrimSpace(admin.Username))
+	if blocked, retryAfter := s.limiter.IsBlockedAny(ipKey, userKey); blocked {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(retryAfter.Seconds())+1))
+		writeError(w, http.StatusTooManyRequests, "too many failed attempts; try again later")
+		return
+	}
+	if req.NewPassword == req.CurrentPassword {
+		writeError(w, http.StatusBadRequest, "new password must differ from current password")
+		return
+	}
 	valid, err := crypto.VerifyPassword(req.CurrentPassword, admin.PasswordHash)
 	if err != nil || !valid {
+		banned, banDur := s.limiter.RecordFailureAll(ipKey, userKey)
+		if banned {
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(banDur.Seconds())+1))
+			writeError(w, http.StatusTooManyRequests, "too many failed attempts; temporarily banned")
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "current password is incorrect")
 		return
 	}
+	s.limiter.ResetAll(ipKey, userKey)
 
 	newHash, err := crypto.HashPassword(req.NewPassword)
 	if err != nil {
@@ -327,7 +343,7 @@ func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !auth.VerifyTOTPCodeOnce(secret, req.Code, time.Now().UTC()) {
+	if !auth.VerifyTOTPCodeOnce(secret, req.Code, time.Now().UTC(), fmt.Sprintf("admin:%d", admin.ID)) {
 		writeError(w, http.StatusBadRequest, "invalid verification code")
 		return
 	}
@@ -354,9 +370,13 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if admin.TOTPEnabled && admin.TOTPSecretEnc != "" {
+	if admin.TOTPEnabled {
+		if admin.TOTPSecretEnc == "" {
+			writeError(w, http.StatusInternalServerError, "two-factor secret is unavailable; contact the super admin")
+			return
+		}
 		secret, err := s.store.Encryptor().Decrypt(admin.TOTPSecretEnc)
-		if err != nil || !auth.VerifyTOTPCodeOnce(secret, req.Code, time.Now().UTC()) {
+		if err != nil || !auth.VerifyTOTPCodeOnce(secret, req.Code, time.Now().UTC(), fmt.Sprintf("admin:%d", admin.ID)) {
 			writeError(w, http.StatusBadRequest, "invalid verification code")
 			return
 		}

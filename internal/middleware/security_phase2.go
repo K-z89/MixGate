@@ -144,6 +144,40 @@ func RedactHeaders(h http.Header) http.Header {
 	return out
 }
 
+func redactSensitivePath(path string) string {
+	if path == "" {
+		return path
+	}
+	segments := strings.Split(path, "/")
+	knownFirst := map[string]bool{"api": true, "sub": true, "assets": true, "static": true, "health": true, "healthz": true, "favicon.ico": true, "robots.txt": true}
+	first := 0
+	if len(segments) > 0 && segments[0] == "" {
+		first = 1
+	}
+	if first < len(segments) && segments[first] != "" && !knownFirst[strings.ToLower(segments[first])] {
+		segments[first] = "[REDACTED]"
+	}
+	for i := 0; i < len(segments); i++ {
+		lower := strings.ToLower(segments[i])
+		if lower == "sub" && i+1 < len(segments) && segments[i+1] != "" {
+			segments[i+1] = "[REDACTED]"
+			i++
+			continue
+		}
+    if (lower == "bootstrap" || lower == "enroll") && i+1 < len(segments) && segments[i+1] != "" && segments[i+1] != "node" && segments[i+1] != "mixel" { segments[i+1] = "[REDACTED]"; i++; continue }
+    if (lower == "bootstrap" || lower == "enroll") && i+2 < len(segments) && (segments[i+1] == "node" || segments[i+1] == "mixel") && segments[i+2] != "" {
+			segments[i+2] = "[REDACTED]"
+			i += 2
+			continue
+		}
+		if (strings.Contains(lower, "token") || strings.Contains(lower, "secret") || strings.Contains(lower, "password") || strings.Contains(lower, "signature") || lower == "key" || lower == "auth") && i+1 < len(segments) && segments[i+1] != "" {
+			segments[i+1] = "[REDACTED]"
+			i++
+		}
+	}
+	return strings.Join(segments, "/")
+}
+
 func RedactPath(u *url.URL) string {
 	if u == nil {
 		return ""
@@ -170,22 +204,6 @@ func RedactPath(u *url.URL) string {
 		}
 	}
 	return path + "?" + strings.Join(parts, "&")
-}
-
-// redactSensitivePath masks bootstrap/enroll tokens embedded in URL paths.
-func redactSensitivePath(path string) string {
-	parts := strings.Split(path, "/")
-	for i, seg := range parts {
-		if seg == "bootstrap" || seg == "enroll" {
-			for j := i + 1; j < len(parts); j++ {
-				if parts[j] != "" && parts[j] != "node" && parts[j] != "mixel" {
-					parts[j] = "[REDACTED]"
-				}
-			}
-			break
-		}
-	}
-	return strings.Join(parts, "/")
 }
 
 func AccessLog(next http.Handler) http.Handler {

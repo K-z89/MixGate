@@ -20,10 +20,10 @@ import {
   Users,
   Warning,
 } from './icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
-import { formatBytes, gbToBytes } from '../lib/utils';
+import { formatBytes, formatDateOnly, formatDateTime, formatTimeOnly, gbToBytes } from '../lib/utils';
 import type {
   FederationPermissionLevel,
   NodePanel,
@@ -214,7 +214,7 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
       queryClient.invalidateQueries({ queryKey: ['node-panels'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
     },
-    onError: (err) => setPError(err instanceof ApiError ? err.message : 'Failed to save node panel'),
+    onError: (err) => setPError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const testDraftMutation = useMutation({
@@ -240,7 +240,7 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
     },
     onError: (err) => {
       setDraftTestResult(null);
-      setPError(err instanceof ApiError ? err.message : 'Connection test failed');
+      setPError(localizedErrorMessage(err, t.operationFailed));
     },
   });
 
@@ -274,7 +274,7 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
       setFkError('');
       queryClient.invalidateQueries({ queryKey: ['federation-keys'] });
     },
-    onError: (err) => setFkError(err instanceof ApiError ? err.message : 'Failed to create federation key'),
+    onError: (err) => setFkError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const toggleFedKeyMutation = useMutation({
@@ -310,7 +310,7 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
       queryClient.invalidateQueries({ queryKey: ['remote-clients', explorerPanel?.id] });
       queryClient.invalidateQueries({ queryKey: ['remote-inbounds', explorerPanel?.id] });
     },
-    onError: (err) => setRcError(err instanceof ApiError ? err.message : 'Failed to create remote client'),
+    onError: (err) => setRcError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const toggleRemoteClientMutation = useMutation({
@@ -523,7 +523,7 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
                     <span>
                       {t.info.lastSeen}:{' '}
                       <code dir="ltr" className="font-mono text-inkSecondary">
-                        {panel.last_seen ? new Date(panel.last_seen).toLocaleTimeString() : t.info.never}
+                        {panel.last_seen ? formatTimeOnly(panel.last_seen, t.info.never) : t.info.never}
                       </code>
                     </span>
                   </div>
@@ -627,10 +627,10 @@ export function NodePanelsTab({ openCreateSignal = 0 }: NodePanelsTabProps) {
                           : `${fk.allowed_node_ids.length} nodes`}
                       </td>
                       <td dir="ltr" className="px-3.5 py-2.5 font-mono text-inkMuted">
-                        {fk.last_used_at ? new Date(fk.last_used_at).toLocaleString() : t.info.never}
+                        {fk.last_used_at ? formatDateTime(fk.last_used_at, t.info.never) : t.info.never}
                       </td>
                       <td dir="ltr" className="px-3.5 py-2.5 font-mono text-inkMuted">
-                        {fk.expires_at ? new Date(fk.expires_at).toLocaleDateString() : t.nodes.fedKeyNeverExpires}
+                        {fk.expires_at ? formatDateOnly(fk.expires_at, t.nodes.fedKeyNeverExpires) : t.nodes.fedKeyNeverExpires}
                       </td>
                       <td className="px-3.5 py-2.5">
                         <div className="flex items-center justify-end gap-2">

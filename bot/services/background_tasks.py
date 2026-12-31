@@ -12,7 +12,7 @@ import time
 import shutil
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
 from aiogram import Bot
@@ -1428,7 +1428,7 @@ async def daily_usage_collector_worker():
 
 
 async def status_heartbeat_worker(bot: Optional[Bot] = None):
-    started_at = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     bot_username = ""
     active_bot = bot or get_bot()
     if active_bot is not None:

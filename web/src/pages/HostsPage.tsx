@@ -12,7 +12,7 @@ import {
   Power,
   Trash,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { cn } from '../lib/utils';
@@ -225,7 +225,7 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['hosts'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to create host'),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const updateMutation = useMutation({
@@ -235,7 +235,7 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['hosts'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to update host'),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const toggleMutation = useMutation({
@@ -357,18 +357,23 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
     e.preventDefault();
     setFormError('');
     if (!inboundId) {
-      setFormError('Target inbound is required');
+      setFormError(t.requiredField.replace('{field}', t.inbound));
       return;
     }
     if (!address.trim()) {
-      setFormError('Connection address is required');
+      setFormError(t.requiredField.replace('{field}', t.hosts.address));
+      return;
+    }
+    const portNum = port.trim() === '' ? 0 : Number(port);
+    if (!Number.isInteger(portNum) || portNum < 0 || portNum > 65535) {
+      setFormError(t.invalidPort);
       return;
     }
     if (xhttpExtraJson.trim()) {
       try {
         JSON.parse(xhttpExtraJson.trim());
       } catch {
-        setFormError('XHTTP Extra JSON must be valid JSON');
+        setFormError(t.invalidJson);
         return;
       }
     }
@@ -377,7 +382,7 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
       inbound_id: Number(inboundId),
       remark: remark.trim(),
       address: address.trim(),
-      port: Number(port) || 0,
+      port: portNum,
       security,
       sni: sni.trim(),
       http_host: httpHost.trim(),
@@ -472,7 +477,7 @@ export function HostsPage({ currentAdmin }: HostsPageProps) {
       </div>
 
       {groupedByInbound.length === 0 ? (
-        <Card className="p-8 text-center text-xs text-inkMuted">{t.inbounds.noInbounds}</Card>
+        <Card className="p-8 text-center text-xs text-inkMuted">{inboundsQuery.isLoading || hostsQuery.isLoading ? t.loading : inboundsQuery.isError || hostsQuery.isError ? t.loadFailed : t.inbounds.noInbounds}</Card>
       ) : (
         <div className="space-y-4">
           {groupedByInbound.map(({ inbound, hosts: groupHosts }) => (

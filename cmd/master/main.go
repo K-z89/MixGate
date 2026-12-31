@@ -20,7 +20,7 @@ import (
 	"mixgate/internal/config"
 	"mixgate/internal/crypto"
 	"mixgate/internal/database"
-	"mixgate/internal/models"
+	"mixgate/internal/initialadmin"
 	"mixgate/internal/nginxmgr"
 	"mixgate/internal/panelpoller"
 	"mixgate/internal/pki"
@@ -304,70 +304,24 @@ func loadOrCreateJWTSecret(ctx context.Context, store *database.Store, envSecret
 }
 
 func bootstrapSuperAdmin(ctx context.Context, store *database.Store, cfg *config.Config, out io.Writer) error {
-	count, err := store.CountAdmins(ctx)
+	creds, created, err := initialadmin.CreateIfNone(ctx, store, "startup")
 	if err != nil {
 		return err
 	}
-	if count > 0 {
+	if !created || creds == nil {
 		return nil
 	}
-
-	username := "admin"
-	password, err := crypto.RandomPassword(20)
-	if err != nil {
-		return err
-	}
-	customPath, err := config.RandomCustomPath()
-	if err != nil {
-		return err
-	}
-	passHash, err := crypto.HashPassword(password)
-	if err != nil {
-		return err
-	}
-
-	admin := &models.Admin{
-		Username:     username,
-		PasswordHash: passHash,
-		Role:         models.RoleSuperAdmin,
-		CustomPath:   customPath,
-		Permissions: models.AdminPermissions{
-			AllowedNodes:       []int64{},
-			AllowedInbounds:    []int64{},
-			CanCreateClient:    true,
-			CanEditClient:      true,
-			CanDeleteClient:    true,
-			CanManageNodes:     true,
-			CanViewStats:       true,
-			CanManageInbounds:  true,
-			CanManageOutbounds: true,
-			CanManageRouting:   true,
-			CanViewDocs:        true,
-		},
-		Enabled: true,
-	}
-
-	id, err := store.CreateAdmin(ctx, admin)
-	if err != nil {
-		return err
-	}
-
-	_ = store.InsertAuditLog(ctx, &id, "system.bootstrap", "admin", fmt.Sprintf("%d", id), "127.0.0.1", map[string]any{
-		"username":    username,
-		"custom_path": customPath,
-	})
-
 	if out == nil {
 		out = os.Stdout
 	}
 	fmt.Fprintln(out, "========================================================")
 	fmt.Fprintln(out, " MixGate Initial Super-Admin Credentials (One-Time View)")
 	fmt.Fprintln(out, "========================================================")
-	fmt.Fprintf(out, " Panel URL Path : %s\n", customPath)
+	fmt.Fprintf(out, " Panel URL Path : %s\n", creds.CustomPath)
 	fmt.Fprintf(out, " Panel Port     : %d\n", cfg.PanelPort)
 	fmt.Fprintf(out, " Sub Port       : %d\n", cfg.SubPort)
-	fmt.Fprintf(out, " Username       : %s\n", username)
-	fmt.Fprintf(out, " Password       : %s\n", password)
+	fmt.Fprintf(out, " Username       : %s\n", creds.Username)
+	fmt.Fprintf(out, " Password       : %s\n", creds.Password)
 	fmt.Fprintln(out, "========================================================")
 	return nil
 }

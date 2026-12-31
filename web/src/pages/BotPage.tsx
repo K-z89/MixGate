@@ -15,7 +15,8 @@ import {
   Warning,
   WarningCircle,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
+import { copyToClipboard, emitErrorToast } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import type { BotLauncherStatus } from '../types';
 import { Badge, Button, Card, Input, Modal, StatusDot } from '../components/ui/Primitives';
@@ -67,11 +68,15 @@ export function BotPage() {
   const [retryInstallMode, setRetryInstallMode] = useState(false);
 
   const hydratedRef = useRef(false);
+  const statusSeqRef = useRef(0);
+  const logsSeqRef = useRef(0);
 
   const fetchStatus = useCallback(async (silent = false) => {
+    const seq = ++statusSeqRef.current;
     if (!silent) setLoading(true);
     try {
       const data = await api.getBotStatus();
+      if (seq !== statusSeqRef.current) return;
       setStatus(data);
       if (!hydratedRef.current && (data.installed || data.config.admin_ids)) {
         setAdminIds(data.config.admin_ids || '');
@@ -84,24 +89,32 @@ export function BotPage() {
       }
       setError('');
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : t.bot.loadError;
+      if (seq !== statusSeqRef.current) return;
+      const msg = localizedErrorMessage(err, t.bot.loadError);
       setError(msg);
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && seq === statusSeqRef.current) setLoading(false);
     }
   }, [t.bot.loadError]);
 
   const fetchLogs = useCallback(async (silent = false) => {
+    const seq = ++logsSeqRef.current;
     if (!silent) setLogsLoading(true);
     try {
-      const res = await api.getBotLogs(Number(logCount) || 100);
+      const parsed = Number(logCount);
+      const lines = Number.isFinite(parsed) ? Math.min(500, Math.max(20, Math.trunc(parsed))) : 100;
+      const res = await api.getBotLogs(lines);
+      if (seq !== logsSeqRef.current) return;
       setLogLines(res.lines || []);
-    } catch {
-      setLogLines([]);
+    } catch (err) {
+      if (seq !== logsSeqRef.current) return;
+      if (!silent) {
+        emitErrorToast(localizedErrorMessage(err, t.operationFailed));
+      }
     } finally {
-      if (!silent) setLogsLoading(false);
+      if (!silent && seq === logsSeqRef.current) setLogsLoading(false);
     }
-  }, [logCount]);
+  }, [logCount, t.operationFailed]);
 
   useEffect(() => {
     void fetchStatus(false);
@@ -126,6 +139,7 @@ export function BotPage() {
 
   const handleInstall = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting || busyAction) return;
     setError('');
     setNotice('');
     setSubmitting(true);
@@ -143,13 +157,14 @@ export function BotPage() {
       hydratedRef.current = true;
       setNotice(t.bot.installStarted);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t.bot.installFailed);
+      setError(localizedErrorMessage(err, t.bot.installFailed));
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleSaveConfig = async (rotateKey = false) => {
+    if (submitting || busyAction) return;
     setError('');
     setNotice('');
     setBusyAction(rotateKey ? 'rotate' : 'save');
@@ -167,13 +182,14 @@ export function BotPage() {
       setGeminiApiKey('');
       setNotice(rotateKey ? t.bot.keyRotatedOk : t.bot.configSavedOk);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t.bot.saveConfigFailed);
+      setError(localizedErrorMessage(err, t.bot.saveConfigFailed));
     } finally {
       setBusyAction('');
     }
   };
 
   const handleServiceAction = async (action: 'start' | 'stop' | 'restart' | 'update' | 'uninstall') => {
+    if (submitting || busyAction) return;
     setError('');
     setNotice('');
     setBusyAction(action);
@@ -190,19 +206,17 @@ export function BotPage() {
         setNotice(t.bot.serviceActionOk);
       }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : t.bot.actionFailed);
+      setError(localizedErrorMessage(err, t.bot.actionFailed));
     } finally {
       setBusyAction('');
     }
   };
 
   const handleCopyLogs = async () => {
-    try {
-      await navigator.clipboard.writeText(logLines.join('\n'));
-      setCopiedLogs(true);
+    const ok = await copyToClipboard(logLines.join('\n'));
+    setCopiedLogs(ok);
+    if (ok) {
       window.setTimeout(() => setCopiedLogs(false), 1800);
-    } catch {
-      setCopiedLogs(false);
     }
   };
 

@@ -219,7 +219,6 @@ func TestManagedHostsCRUDAndMultiHostExports(t *testing.T) {
 			"interface_name": "wg0",
 			"address_cidr":   "10.66.66.1/24",
 			"mtu":            1420,
-			"public_key":     "server-pub-key",
 		},
 	})
 	if wgRec.Code != http.StatusCreated {

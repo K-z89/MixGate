@@ -532,7 +532,7 @@ func (s *Store) ApplyClientInboundDeltaTelemetry(
 		return 0, false, "", "", err
 	}
 	clientName = c.EmailOrName
-	rawDeltaBytes := deltaRxBytes + deltaTxBytes
+	rawDeltaBytes := saturatingAddInt64(deltaRxBytes, deltaTxBytes)
 	coeffInboundID := inboundID
 	if coeffInboundID <= 0 {
 		coeffInboundID = c.InboundID
@@ -540,8 +540,8 @@ func (s *Store) ApplyClientInboundDeltaTelemetry(
 	effCoeff, _ := s.EffectiveCoefficientForInbound(ctx, coeffInboundID)
 	scaledRxBytes := scaleBytesByCoefficient(deltaRxBytes, effCoeff)
 	scaledTxBytes := scaleBytesByCoefficient(deltaTxBytes, effCoeff)
-	deltaBytes = scaledRxBytes + scaledTxBytes
-	newUsed := c.TrafficUsedBytes + deltaBytes
+	deltaBytes = saturatingAddInt64(scaledRxBytes, scaledTxBytes)
+	newUsed := saturatingAddInt64(c.TrafficUsedBytes, deltaBytes)
 
 	now := time.Now().UTC()
 	firstConn := c.FirstConnectedAt
@@ -592,16 +592,22 @@ func (s *Store) ApplyClientInboundDeltaTelemetry(
 		ipsToStore = c.OnlineIPs
 	}
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, "", clientName, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	if inboundID > 0 && deltaBytes > 0 {
-		_, _ = s.exec(ctx, `
+		if _, err := s.txExec(ctx, tx, `
 			UPDATE client_inbounds
 			SET upload_bytes = upload_bytes + ?,
 				download_bytes = download_bytes + ?
 			WHERE client_id = ? AND inbound_id = ?
-		`, scaledTxBytes, scaledRxBytes, clientID, inboundID)
+		`, scaledTxBytes, scaledRxBytes, clientID, inboundID); err != nil {
+			return 0, false, "", clientName, err
+		}
 	}
-
-	_, err = s.exec(ctx, `
+	res, err := s.txExec(ctx, tx, `
 		UPDATE clients
 		SET traffic_used_bytes = traffic_used_bytes + ?,
 			upload_bytes = upload_bytes + ?,
@@ -612,27 +618,35 @@ func (s *Store) ApplyClientInboundDeltaTelemetry(
 			last_handshake = ?,
 			first_connected_at = ?,
 			expiry_time = ?,
-			enabled = ?
+			enabled = CASE WHEN ? = 1 THEN 0 ELSE enabled END
 		WHERE id = ?
-	`, deltaBytes, scaledTxBytes, scaledRxBytes, boolToInt(online), lastOnlineVal, marshalStringList(ipsToStore), handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
+	`, deltaBytes, scaledTxBytes, scaledRxBytes, boolToInt(online), lastOnlineVal, marshalStringList(ipsToStore), handshakeVal, firstConnVal, expiryVal, boolToInt(c.Enabled && !enabled), clientID)
 	if err != nil {
 		return 0, false, "", clientName, err
 	}
-
+	if _, err := res.RowsAffected(); err != nil {
+		return 0, false, "", clientName, err
+	}
 	if inboundID > 0 && deltaBytes > 0 {
-		_, _ = s.exec(ctx, `
+		if _, err := s.txExec(ctx, tx, `
 			UPDATE inbounds
 			SET used_bytes = used_bytes + ?
 			WHERE id = ?
-		`, deltaBytes, inboundID)
-	}
-
-	if deltaBytes > 0 {
-		_, _ = s.exec(ctx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID)
-		if s.enforceResellerTrafficCap(ctx, c.AdminID) && enabled {
-			autoDisabled = true
-			disableReason = "quota_reached"
+		`, deltaBytes, inboundID); err != nil {
+			return 0, false, "", clientName, err
 		}
+	}
+	if deltaBytes > 0 {
+		if _, err := s.txExec(ctx, tx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID); err != nil {
+			return 0, false, "", clientName, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, "", clientName, err
+	}
+	if deltaBytes > 0 && s.enforceResellerTrafficCap(ctx, c.AdminID) && enabled {
+		autoDisabled = true
+		disableReason = "quota_reached"
 	}
 	return deltaBytes, autoDisabled, disableReason, clientName, nil
 }
@@ -648,6 +662,25 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 	if inboundID <= 0 {
 		return s.ApplyClientTelemetryDetailed(ctx, clientID, rxBytes, txBytes, online, handshake)
 	}
+	for attempt := 0; attempt < 8; attempt++ {
+		deltaBytes, autoDisabled, disableReason, clientName, err = s.applyClientInboundTelemetryDetailedOnce(ctx, clientID, inboundID, rxBytes, txBytes, online, handshake)
+		if !errors.Is(err, errTelemetryConflict) {
+			return deltaBytes, autoDisabled, disableReason, clientName, err
+		}
+	}
+	return 0, false, "", clientName, errTelemetryConflict
+}
+
+func (s *Store) applyClientInboundTelemetryDetailedOnce(
+	ctx context.Context,
+	clientID int64,
+	inboundID int64,
+	rxBytes, txBytes int64,
+	online bool,
+	handshake *time.Time,
+) (deltaBytes int64, autoDisabled bool, disableReason string, clientName string, err error) {
+	rxBytes = clampCounter(rxBytes)
+	txBytes = clampCounter(txBytes)
 	c, err := s.GetClientByID(ctx, clientID)
 	if err != nil {
 		return 0, false, "", "", err
@@ -684,12 +717,12 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 	if deltaTx < 0 {
 		deltaTx = 0
 	}
-	rawDeltaBytes := deltaRx + deltaTx
+	rawDeltaBytes := saturatingAddInt64(deltaRx, deltaTx)
 	effCoeff, _ := s.EffectiveCoefficientForInbound(ctx, inboundID)
 	scaledRx := scaleBytesByCoefficient(deltaRx, effCoeff)
 	scaledTx := scaleBytesByCoefficient(deltaTx, effCoeff)
-	deltaBytes = scaledRx + scaledTx
-	newUsed := c.TrafficUsedBytes + deltaBytes
+	deltaBytes = saturatingAddInt64(scaledRx, scaledTx)
+	newUsed := saturatingAddInt64(c.TrafficUsedBytes, deltaBytes)
 
 	now := time.Now().UTC()
 	firstConn := c.FirstConnectedAt
@@ -733,17 +766,31 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 		lastOnlineVal = c.LastOnlineAt.UTC().Format(time.RFC3339)
 	}
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, "", clientName, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	if hasJoinRow {
-		_, _ = s.exec(ctx, `
+		res, jErr := s.txExec(ctx, tx, `
 			UPDATE client_inbounds
 			SET last_rx_bytes = ?, last_tx_bytes = ?,
 				upload_bytes = upload_bytes + ?,
 				download_bytes = download_bytes + ?
-			WHERE client_id = ? AND inbound_id = ?
-		`, rxBytes, txBytes, scaledTx, scaledRx, clientID, inboundID)
+			WHERE client_id = ? AND inbound_id = ? AND last_rx_bytes = ? AND last_tx_bytes = ?
+		`, rxBytes, txBytes, scaledTx, scaledRx, clientID, inboundID, prevRx, prevTx)
+		if jErr != nil {
+			return 0, false, "", clientName, jErr
+		}
+		affected, aErr := res.RowsAffected()
+		if aErr != nil {
+			return 0, false, "", clientName, aErr
+		}
+		if affected == 0 {
+			return 0, false, "", clientName, errTelemetryConflict
+		}
 	}
-
-	_, err = s.exec(ctx, `
+	res, err := s.txExec(ctx, tx, `
 		UPDATE clients
 		SET traffic_used_bytes = traffic_used_bytes + ?,
 			upload_bytes = upload_bytes + ?,
@@ -755,27 +802,33 @@ func (s *Store) ApplyClientInboundTelemetryDetailed(
 			last_handshake = ?,
 			first_connected_at = ?,
 			expiry_time = ?,
-			enabled = ?
+			enabled = CASE WHEN ? = 1 THEN 0 ELSE enabled END
 		WHERE id = ?
-	`, deltaBytes, scaledTx, scaledRx, inboundID, rxBytes, inboundID, txBytes, boolToInt(online), lastOnlineVal, handshakeVal, firstConnVal, expiryVal, boolToInt(enabled), clientID)
+	`, deltaBytes, scaledTx, scaledRx, inboundID, rxBytes, inboundID, txBytes, boolToInt(online), lastOnlineVal, handshakeVal, firstConnVal, expiryVal, boolToInt(c.Enabled && !enabled), clientID)
 	if err != nil {
 		return 0, false, "", clientName, err
 	}
-
-	if inboundID > 0 && deltaBytes > 0 {
-		_, _ = s.exec(ctx, `
+	if _, err := res.RowsAffected(); err != nil {
+		return 0, false, "", clientName, err
+	}
+	if deltaBytes > 0 {
+		if _, err := s.txExec(ctx, tx, `
 			UPDATE inbounds
 			SET used_bytes = used_bytes + ?
 			WHERE id = ?
-		`, deltaBytes, inboundID)
-	}
-
-	if deltaBytes > 0 {
-		_, _ = s.exec(ctx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID)
-		if s.enforceResellerTrafficCap(ctx, c.AdminID) && enabled {
-			autoDisabled = true
-			disableReason = "quota_reached"
+		`, deltaBytes, inboundID); err != nil {
+			return 0, false, "", clientName, err
 		}
+		if _, err := s.txExec(ctx, tx, "UPDATE admins SET traffic_used_bytes = traffic_used_bytes + ? WHERE id = ?", deltaBytes, c.AdminID); err != nil {
+			return 0, false, "", clientName, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, "", clientName, err
+	}
+	if deltaBytes > 0 && s.enforceResellerTrafficCap(ctx, c.AdminID) && enabled {
+		autoDisabled = true
+		disableReason = "quota_reached"
 	}
 	return deltaBytes, autoDisabled, disableReason, clientName, nil
 }

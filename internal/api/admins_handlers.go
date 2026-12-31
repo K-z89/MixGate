@@ -38,14 +38,64 @@ type resetPasswordRequest struct {
 	NewPassword string `json:"new_password"`
 }
 
+func validateAdminUsername(username string) error {
+	if len([]rune(username)) < 3 || len([]rune(username)) > 64 {
+		return errors.New("username must be between 3 and 64 characters")
+	}
+	for _, r := range username {
+		if r < 33 || r == 127 || r == '/' || r == '\\' {
+			return errors.New("username must not contain whitespace, control characters, or slashes")
+		}
+	}
+	return nil
+}
+
+func validateAdminPermissions(permissions *models.AdminPermissions) error {
+	normalizeIDs := func(ids []int64) ([]int64, error) {
+		if len(ids) > 1000 {
+			return nil, errors.New("allowed node and inbound lists must contain at most 1000 entries")
+		}
+		seen := make(map[int64]bool, len(ids))
+		out := make([]int64, 0, len(ids))
+		for _, id := range ids {
+			if id <= 0 {
+				return nil, errors.New("allowed node and inbound ids must be positive")
+			}
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+		return out, nil
+	}
+	var err error
+	permissions.AllowedNodes, err = normalizeIDs(permissions.AllowedNodes)
+	if err != nil {
+		return err
+	}
+	permissions.AllowedInbounds, err = normalizeIDs(permissions.AllowedInbounds)
+	return err
+}
+
+func validateAdminQuotas(trafficLimitBytes int64, maxClients int64) error {
+	if trafficLimitBytes < 0 || maxClients < 0 || maxClients > 1000000 {
+		return errors.New("quota limits are out of range")
+	}
+	return nil
+}
+
 func (s *Server) handleListAdmins(w http.ResponseWriter, r *http.Request) {
 	admins, err := s.store.ListAdmins(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list admins")
 		return
 	}
+	page, ok := paginateList(w, r, admins)
+	if !ok {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"admins": admins,
+		"admins": page,
 	})
 }
 
@@ -57,8 +107,8 @@ func (s *Server) handleCreateAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	username := strings.TrimSpace(req.Username)
-	if len(username) < 3 || len(username) > 64 {
-		writeError(w, http.StatusBadRequest, "username must be between 3 and 64 characters")
+	if err := validateAdminUsername(username); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -68,8 +118,12 @@ func (s *Server) handleCreateAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.TrafficLimitBytes < 0 || req.MaxClients < 0 {
-		writeError(w, http.StatusBadRequest, "quota limits must be 0 (unlimited) or positive")
+	if err := validateAdminQuotas(req.TrafficLimitBytes, req.MaxClients); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := validateAdminPermissions(&req.Permissions); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -88,13 +142,6 @@ func (s *Server) handleCreateAdmin(w http.ResponseWriter, r *http.Request) {
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
-	}
-
-	if req.Permissions.AllowedNodes == nil {
-		req.Permissions.AllowedNodes = []int64{}
-	}
-	if req.Permissions.AllowedInbounds == nil {
-		req.Permissions.AllowedInbounds = []int64{}
 	}
 
 	admin := &models.Admin{
@@ -151,8 +198,8 @@ func (s *Server) handleUpdateAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	username := strings.TrimSpace(req.Username)
-	if len(username) < 3 || len(username) > 64 {
-		writeError(w, http.StatusBadRequest, "username must be between 3 and 64 characters")
+	if err := validateAdminUsername(username); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -162,8 +209,12 @@ func (s *Server) handleUpdateAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.TrafficLimitBytes < 0 || req.MaxClients < 0 {
-		writeError(w, http.StatusBadRequest, "quota limits must be 0 (unlimited) or positive")
+	if err := validateAdminQuotas(req.TrafficLimitBytes, req.MaxClients); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := validateAdminPermissions(&req.Permissions); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -175,6 +226,10 @@ func (s *Server) handleUpdateAdmin(w http.ResponseWriter, r *http.Request) {
 
 	if existing.Role == models.RoleSuperAdmin && !req.Enabled {
 		writeError(w, http.StatusBadRequest, "cannot disable super admin account")
+		return
+	}
+	if existing.Role == models.RoleSuperAdmin && expiresAt != nil && !expiresAt.After(time.Now().UTC()) {
+		writeError(w, http.StatusBadRequest, "super admin expiry must be in the future")
 		return
 	}
 

@@ -38,6 +38,7 @@ const (
 	streamLinkTestV2 byte = 0x17
 
 	maxDatagramSize = 65507
+	maxUDPSessions  = 8192
 )
 
 func clientAuthHandshake(conn net.Conn, psk string) error {
@@ -103,6 +104,9 @@ func writeAll(w io.Writer, data []byte) error {
 		n, err := w.Write(data)
 		if err != nil {
 			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
 		}
 		data = data[n:]
 	}
@@ -454,6 +458,9 @@ func (r *reverseRunner) acceptLoop(ln net.Listener, mode string, useMux bool) {
 				if r.ctx.Err() != nil {
 					return
 				}
+				if !sleepCtx(r.ctx, 100*time.Millisecond) {
+					return
+				}
 				continue
 			}
 			if kSess, ok := conn.(*kcp.UDPSession); ok {
@@ -635,6 +642,9 @@ func (r *reverseRunner) startIranTCPListenerFor(fwd agenthub.SyncTunnelForward) 
 				if r.ctx.Err() != nil {
 					return
 				}
+				if !sleepCtx(r.ctx, 100*time.Millisecond) {
+					return
+				}
 				continue
 			}
 			if r.isTrafficLimitReached() {
@@ -666,25 +676,34 @@ func (r *reverseRunner) startIranTCPListenerFor(fwd agenthub.SyncTunnelForward) 
 	return nil
 }
 
+type countingWriter struct {
+	w     io.Writer
+	total *atomic.Int64
+	stats *tunnelRuntimeStats
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	if n > 0 {
+		c.total.Add(int64(n))
+		if c.stats != nil {
+			c.stats.setError("")
+		}
+	}
+	return n, err
+}
+
 func bridgeTCPWithStats(ctx context.Context, userConn, stream net.Conn, stats *tunnelRuntimeStats) {
 	done := make(chan struct{}, 2)
 	go func() {
-		n, _ := io.Copy(stream, userConn)
-		if n > 0 {
-			stats.rxBytes.Add(n)
-			stats.setError("")
-		}
+		_, _ = io.Copy(&countingWriter{w: stream, total: &stats.rxBytes, stats: stats}, userConn)
 		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 		done <- struct{}{}
 	}()
 	go func() {
-		n, _ := io.Copy(userConn, stream)
-		if n > 0 {
-			stats.txBytes.Add(n)
-			stats.setError("")
-		}
+		_, _ = io.Copy(&countingWriter{w: userConn, total: &stats.txBytes, stats: stats}, stream)
 		if cw, ok := userConn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
@@ -693,10 +712,21 @@ func bridgeTCPWithStats(ctx context.Context, userConn, stream net.Conn, stats *t
 	select {
 	case <-done:
 	case <-ctx.Done():
+		_ = userConn.Close()
+		_ = stream.Close()
+		<-done
+		<-done
+		return
+	}
+	grace := time.NewTimer(30 * time.Second)
+	defer grace.Stop()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-grace.C:
 	}
 	_ = userConn.Close()
 	_ = stream.Close()
-	<-done
 }
 
 func (r *reverseRunner) startIranUDPListener() error {
@@ -769,6 +799,12 @@ func (r *reverseRunner) startIranUDPListenerFor(fwd agenthub.SyncTunnelForward) 
 			sessMu.RUnlock()
 
 			if !ok {
+				sessMu.RLock()
+				sessionCount := len(sessions)
+				sessMu.RUnlock()
+				if sessionCount >= maxUDPSessions {
+					continue
+				}
 				st, aErr := r.acquireIranStreamFor(r.ctx, streamUDP, fwd.TargetPort)
 				if aErr != nil {
 					r.stats.setError(aErr.Error())
@@ -962,8 +998,11 @@ func (r *reverseRunner) maintainForeignSMUX() {
 		}
 		r.stats.activeConns.Add(1)
 		go func(s *smux.Session) {
-			<-r.ctx.Done()
-			_ = s.Close()
+			select {
+			case <-r.ctx.Done():
+				_ = s.Close()
+			case <-s.CloseChan():
+			}
 		}(sess)
 
 		for {
@@ -1038,16 +1077,27 @@ func (r *reverseRunner) maintainForeignPoolSlot() {
 }
 
 func (r *reverseRunner) waitPoolCommand(conn net.Conn) (byte, bool) {
-	go func() {
-		<-r.ctx.Done()
-		_ = conn.Close()
-	}()
 	var b [1]byte
+	idleLimit := time.Duration(r.preset.HeartbeatSec*4) * time.Second
+	if idleLimit <= 0 {
+		idleLimit = time.Minute
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-r.ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+	lastActivity := time.Now()
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(time.Duration(r.preset.HeartbeatSec*4) * time.Second))
+		_ = conn.SetReadDeadline(lastActivity.Add(idleLimit))
 		if _, err := io.ReadFull(conn, b[:]); err != nil {
 			return 0, false
 		}
+		lastActivity = time.Now()
 		if b[0] == streamKeepalive {
 			continue
 		}

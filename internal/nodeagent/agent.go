@@ -176,6 +176,7 @@ type Agent struct {
 	wgMgr          *wg.Manager
 	xrayMgr        *xray.Manager
 	torMgr         *tor.Manager
+	torMgrMu       sync.Mutex
 	testSem        chan struct{}
 	mtMgr          *mtproto.Manager
 	classicMgr     *classicvpn.Manager
@@ -199,6 +200,7 @@ type Agent struct {
 	restartTunnelsFn         func() error
 	stopEnginesFn            func()
 	heartbeatFn              func() agenthub.Envelope
+	heartbeatTracker         agenthub.HeartbeatTracker
 	ensureEngineFn           func(context.Context)
 	connectFn                func(context.Context) (bool, error)
 
@@ -515,7 +517,7 @@ func (a *Agent) heartbeatEnvelope() agenthub.Envelope {
 	if a.heartbeatFn != nil {
 		return a.heartbeatFn()
 	}
-	return a.buildHeartbeatEnvelope()
+	return a.heartbeatTracker.Next(a.buildHeartbeatEnvelope)
 }
 
 func sendSyncAck(sendEnvelope func(agenthub.Envelope) error, seq int64, ack agenthub.SyncAckPayload) {
@@ -535,7 +537,19 @@ func (a *Agent) reconcileEngines(state agenthub.SyncStatePayload) error {
 		return a.reconcileStateFn(state)
 	}
 	var errs []string
-	if err := a.torManager().Reconcile(state.Outbounds); err != nil {
+	priority := make(map[int64]bool)
+	for _, rule := range state.RoutingRules {
+		if !rule.Enabled {
+			continue
+		}
+		if rule.OutboundID != nil {
+			priority[*rule.OutboundID] = true
+		}
+		if rule.WARPOutboundID != nil {
+			priority[*rule.WARPOutboundID] = true
+		}
+	}
+	if err := a.torManager().ReconcilePrioritized(state.Outbounds, priority); err != nil {
 		errs = append(errs, "tor: "+err.Error())
 	}
 	if err := a.wgMgr.Reconcile(state.Inbounds); err != nil {
@@ -568,10 +582,12 @@ func (a *Agent) reconcileEngines(state agenthub.SyncStatePayload) error {
 }
 
 func (a *Agent) torManager() *tor.Manager {
-	if a.torMgr != nil {
-		return a.torMgr
+	a.torMgrMu.Lock()
+	defer a.torMgrMu.Unlock()
+	if a.torMgr == nil {
+		a.torMgr = tor.NewManager(a.dataDir)
 	}
-	return tor.NewManager(a.dataDir)
+	return a.torMgr
 }
 
 func (a *Agent) handleTestOutbound(ctx context.Context, req agenthub.TestOutboundRequestPayload) agenthub.TestOutboundResponsePayload {
@@ -1083,7 +1099,12 @@ func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
 		if !agenthub.IsAllowedMessageType(env.Type) {
 			continue
 		}
-		if env.Type == agenthub.TypeSyncState {
+		if env.Type == agenthub.TypeHeartbeatAck {
+			var ack agenthub.HeartbeatAckPayload
+			if err := json.Unmarshal(env.Payload, &ack); err == nil {
+				a.heartbeatTracker.Ack(ack.HeartbeatID)
+			}
+		} else if env.Type == agenthub.TypeSyncState {
 			a.enqueueSyncState(env, sendEnvelope)
 		} else if env.Type == agenthub.TypeProbeReality {
 			var probeReq agenthub.ProbeRealityRequestPayload
@@ -1133,7 +1154,7 @@ func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
 					Type:    agenthub.TypeInstallEngineResult,
 					Payload: respRaw,
 				})
-				_ = sendEnvelope(a.buildHeartbeatEnvelope())
+				_ = sendEnvelope(a.heartbeatEnvelope())
 			}(instReq)
 		} else if env.Type == agenthub.TypeProbeNetwork {
 			var netReq agenthub.ProbeNetworkRequestPayload
@@ -1200,7 +1221,7 @@ func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
 					Seq:     seq,
 					Payload: ackRaw,
 				})
-				_ = sendEnvelope(a.buildHeartbeatEnvelope())
+				_ = sendEnvelope(a.heartbeatEnvelope())
 			}(env.Seq, xrayReq.Version, xrayReq.MasterArtifactURL)
 		} else if env.Type == agenthub.TypeQueryXrayConfig {
 			var cfgReq agenthub.QueryXrayConfigRequestPayload
@@ -1289,6 +1310,7 @@ func (a *Agent) handleSelfUpdate(ctx context.Context, req agenthub.SelfUpdatePay
 		MasterArtifactURL: masterArtifactURL,
 		MasterHTTPClient:  masterClient,
 		OnStatus:          reportStatus,
+		VerifyInstalled:   selfupdate.VerifyVersionOutput(req.TargetVersion),
 	})
 	if err != nil {
 		a.recordError("self-update: " + err.Error())
@@ -1369,6 +1391,7 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 	}
 
 	hb := agenthub.HeartbeatPayload{
+		HeartbeatID:       agenthub.NewHeartbeatID(),
 		AgentVersion:      AgentVersion,
 		AgentArch:         runtime.GOARCH,
 		CPUUsage:          snap.CPUUsage,
@@ -1407,6 +1430,10 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 			TorRunning:     torSt.Running,
 			TorSocksPort:   torSt.SocksPort,
 			TorError:       torSt.Error,
+			TorInstances:   torSt.Instances,
+			TorDesired:     torSt.Desired,
+			TorQueued:      torSt.Queued,
+			TorCapacity:    torSt.Capacity,
 			ActiveInbounds: activeInbounds,
 			UptimeSec:      snap.UptimeSec,
 			OSUptimeSec:    snap.UptimeSec,

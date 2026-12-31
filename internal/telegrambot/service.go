@@ -111,12 +111,25 @@ func (s *Service) HandleEvent(e events.Event) {
 		s.mu.Unlock()
 		return
 	}
-	s.lastAlert[dedupKey] = now
 	for k, t := range s.lastAlert {
 		if now.Sub(t) > 24*time.Hour {
 			delete(s.lastAlert, k)
 		}
 	}
+	if len(s.lastAlert) >= 10000 {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, t := range s.lastAlert {
+			if first || t.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = t
+				first = false
+			}
+		}
+		delete(s.lastAlert, oldestKey)
+	}
+	s.lastAlert[dedupKey] = now
 	s.mu.Unlock()
 
 	text := fmt.Sprintf("%s <b>%s</b>\n%s\n<i>%s</i>", alertIcon(e.Type), html.EscapeString(e.Title), html.EscapeString(e.Message), html.EscapeString(e.At.UTC().Format("2006-01-02 15:04:05 UTC")))
@@ -169,7 +182,11 @@ func (s *Service) SendBackup(ctx context.Context) error {
 	filename := FormatBackupFilename(s.now(), cfg.BackupTimezone)
 	caption := FormatBackupCaption(ctx, s.store, s.version, cfg.BackupTimezone, res)
 	err = sendDocument(ctx, s.hc, cfg, filename, res.Data, caption)
-	s.logResult(ctx, "backup", filename+" sha256:"+res.SHA256[:16], err)
+	shaPrefix := res.SHA256
+	if len(shaPrefix) > 16 {
+		shaPrefix = shaPrefix[:16]
+	}
+	s.logResult(ctx, "backup", filename+" sha256:"+shaPrefix, err)
 	if err == nil {
 		_ = s.store.SetSetting(ctx, keyLastBackupAt, s.now().UTC().Format(time.RFC3339), false)
 	}
@@ -192,8 +209,9 @@ func (s *Service) Tick(ctx context.Context) {
 			scheduled := time.Date(local.Year(), local.Month(), local.Day(), h, m, 0, 0, loc)
 			last := s.store.GetSettingOrDefault(ctx, keyLastReportDate, "")
 			if !local.Before(scheduled) && last != today {
-				_ = s.store.SetSetting(ctx, keyLastReportDate, today, false)
-				_ = s.SendReport(ctx, true)
+				if err := s.SendReport(ctx, true); err == nil {
+					_ = s.store.SetSetting(ctx, keyLastReportDate, today, false)
+				}
 			}
 		}
 	}

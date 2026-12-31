@@ -1,0 +1,49 @@
+package api
+
+import (
+	"net/http"
+	"strconv"
+)
+
+func paginateList[T any](w http.ResponseWriter, r *http.Request, items []T) ([]T, bool) {
+	q := r.URL.Query()
+	rawLimit := q.Get("limit")
+	rawOffset := q.Get("offset")
+	if rawLimit == "" && rawOffset == "" {
+		return items, true
+	}
+	limit := 100
+	offset := 0
+	if rawLimit != "" {
+		v, err := strconv.Atoi(rawLimit)
+		if err != nil || v < 1 || v > 1000 {
+			writeError(w, http.StatusBadRequest, "limit must be between 1 and 1000")
+			return nil, false
+		}
+		limit = v
+	}
+	if rawOffset != "" {
+		v, err := strconv.Atoi(rawOffset)
+		if err != nil || v < 0 {
+			writeError(w, http.StatusBadRequest, "offset must be 0 or positive")
+			return nil, false
+		}
+		offset = v
+	}
+	total := len(items)
+	w.Header().Set("X-Total-Count", strconv.Itoa(total))
+	w.Header().Set("X-Limit", strconv.Itoa(limit))
+	w.Header().Set("X-Offset", strconv.Itoa(offset))
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	page := items[offset:end]
+	if page == nil {
+		page = []T{}
+	}
+	return page, true
+}

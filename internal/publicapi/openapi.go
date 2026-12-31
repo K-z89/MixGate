@@ -121,7 +121,7 @@ func BuildOpenAPISpec() map[string]any {
 		}
 	}
 
-	return map[string]any{
+	spec := map[string]any{
 		"openapi":           "3.1.0",
 		"jsonSchemaDialect": "https://spec.openapis.org/oas/3.1/dialect/base",
 		"info": map[string]any{
@@ -266,10 +266,27 @@ func BuildOpenAPISpec() map[string]any {
 			"/api/system/panel-version": map[string]any{
 				"post": map[string]any{
 					"tags":        []string{"Dashboard & System"},
-					"summary":     "Upgrade or downgrade mixgate-master to a specific release tag",
+					"summary":     "Start an asynchronous panel update job to a specific release tag; poll the status endpoint for progress, errors and remediation",
 					"operationId": "setPanelVersion",
 					"requestBody": jsonBody(objSchema(map[string]any{"version": map[string]any{"type": "string", "example": "v0.4.0"}}, "version")),
-					"responses":   withStd(map[string]any{"200": okJSON("Switch initiated", objSchema(map[string]any{"status": map[string]any{"type": "string"}}))}),
+					"responses":   withStd(map[string]any{"202": okJSON("Update job accepted", objSchema(map[string]any{"state": map[string]any{"type": "string"}, "target_version": map[string]any{"type": "string"}})), "409": okJSON("Update already running", objSchema(map[string]any{"state": map[string]any{"type": "string"}}))}),
+				},
+			},
+			"/api/system/panel-version/status": map[string]any{
+				"get": map[string]any{
+					"tags":        []string{"Dashboard & System"},
+					"summary":     "Panel update job progress, preflight, error code and exact root remediation command",
+					"operationId": "getPanelUpdateStatus",
+					"responses":   withStd(map[string]any{"200": okJSON("Update status", objSchema(map[string]any{"state": map[string]any{"type": "string"}, "target_version": map[string]any{"type": "string"}, "error": map[string]any{"type": "string"}, "remediation": map[string]any{"type": "string"}}))}),
+				},
+			},
+			"/api/settings/database/reset": map[string]any{
+				"post": map[string]any{
+					"tags":        []string{"Dashboard & System"},
+					"summary":     "Reset database to fresh-install state after mandatory encrypted pre-reset backup; SuperAdmin with step-up re-auth and typed confirmation",
+					"operationId": "resetDatabase",
+					"requestBody": jsonBody(objSchema(map[string]any{"confirmation": map[string]any{"type": "string", "example": "RESET DATABASE"}}, "confirmation")),
+					"responses":   withStd(map[string]any{"200": okJSON("Database reset; one-time initial credentials returned", objSchema(map[string]any{"backup_filename": map[string]any{"type": "string"}, "panel_path": map[string]any{"type": "string"}}))}),
 				},
 			},
 			"/api/settings/restart-panel": map[string]any{
@@ -315,6 +332,24 @@ func BuildOpenAPISpec() map[string]any {
 					"summary":     "Update all outdated connected agents to match Master version",
 					"operationId": "updateAllNodes",
 					"responses":   withStd(map[string]any{"200": okJSON("Batch update status", objSchema(map[string]any{"triggered": map[string]any{"type": "array"}, "skipped": map[string]any{"type": "array"}}))}),
+				},
+			},
+			"/api/nodes/{id}": map[string]any{
+				"delete": map[string]any{
+					"tags":        []string{"Nodes & Relays"},
+					"summary":     "Delete a node or relay and disconnect its agent",
+					"operationId": "deleteNode",
+					"parameters":  []map[string]any{idParam},
+					"responses":   withStd(map[string]any{"200": okJSON("Deleted", objSchema(map[string]any{"status": map[string]any{"type": "string"}}))}),
+				},
+			},
+			"/api/nodes/xray-version-all": map[string]any{
+				"post": map[string]any{
+					"tags":        []string{"Nodes & Relays"},
+					"summary":     "Install or switch Xray-core version on all connected node_mix servers",
+					"operationId": "setAllNodesXrayVersion",
+					"requestBody": jsonBody(objSchema(map[string]any{"version": map[string]any{"type": "string", "example": "latest"}}, "version")),
+					"responses":   withStd(map[string]any{"200": okJSON("Batch xray version switch status", objSchema(map[string]any{"triggered": map[string]any{"type": "array"}, "skipped": map[string]any{"type": "array"}}))}),
 				},
 			},
 			"/api/nodes/{id}/xray-version": map[string]any{
@@ -371,7 +406,7 @@ func BuildOpenAPISpec() map[string]any {
 					"summary":     "Restart Xray or tunnel engine on a connected node",
 					"operationId": "restartNodeEngine",
 					"parameters":  []map[string]any{idParam},
-					"requestBody": jsonBody(objSchema(map[string]any{"engine": map[string]any{"type": "string", "enum": []string{"all", "xray", "tunnels"}}})),
+					"requestBody": jsonBody(objSchema(map[string]any{"engine": map[string]any{"type": "string", "enum": []string{"all", "xray", "tunnels", "agent"}}})),
 					"responses":   withStd(map[string]any{"200": okJSON("Restart dispatched", objSchema(map[string]any{"status": map[string]any{"type": "string"}}))}),
 				},
 			},
@@ -391,6 +426,14 @@ func BuildOpenAPISpec() map[string]any {
 				},
 			},
 			"/api/tunnels/{id}": map[string]any{
+				"patch": map[string]any{
+					"tags":        []string{"Tunnels"},
+					"summary":     "Update tunnel engine, transport, ports, or limits and push immediate dual-side sync",
+					"operationId": "patchTunnel",
+					"parameters":  []map[string]any{idParam},
+					"requestBody": jsonBody(map[string]any{"$ref": "#/components/schemas/CreateTunnelRequest"}),
+					"responses":   withStd(map[string]any{"200": okJSON("Updated tunnel", objSchema(map[string]any{"tunnel": map[string]any{"$ref": "#/components/schemas/Tunnel"}}))}),
+				},
 				"put": map[string]any{
 					"tags":        []string{"Tunnels"},
 					"summary":     "Update tunnel engine, transport, ports, or limits and push immediate dual-side sync",
@@ -1262,4 +1305,347 @@ func BuildOpenAPISpec() map[string]any {
 			},
 		},
 	}
+
+	genericOperation := func(tag string, summary string, operationID string, hasBody bool) map[string]any {
+		operation := map[string]any{
+			"tags":        []string{tag},
+			"summary":     summary,
+			"operationId": operationID,
+			"responses": withStd(map[string]any{
+				"200": okJSON("Successful response", map[string]any{"type": "object", "additionalProperties": true}),
+				"201": okJSON("Created response", map[string]any{"type": "object", "additionalProperties": true}),
+				"400": errResp("Validation failed"),
+				"404": errResp("Resource not found"),
+				"409": errResp("Conflict"),
+			}),
+		}
+		if hasBody {
+			operation["requestBody"] = jsonBody(map[string]any{"type": "object", "additionalProperties": true})
+		}
+		return operation
+	}
+	additionalPaths := map[string]map[string]any{
+		"/api/admins": {
+			"get":  genericOperation("Auth & 2FA", "List panel admins", "panelListAdmins", false),
+			"post": genericOperation("Auth & 2FA", "Create panel admin", "panelCreateAdmin", true),
+		},
+		"/api/admins/{id}": {
+			"put":    genericOperation("Auth & 2FA", "Update panel admin", "panelUpdateAdmin", true),
+			"delete": genericOperation("Auth & 2FA", "Delete panel admin", "panelDeleteAdmin", false),
+		},
+		"/api/admins/{id}/password": {
+			"post": genericOperation("Auth & 2FA", "Reset panel admin password", "panelResetAdminPassword", true),
+		},
+		"/api/api-keys/{id}": {
+			"patch":  genericOperation("Public Bot API v1", "Update API key", "panelUpdateAPIKeyPatch", true),
+			"put":    genericOperation("Public Bot API v1", "Update API key", "panelUpdateAPIKeyPut", true),
+			"delete": genericOperation("Public Bot API v1", "Delete API key", "panelDeleteAPIKey", false),
+		},
+		"/api/audit-logs": {
+			"get": genericOperation("Dashboard & System", "List audit logs", "panelListAuditLogs", false),
+		},
+		"/api/auth/password": {
+			"post": genericOperation("Auth & 2FA", "Change own password", "authChangePassword", true),
+		},
+		"/api/bot/action": {
+			"post": genericOperation("Backups & Telegram", "Run sales bot service action", "botAction", true),
+		},
+		"/api/bot/config": {
+			"put": genericOperation("Backups & Telegram", "Update sales bot configuration", "botUpdateConfig", true),
+		},
+		"/api/bot/install": {
+			"post": genericOperation("Backups & Telegram", "Install sales bot", "botInstall", true),
+		},
+		"/api/bot/logs": {
+			"get": genericOperation("Backups & Telegram", "Read sales bot logs", "botLogs", false),
+		},
+		"/api/client-groups/{id}": {
+			"patch":  genericOperation("Clients & Groups", "Update client group", "panelUpdateClientGroupPatch", true),
+			"put":    genericOperation("Clients & Groups", "Update client group", "panelUpdateClientGroupPut", true),
+			"delete": genericOperation("Clients & Groups", "Delete client group", "panelDeleteClientGroup", false),
+		},
+		"/api/clients/bulk-create": {
+			"post": genericOperation("Clients & Groups", "Bulk create clients", "panelBulkCreateClients", true),
+		},
+		"/api/clients/{id}": {
+			"get":    genericOperation("Clients & Groups", "Get client", "panelGetClient", false),
+			"patch":  genericOperation("Clients & Groups", "Update client", "panelUpdateClientPatch", true),
+			"put":    genericOperation("Clients & Groups", "Update client", "panelUpdateClientPut", true),
+			"delete": genericOperation("Clients & Groups", "Delete client", "panelDeleteClient", false),
+		},
+		"/api/clients/{id}/reset-traffic": {
+			"post": genericOperation("Clients & Groups", "Reset client traffic", "panelResetClientTraffic", false),
+		},
+		"/api/clients/{id}/toggle": {
+			"post": genericOperation("Clients & Groups", "Toggle client", "panelToggleClient", false),
+		},
+		"/api/dashboard/stats": {
+			"get": genericOperation("Dashboard & System", "Get dashboard statistics", "panelDashboardStats", false),
+		},
+		"/api/federation-keys": {
+			"get":  genericOperation("Public Bot API v1", "List federation keys", "panelListFederationKeys", false),
+			"post": genericOperation("Public Bot API v1", "Create federation key", "panelCreateFederationKey", true),
+		},
+		"/api/federation-keys/{id}": {
+			"patch":  genericOperation("Public Bot API v1", "Update federation key", "panelUpdateFederationKey", true),
+			"delete": genericOperation("Public Bot API v1", "Delete federation key", "panelDeleteFederationKey", false),
+		},
+		"/api/federation/status": {
+			"get": genericOperation("Public Bot API v1", "Get federation status", "federationStatus", false),
+		},
+		"/api/federation/inbounds": {
+			"get":  genericOperation("Inbounds & Auto-Config", "List federation inbounds", "federationListInbounds", false),
+			"post": genericOperation("Inbounds & Auto-Config", "Create federation inbound", "federationCreateInbound", true),
+		},
+		"/api/federation/inbounds/{id}": {
+			"patch":  genericOperation("Inbounds & Auto-Config", "Update federation inbound", "federationUpdateInbound", true),
+			"delete": genericOperation("Inbounds & Auto-Config", "Delete federation inbound", "federationDeleteInbound", false),
+		},
+		"/api/federation/inbounds/{id}/toggle": {
+			"post": genericOperation("Inbounds & Auto-Config", "Toggle federation inbound", "federationToggleInbound", false),
+		},
+		"/api/federation/clients": {
+			"get":  genericOperation("Clients & Groups", "List federation clients", "federationListClients", false),
+			"post": genericOperation("Clients & Groups", "Create federation client", "federationCreateClient", true),
+		},
+		"/api/federation/clients/{id}": {
+			"patch":  genericOperation("Clients & Groups", "Update federation client", "federationUpdateClient", true),
+			"delete": genericOperation("Clients & Groups", "Delete federation client", "federationDeleteClient", false),
+		},
+		"/api/federation/clients/{id}/export": {
+			"get": genericOperation("Clients & Groups", "Export federation client", "federationExportClient", false),
+		},
+		"/api/federation/clients/{id}/reset-traffic": {
+			"post": genericOperation("Clients & Groups", "Reset federation client traffic", "federationResetClientTraffic", false),
+		},
+		"/api/federation/clients/{id}/toggle": {
+			"post": genericOperation("Clients & Groups", "Toggle federation client", "federationToggleClient", false),
+		},
+		"/api/federation/hosts": {
+			"get":  genericOperation("Hosts", "List federation hosts", "federationListHosts", false),
+			"post": genericOperation("Hosts", "Create federation host", "federationCreateHost", true),
+		},
+		"/api/federation/hosts/{id}": {
+			"patch":  genericOperation("Hosts", "Update federation host", "federationUpdateHost", true),
+			"delete": genericOperation("Hosts", "Delete federation host", "federationDeleteHost", false),
+		},
+		"/api/health": {
+			"get": genericOperation("Dashboard & System", "Panel health check", "panelHealth", false),
+		},
+		"/api/hosts/reorder": {
+			"post": genericOperation("Hosts", "Reorder inbound hosts", "panelReorderHosts", true),
+		},
+		"/api/hosts/{id}/toggle": {
+			"post": genericOperation("Hosts", "Toggle inbound host", "panelToggleHost", false),
+		},
+		"/api/inbounds/keygen": {
+			"post": genericOperation("Inbounds & Auto-Config", "Generate inbound key material", "panelInboundKeygen", true),
+		},
+		"/api/inbounds/{id}/reset-traffic": {
+			"post": genericOperation("Inbounds & Auto-Config", "Reset inbound traffic", "panelResetInboundTraffic", false),
+		},
+		"/api/openapi.json": {
+			"get": genericOperation("Dashboard & System", "Get OpenAPI specification", "panelOpenAPI", false),
+		},
+		"/api/outbounds/import": {
+			"post": genericOperation("Outbounds & Routing", "Import outbound configuration", "panelImportOutbound", true),
+		},
+		"/api/outbounds/import/preview": {
+			"post": genericOperation("Outbounds & Routing", "Preview outbound import", "panelPreviewOutboundImport", true),
+		},
+		"/api/outbounds/parse-uri": {
+			"post": genericOperation("Outbounds & Routing", "Parse outbound URI or WireGuard config", "panelParseOutboundURI", true),
+		},
+		"/api/outbounds/warp-register": {
+			"post": genericOperation("Outbounds & Routing", "Register Cloudflare WARP outbound", "panelRegisterWARP", true),
+		},
+		"/api/outbounds/{id}": {
+			"patch":  genericOperation("Outbounds & Routing", "Update outbound", "panelUpdateOutboundPatch", true),
+			"put":    genericOperation("Outbounds & Routing", "Update outbound", "panelUpdateOutboundPut", true),
+			"delete": genericOperation("Outbounds & Routing", "Delete outbound", "panelDeleteOutbound", false),
+		},
+		"/api/outbounds/{id}/test": {
+			"post": genericOperation("Outbounds & Routing", "Test outbound", "panelTestOutbound", false),
+		},
+		"/api/routing/{id}": {
+			"patch":  genericOperation("Outbounds & Routing", "Update routing rule", "panelUpdateRoutingPatch", true),
+			"put":    genericOperation("Outbounds & Routing", "Update routing rule", "panelUpdateRoutingPut", true),
+			"delete": genericOperation("Outbounds & Routing", "Delete routing rule", "panelDeleteRouting", false),
+		},
+		"/api/settings/backup/passphrase": {
+			"put": genericOperation("Backups & Telegram", "Update backup passphrase", "panelUpdateBackupPassphrase", true),
+		},
+		"/api/settings/notifications": {
+			"get": genericOperation("Backups & Telegram", "List notification logs", "panelListNotifications", false),
+		},
+		"/api/settings/sub-template": {
+			"get":    genericOperation("Dashboard & System", "Get custom subscription template", "panelGetSubTemplate", false),
+			"post":   genericOperation("Dashboard & System", "Save custom subscription template", "panelSaveSubTemplate", true),
+			"delete": genericOperation("Dashboard & System", "Delete custom subscription template", "panelDeleteSubTemplate", false),
+		},
+		"/api/settings/sub-template/preview": {
+			"get":  genericOperation("Dashboard & System", "Preview subscription template", "panelPreviewSubTemplateGet", false),
+			"post": genericOperation("Dashboard & System", "Preview subscription template", "panelPreviewSubTemplatePost", true),
+		},
+		"/api/settings/sub-template/starter": {
+			"get": genericOperation("Dashboard & System", "Download starter subscription template", "panelStarterSubTemplate", false),
+		},
+		"/api/settings/telegram": {
+			"get": genericOperation("Backups & Telegram", "Get Telegram settings", "panelGetTelegramSettings", false),
+			"put": genericOperation("Backups & Telegram", "Update Telegram settings", "panelUpdateTelegramSettings", true),
+		},
+		"/api/settings/telegram/send-backup": {
+			"post": genericOperation("Backups & Telegram", "Send backup to Telegram", "panelTelegramSendBackup", false),
+		},
+		"/api/settings/telegram/test-report": {
+			"post": genericOperation("Backups & Telegram", "Send Telegram test report", "panelTelegramTestReport", false),
+		},
+		"/api/v1/clients/{id}/{action}": {
+			"get": genericOperation("Public Bot API v1", "Run client export action", "publicClientAction", false),
+		},
+		"/api/version": {
+			"get": genericOperation("Dashboard & System", "Get panel version", "panelVersion", false),
+		},
+		"/api/vpn-providers": {
+			"get": genericOperation("Outbounds & Routing", "List VPN providers and saved accounts", "panelListVPNProviders", false),
+		},
+		"/api/vpn-providers/accounts": {
+			"post": genericOperation("Outbounds & Routing", "Save VPN provider account", "panelCreateVPNProviderAccount", true),
+		},
+		"/api/vpn-providers/accounts/{id}": {
+			"delete": genericOperation("Outbounds & Routing", "Delete VPN provider account", "panelDeleteVPNProviderAccount", false),
+		},
+		"/api/vpn-providers/{provider}/catalog": {
+			"post": genericOperation("Outbounds & Routing", "Fetch VPN provider catalog", "panelVPNProviderCatalog", true),
+		},
+		"/api/vpn-providers/{provider}/outbounds": {
+			"post": genericOperation("Outbounds & Routing", "Create VPN provider outbounds", "panelCreateVPNProviderOutbounds", true),
+		},
+		"/api/bootstrap/mixel/{token}": {
+			"get": genericOperation("Nodes & Tunnels", "Download mixel bootstrap script", "panelBootstrapMixel", false),
+		},
+		"/api/bootstrap/node/{token}": {
+			"get": genericOperation("Nodes & Tunnels", "Download node bootstrap script", "panelBootstrapNode", false),
+		},
+		"/api/enroll": {
+			"post": genericOperation("Nodes & Tunnels", "Enroll node agent", "panelEnrollAgent", true),
+		},
+		"/api/hosts/{id}": {
+			"patch": genericOperation("Hosts", "Update inbound host", "panelUpdateHostPatch", true),
+		},
+		"/api/inbounds/export-links": {
+			"post": genericOperation("Inbounds & Auto-Config", "Export inbound links", "panelExportInboundLinksPost", true),
+		},
+		"/api/inbounds/{id}": {
+			"patch": genericOperation("Inbounds & Auto-Config", "Update inbound", "panelUpdateInboundPatch", true),
+		},
+		"/api/node-panels": {
+			"get":  genericOperation("Nodes & Tunnels", "List node panels", "panelListNodePanels", false),
+			"post": genericOperation("Nodes & Tunnels", "Create node panel", "panelCreateNodePanel", true),
+		},
+		"/api/node-panels/test": {
+			"post": genericOperation("Nodes & Tunnels", "Test node panel draft", "panelTestNodePanelDraft", true),
+		},
+		"/api/node-panels/{id}": {
+			"patch":  genericOperation("Nodes & Tunnels", "Update node panel", "panelUpdateNodePanelPatch", true),
+			"put":    genericOperation("Nodes & Tunnels", "Update node panel", "panelUpdateNodePanelPut", true),
+			"delete": genericOperation("Nodes & Tunnels", "Delete node panel", "panelDeleteNodePanel", false),
+		},
+		"/api/node-panels/{id}/clients": {
+			"get":  genericOperation("Clients & Groups", "List node panel clients", "panelListNodePanelClients", false),
+			"post": genericOperation("Clients & Groups", "Create node panel client", "panelCreateNodePanelClient", true),
+		},
+		"/api/node-panels/{id}/clients/{clientKey}": {
+			"delete": genericOperation("Clients & Groups", "Delete node panel client", "panelDeleteNodePanelClient", false),
+		},
+		"/api/node-panels/{id}/clients/{clientKey}/export": {
+			"get": genericOperation("Clients & Groups", "Export node panel client", "panelExportNodePanelClient", false),
+		},
+		"/api/node-panels/{id}/clients/{clientKey}/reset-traffic": {
+			"post": genericOperation("Clients & Groups", "Reset node panel client traffic", "panelResetNodePanelClientTraffic", false),
+		},
+		"/api/node-panels/{id}/clients/{clientKey}/toggle": {
+			"post": genericOperation("Clients & Groups", "Toggle node panel client", "panelToggleNodePanelClient", false),
+		},
+		"/api/node-panels/{id}/inbounds": {
+			"get":  genericOperation("Inbounds & Auto-Config", "List node panel inbounds", "panelListNodePanelInbounds", false),
+			"post": genericOperation("Inbounds & Auto-Config", "Create node panel inbound", "panelCreateNodePanelInbound", true),
+		},
+		"/api/node-panels/{id}/inbounds/{inboundId}": {
+			"patch":  genericOperation("Inbounds & Auto-Config", "Update node panel inbound", "panelUpdateNodePanelInboundPatch", true),
+			"put":    genericOperation("Inbounds & Auto-Config", "Update node panel inbound", "panelUpdateNodePanelInboundPut", true),
+			"delete": genericOperation("Inbounds & Auto-Config", "Delete node panel inbound", "panelDeleteNodePanelInbound", false),
+		},
+		"/api/node-panels/{id}/inbounds/{inboundId}/toggle": {
+			"post": genericOperation("Inbounds & Auto-Config", "Toggle node panel inbound", "panelToggleNodePanelInbound", false),
+		},
+		"/api/node-panels/{id}/nodes": {
+			"get": genericOperation("Nodes & Tunnels", "List node panel nodes", "panelListNodePanelNodes", false),
+		},
+		"/api/node-panels/{id}/test": {
+			"post": genericOperation("Nodes & Tunnels", "Test node panel connection", "panelTestNodePanel", false),
+		},
+		"/api/settings/geo/update": {
+			"post": genericOperation("Dashboard & System", "Update geo data files", "panelUpdateGeoFiles", false),
+		},
+		"/api/settings/nginx/apply": {
+			"post": genericOperation("Dashboard & System", "Apply nginx settings", "panelApplyNginxSettings", true),
+		},
+		"/api/settings/nginx/disable": {
+			"post": genericOperation("Dashboard & System", "Disable nginx settings", "panelDisableNginxSettings", false),
+		},
+		"/api/settings/notifications/config": {
+			"get": genericOperation("Backups & Telegram", "Get notification config", "panelGetNotifyConfig", false),
+			"put": genericOperation("Backups & Telegram", "Update notification config", "panelUpdateNotifyConfig", true),
+		},
+		"/api/settings/notifications/test-discord": {
+			"post": genericOperation("Backups & Telegram", "Send test Discord notification", "panelTestDiscordNotification", true),
+		},
+		"/api/settings/notifications/test-email": {
+			"post": genericOperation("Backups & Telegram", "Send test email notification", "panelTestEmailNotification", true),
+		},
+		"/api/settings/ssl": {
+			"get": genericOperation("Dashboard & System", "Get SSL settings", "panelGetSSLSettings", false),
+			"put": genericOperation("Dashboard & System", "Update SSL settings", "panelUpdateSSLSettings", true),
+		},
+		"/api/settings/ssl-status": {
+			"get": genericOperation("Dashboard & System", "Get SSL status", "panelGetSSLStatus", false),
+		},
+		"/api/settings/ssl/issue": {
+			"post": genericOperation("Dashboard & System", "Issue ACME SSL certificate", "panelIssueACMESSL", true),
+		},
+		"/api/settings/ssl/upload": {
+			"post": genericOperation("Dashboard & System", "Upload SSL certificate", "panelUploadSSLCert", true),
+		},
+		"/api/system/artifact-cache": {
+			"get":    genericOperation("Dashboard & System", "List artifact cache", "panelListArtifactCache", false),
+			"delete": genericOperation("Dashboard & System", "Clear artifact cache", "panelClearArtifactCache", false),
+		},
+		"/api/webhooks": {
+			"get":  genericOperation("Webhooks", "List webhooks", "panelListWebhooks", false),
+			"post": genericOperation("Webhooks", "Create webhook", "panelCreateWebhook", true),
+		},
+		"/api/webhooks/{id}": {
+			"patch":  genericOperation("Webhooks", "Update webhook", "panelUpdateWebhookPatch", true),
+			"put":    genericOperation("Webhooks", "Update webhook", "panelUpdateWebhookPut", true),
+			"delete": genericOperation("Webhooks", "Delete webhook", "panelDeleteWebhook", false),
+		},
+		"/api/webhooks/{id}/test": {
+			"post": genericOperation("Webhooks", "Test webhook delivery", "panelTestWebhook", false),
+		},
+	}
+	paths, _ := spec["paths"].(map[string]any)
+	for path, operations := range additionalPaths {
+		existing, exists := paths[path].(map[string]any)
+		if !exists {
+			paths[path] = operations
+			continue
+		}
+		for method, operation := range operations {
+			if _, hasMethod := existing[method]; !hasMethod {
+				existing[method] = operation
+			}
+		}
+	}
+	return spec
 }

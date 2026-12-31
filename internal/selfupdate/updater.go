@@ -474,6 +474,9 @@ type UpdateOptions struct {
 	OnStatus          func(status string, msg string)
 	IsNonRoot         func() bool
 	ExecCommand       func(ctx context.Context, name string, args ...string) ([]byte, error)
+	VerifyInstalled   func(ctx context.Context, exePath string) error
+	PreflightCheck    func() Preflight
+	HelperTimeout     time.Duration
 }
 
 func ApplyHelperSudoersCommand() string {
@@ -485,35 +488,7 @@ func privilegedHelperArgs(helperPath, tag string) []string {
 }
 
 func privilegedHelperError(helperPath string, out []byte, helperErr error) error {
-	msg := strings.TrimSpace(string(out))
-	var err error
-	if msg != "" {
-		err = fmt.Errorf("privileged apply helper %s failed: %w (%s)", helperPath, helperErr, msg)
-	} else {
-		err = fmt.Errorf("privileged apply helper %s failed: %w", helperPath, helperErr)
-	}
-	haystack := strings.ToLower(msg + " " + helperErr.Error())
-	for _, marker := range []string{
-		"a password is required",
-		"password is required",
-		"password for",
-		"incorrect password",
-		"a terminal is required",
-		"is not allowed to execute",
-		"not in the sudoers",
-		"sudoers",
-		"usage: mixgate-apply-update",
-		"invalid release tag",
-		"must run as root",
-		"helper version",
-		"version mismatch",
-		"command not found",
-	} {
-		if strings.Contains(haystack, marker) {
-			return fmt.Errorf("%w; the privileged update helper or sudoers rule is stale or mismatched: run `mix` -> Option 2 (Install / Update) once as root to refresh the privileged update helper and sudoers rule, then retry the Web UI update", err)
-		}
-	}
-	return err
+	return privilegedHelperErrorForTag(helperPath, "", out, helperErr)
 }
 
 func defaultIsNonRoot() bool {
@@ -627,15 +602,38 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 		execCmd := opts.ExecCommand
 		if execCmd == nil {
 			execCmd = defaultExecCommand
+			pf := CheckPreflight(PreflightOptions{HelperPath: helperPath, TargetTag: tag, StagingDir: opts.StagingDir})
+			if opts.PreflightCheck != nil {
+				pf = opts.PreflightCheck()
+			}
+			if pfErr := pf.Err(); pfErr != nil {
+				report(StatusFailed, pfErr.Error())
+				return pfErr
+			}
+		} else if opts.PreflightCheck != nil {
+			if pfErr := opts.PreflightCheck().Err(); pfErr != nil {
+				report(StatusFailed, pfErr.Error())
+				return pfErr
+			}
 		}
-		report(StatusDownloading, fmt.Sprintf("applying %s via privileged helper", tag))
-		out, helperErr := execCmd(ctx, "sudo", privilegedHelperArgs(helperPath, tag)...)
+		helperTimeout := opts.HelperTimeout
+		if helperTimeout <= 0 {
+			helperTimeout = 15 * time.Minute
+		}
+		helperCtx, cancelHelper := context.WithTimeout(context.WithoutCancel(ctx), helperTimeout)
+		defer cancelHelper()
+		report(StatusDownloading, fmt.Sprintf("downloading, verifying and applying %s via privileged helper", tag))
+		out, helperErr := execCmd(helperCtx, "sudo", privilegedHelperArgs(helperPath, tag)...)
 		if helperErr != nil {
-			err = privilegedHelperError(helperPath, out, helperErr)
+			err = privilegedHelperErrorForTag(helperPath, tag, out, helperErr)
 			report(StatusFailed, err.Error())
 			return err
 		}
-		report(StatusRestarting, fmt.Sprintf("updated to %s; restarting agent", tag))
+		if strings.Contains(string(out), "MIXGATE_UPDATE_RESTART_SCHEDULED") {
+			report(StatusRestarting, fmt.Sprintf("updated to %s; watchdog restart scheduled with automatic rollback", tag))
+		} else {
+			report(StatusRestarting, fmt.Sprintf("updated to %s; restarting agent", tag))
+		}
 		return nil
 	}
 
@@ -737,20 +735,37 @@ func ApplyUpdate(ctx context.Context, opts UpdateOptions) error {
 	}
 	cleanupTmp = false
 
+	if opts.VerifyInstalled != nil {
+		report(StatusVerifying, "verifying installed binary runs and reports "+opts.TargetVersion)
+		if verifyErr := opts.VerifyInstalled(ctx, exePath); verifyErr != nil {
+			if restoreErr := RestoreBackup(exePath, backupPath); restoreErr != nil {
+				err = &UpdateError{Code: CodeVerifyFailed, Message: fmt.Sprintf("installed binary failed verification (%v) and rollback failed: %v", verifyErr, restoreErr), Remediation: RemediationCommand(opts.TargetVersion), Err: verifyErr}
+				report(StatusFailed, err.Error())
+				return err
+			}
+			err = &UpdateError{Code: CodeRolledBack, Message: fmt.Sprintf("installed binary failed verification and the previous binary was restored: %v", verifyErr), Err: verifyErr}
+			report(StatusFailed, err.Error())
+			return err
+		}
+	}
+
+	menuWarning := ""
 	if menuPath := strings.TrimSpace(opts.MenuScriptPath); menuPath != "" {
 		if st, err := os.Stat(menuPath); err == nil && !st.IsDir() {
 			if menuName, ok := menuByBinary[opts.BinaryName]; ok {
 				if sums, cErr := FetchChecksums(ctx, client, baseURL, opts.TargetVersion); cErr == nil {
 					if menuSHA := strings.TrimSpace(sums[menuName]); menuSHA != "" {
 						menuURL := fmt.Sprintf("%s/%s/%s", baseURL, strings.TrimSpace(opts.TargetVersion), menuName)
-						_ = UpdateMenuScriptVerified(ctx, client, menuURL, menuPath, menuSHA)
+						if menuErr := UpdateMenuScriptVerified(ctx, client, menuURL, menuPath, menuSHA); menuErr != nil {
+							menuWarning = "; menu script refresh failed: " + menuErr.Error()
+						}
 					}
 				}
 			}
 		}
 	}
 
-	report(StatusRestarting, fmt.Sprintf("updated to %s; restarting agent", opts.TargetVersion))
+	report(StatusRestarting, fmt.Sprintf("updated to %s; restarting agent%s", opts.TargetVersion, menuWarning))
 	return nil
 }
 

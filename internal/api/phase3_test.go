@@ -13,7 +13,7 @@ import (
 )
 
 func TestParseOutboundURIsAndWGConf(t *testing.T) {
-	vlessURI := "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=PubKey123&sid=abcd&spx=%2F&type=tcp#de-reality"
+	vlessURI := "vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&spx=%2F&type=tcp#de-reality"
 	parsedVLESS, err := ParseOutboundURI(vlessURI)
 	if err != nil {
 		t.Fatalf("parse vless uri: %v", err)
@@ -22,7 +22,7 @@ func TestParseOutboundURIsAndWGConf(t *testing.T) {
 		t.Fatalf("unexpected vless meta: %+v", parsedVLESS)
 	}
 	vlessCfg, ok := parsedVLESS.Settings.(VLESSOutboundSettings)
-	if !ok || vlessCfg.Address != "edge.example.com" || vlessCfg.Port != 443 || vlessCfg.Security != "reality" || vlessCfg.PublicKey != "PubKey123" || vlessCfg.ShortID != "abcd" {
+	if !ok || vlessCfg.Address != "edge.example.com" || vlessCfg.Port != 443 || vlessCfg.Security != "reality" || vlessCfg.PublicKey != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" || vlessCfg.ShortID != "abcd" {
 		t.Fatalf("unexpected vless settings: %+v", parsedVLESS.Settings)
 	}
 
@@ -56,13 +56,13 @@ func TestParseOutboundURIsAndWGConf(t *testing.T) {
 	}
 
 	wgConf := `[Interface]
-PrivateKey = PRIVKEY_WG_BASE64
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 Address = 10.77.0.2/32, fd00::2/128
 MTU = 1380
 
 [Peer]
-PublicKey = PUBKEY_WG_BASE64
-PresharedKey = PSK_WG_BASE64
+PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+PresharedKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
 Endpoint = 198.51.100.20:51820
 AllowedIPs = 0.0.0.0/0, ::/0
 `
@@ -74,12 +74,12 @@ AllowedIPs = 0.0.0.0/0, ::/0
 		t.Fatalf("expected wireguard protocol, got %s", parsedWG.Protocol)
 	}
 	wgCfg, ok := parsedWG.Settings.(WireGuardOutboundSettings)
-	if !ok || wgCfg.SecretKey != "PRIVKEY_WG_BASE64" || wgCfg.PublicKey != "PUBKEY_WG_BASE64" || wgCfg.Endpoint != "198.51.100.20:51820" || wgCfg.MTU != 1380 || len(wgCfg.LocalAddresses) != 2 {
+	if !ok || wgCfg.SecretKey != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" || wgCfg.PublicKey != "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" || wgCfg.Endpoint != "198.51.100.20:51820" || wgCfg.MTU != 1380 || len(wgCfg.LocalAddresses) != 1 {
 		t.Fatalf("unexpected wg settings: %+v", parsedWG.Settings)
 	}
 
 	warpConf := `[Interface]
-PrivateKey = WARP_PRIV
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 Address = 172.16.0.2/32
 MTU = 1280
 Reserved = 12, 34, 56
@@ -223,7 +223,7 @@ func TestPhase3OutboundsRoutingValidationAndIsolationAPI(t *testing.T) {
 		"protocol": "warp",
 		"enabled":  true,
 		"settings": map[string]any{
-			"secretKey": "WARP_SECRET_B",
+			"secretKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 			"reserved":  []int{1, 2, 3},
 		},
 	})

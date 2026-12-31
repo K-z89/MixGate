@@ -7,12 +7,14 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base32"
 	"encoding/binary"
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -40,47 +42,103 @@ func BuildTOTPURI(issuer string, account string, secret string) string {
 	return fmt.Sprintf("otpauth://totp/%s?%s", label, params.Encode())
 }
 
-func GenerateTOTPCode(secret string, at time.Time) (string, error) {
-	cleaned := strings.ToUpper(strings.TrimSpace(secret))
+func decodeTOTPSecret(secret string) ([]byte, error) {
+	cleaned := strings.ToUpper(strings.NewReplacer(" ", "", "-", "", "=", "").Replace(strings.TrimSpace(secret)))
+	if len(cleaned) < 16 || len(cleaned) > 128 {
+		return nil, fmt.Errorf("invalid totp secret length")
+	}
 	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(cleaned)
 	if err != nil {
-		return "", fmt.Errorf("decode totp secret: %w", err)
+		return nil, fmt.Errorf("decode totp secret: %w", err)
 	}
+	if len(key) < 10 || len(key) > 64 {
+		return nil, fmt.Errorf("invalid totp secret length")
+	}
+	return key, nil
+}
 
-	counter := uint64(at.Unix() / totpPeriodSeconds)
+func generateTOTPCodeForCounter(key []byte, counter uint64) string {
 	msg := make([]byte, 8)
 	binary.BigEndian.PutUint64(msg, counter)
-
 	mac := hmac.New(sha1.New, key)
 	_, _ = mac.Write(msg)
 	sum := mac.Sum(nil)
-
 	offset := sum[len(sum)-1] & 0x0f
 	codeInt := (int(sum[offset]&0x7f) << 24) |
 		(int(sum[offset+1]&0xff) << 16) |
 		(int(sum[offset+2]&0xff) << 8) |
 		int(sum[offset+3]&0xff)
+	return fmt.Sprintf("%06d", codeInt%1000000)
+}
 
-	otp := codeInt % 1000000
-	return fmt.Sprintf("%06d", otp), nil
+func GenerateTOTPCode(secret string, at time.Time) (string, error) {
+	if at.Unix() < 0 {
+		return "", fmt.Errorf("invalid totp time")
+	}
+	key, err := decodeTOTPSecret(secret)
+	if err != nil {
+		return "", err
+	}
+	return generateTOTPCodeForCounter(key, uint64(at.Unix()/totpPeriodSeconds)), nil
+}
+
+func matchingTOTPCounter(secret string, code string, now time.Time) (uint64, bool) {
+	trimmed := strings.TrimSpace(code)
+	if len(trimmed) != totpDigits || now.Unix() < totpPeriodSeconds {
+		return 0, false
+	}
+	for _, r := range trimmed {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	key, err := decodeTOTPSecret(secret)
+	if err != nil {
+		return 0, false
+	}
+	baseCounter := uint64(now.Unix() / totpPeriodSeconds)
+	for _, delta := range []int64{-1, 0, 1} {
+		counter := uint64(int64(baseCounter) + delta)
+		expected := generateTOTPCodeForCounter(key, counter)
+		if subtle.ConstantTimeCompare([]byte(trimmed), []byte(expected)) == 1 {
+			return counter, true
+		}
+	}
+	return 0, false
+}
+
+var totpReplayCache = struct {
+	sync.Mutex
+	seen map[string]time.Time
+}{seen: make(map[string]time.Time)}
+
+func VerifyTOTPCodeOnce(secret string, code string, now time.Time, scope string) bool {
+	counter, ok := matchingTOTPCounter(secret, code, now)
+	if !ok {
+		return false
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(scope) + "\x00" + strings.TrimSpace(secret) + "\x00" + fmt.Sprintf("%d", counter)))
+	key := fmt.Sprintf("%x", sum[:])
+	totpReplayCache.Lock()
+	defer totpReplayCache.Unlock()
+	for seenKey, expiresAt := range totpReplayCache.seen {
+		if !now.Before(expiresAt) {
+			delete(totpReplayCache.seen, seenKey)
+		}
+	}
+	if _, exists := totpReplayCache.seen[key]; exists {
+		return false
+	}
+	if len(totpReplayCache.seen) >= 10000 {
+		return false
+	}
+	totpReplayCache.seen[key] = now.Add(2 * totpPeriodSeconds * time.Second)
+	return true
 }
 
 func VerifyTOTPCode(secret string, code string, now time.Time) bool {
-	trimmed := strings.TrimSpace(code)
-	if len(trimmed) != totpDigits {
-		return false
-	}
-	for _, delta := range []int64{-1, 0, 1} {
-		t := now.Add(time.Duration(delta*totpPeriodSeconds) * time.Second)
-		expected, err := GenerateTOTPCode(secret, t)
-		if err != nil {
-			return false
-		}
-		if subtle.ConstantTimeCompare([]byte(trimmed), []byte(expected)) == 1 {
-			return true
-		}
-	}
-	return false
+	_, ok := matchingTOTPCounter(secret, code, now)
+	return ok
 }
 
 // --- Replay protection -------------------------------------------------

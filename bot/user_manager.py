@@ -1082,16 +1082,23 @@ def get_locked_balance_details(
         if exclude_order_id is not None and oid_int == exclude_order_id:
             continue
 
-        amt = int(order.get("locked_wallet_amount") or 0)
+        try:
+            amt = int(order.get("locked_wallet_amount") or 0)
+        except (TypeError, ValueError):
+            amt = 0
         if amt <= 0:
             intent = order.get("auto_purchase_intent")
             if isinstance(intent, dict):
-                exp_p = int(intent.get("expected_price") or 0)
-                sh_amt = int(intent.get("shortage_amount") or 0)
+                try:
+                    exp_p = int(intent.get("expected_price") or 0)
+                    sh_amt = int(intent.get("shortage_amount") or 0)
+                    snapshot = int(intent.get("wallet_balance_snapshot") or 0)
+                except (TypeError, ValueError):
+                    exp_p = sh_amt = snapshot = 0
                 if exp_p > 0 and sh_amt > 0:
                     amt = max(0, exp_p - sh_amt)
                 else:
-                    amt = int(intent.get("wallet_balance_snapshot") or 0)
+                    amt = snapshot
         if amt > 0:
             raw_locked += amt
             if oid_int:
@@ -1187,7 +1194,16 @@ def set_balance(user_id: int, balance: int, reason: str = "set_balance") -> int:
 def fresh_balance(user_id: int) -> int:
     """خواندن تازه‌ترین موجودی از فروشگاه تراکنشی"""
     user = get_user(user_id)
-    return int(user.get('balance') or 0)
+    seed = int(user.get('balance') or 0)
+    try:
+        stored = get_wallet_store().get_balance(user_id, seed_balance=seed)
+    except Exception:
+        return seed
+    if stored is None:
+        return seed
+    if int(stored) != seed:
+        user['balance'] = int(stored)
+    return int(stored)
 
 
 def reduce_balance(user_id: int, amount: int) -> int:
@@ -1212,9 +1228,16 @@ def reset_balance(user_id: int) -> int:
 def calculate_price(volume: int, days: int, user_id: int = None) -> int:
     """محاسبه قیمت با اعمال تخفیف"""
     settings = configs_pool.get('price_settings', {})
-    base = settings.get('base_price', 20000)
-    per_gb = settings.get('per_gb_price', 20000)
-    per_15days = settings.get('per_15days_price', 5000)
+    def _nonneg_int(value, default):
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return default
+    base = _nonneg_int(settings.get('base_price', 20000), 20000)
+    per_gb = _nonneg_int(settings.get('per_gb_price', 20000), 20000)
+    per_15days = _nonneg_int(settings.get('per_15days_price', 5000), 5000)
+    volume = _nonneg_int(volume, 0)
+    days = _nonneg_int(days, 0)
     
     extra_volume = max(0, volume - 1) * per_gb
     extra_days = max(0, days - 30)
@@ -1224,9 +1247,14 @@ def calculate_price(volume: int, days: int, user_id: int = None) -> int:
     if user_id:
         user_state = user_states.get(user_id, {})
         if user_state.get('coupon_applied'):
-            discount = user_state.get('coupon_discount', 0)
+            try:
+                discount = int(user_state.get('coupon_discount', 0) or 0)
+            except (TypeError, ValueError):
+                discount = 0
+            discount = max(0, min(100, discount))
             if discount > 0:
                 total = total - (total * discount // 100)
     
+    total = max(0, int(total))
     logger.debug(f"💰 calculating price: {volume}GB/{days}day = {total}tomans")
     return total

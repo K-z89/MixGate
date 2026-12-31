@@ -55,7 +55,11 @@ func (s *Server) handleListRoutingRules(w http.ResponseWriter, r *http.Request) 
 	if admin.Role != models.RoleSuperAdmin {
 		rules = filterRoutingRulesForReseller(admin, rules)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+	page, ok := paginateList(w, r, rules)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": page})
 }
 
 func (s *Server) handleCreateRoutingRule(w http.ResponseWriter, r *http.Request) {
@@ -110,7 +114,7 @@ func (s *Server) handleUpdateRoutingRule(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if admin.Role != models.RoleSuperAdmin && !resellerCanAccessNode(admin, existing.NodeID) {
+	if admin.Role != models.RoleSuperAdmin && !canAccessInboundID(admin, existing.InboundID, existing.NodeID) {
 		writeError(w, http.StatusForbidden, "permission denied for target node")
 		return
 	}
@@ -168,7 +172,7 @@ func (s *Server) handleDeleteRoutingRule(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if admin.Role != models.RoleSuperAdmin && !resellerCanAccessNode(admin, existing.NodeID) {
+	if admin.Role != models.RoleSuperAdmin && !canAccessInboundID(admin, existing.InboundID, existing.NodeID) {
 		writeError(w, http.StatusForbidden, "permission denied for target node")
 		return
 	}
@@ -216,8 +220,8 @@ func (s *Server) validateRoutingRulePayload(
 		return nil, http.StatusBadRequest, "iran tunnel relay (mixel) servers cannot host routing rules"
 	}
 
-	if admin.Role != models.RoleSuperAdmin && !resellerCanAccessNode(admin, nodeID) {
-		return nil, http.StatusForbidden, "permission denied for target node"
+	if admin.Role != models.RoleSuperAdmin && !canAccessInbound(admin, inb) {
+		return nil, http.StatusForbidden, "permission denied for target inbound"
 	}
 
 	var outboundID *int64
@@ -272,6 +276,9 @@ func (s *Server) validateRoutingRulePayload(
 		if wob.NodeID != nodeID {
 			return nil, http.StatusBadRequest, "warp_outbound_id must belong to the same node_id as inbound_id"
 		}
+		if wob.Protocol != "warp" && wob.Protocol != "wireguard" {
+			return nil, http.StatusBadRequest, "warp_outbound_id must reference a warp or wireguard outbound"
+		}
 	}
 
 	warpMode := strings.ToLower(strings.TrimSpace(req.WARPMode))
@@ -303,12 +310,23 @@ func (s *Server) validateRoutingRulePayload(
 		warpDomains = existing.WARPDomains
 	}
 	warpDomains = cleanStringList(warpDomains)
+	if len(warpDomains) > 500 {
+		return nil, http.StatusBadRequest, "warp_domains must contain at most 500 entries"
+	}
+	for _, entry := range warpDomains {
+		if len(entry) > 253 || strings.ContainsAny(entry, " \t\r\n/@#?\\:") {
+			return nil, http.StatusBadRequest, fmt.Sprintf("warp_domains entry %q is invalid", entry)
+		}
+	}
 
 	ipBlacklist := req.IPBlacklist
 	if ipBlacklist == nil && existing != nil {
 		ipBlacklist = existing.IPBlacklist
 	}
 	ipBlacklist = cleanStringList(ipBlacklist)
+	if len(ipBlacklist) > 1000 {
+		return nil, http.StatusBadRequest, "ip_blacklist must contain at most 1000 entries"
+	}
 	for _, entry := range ipBlacklist {
 		if err := validateIPOrCIDR(entry); err != nil {
 			return nil, http.StatusBadRequest, fmt.Sprintf("ip_blacklist entry %q is invalid: %s", entry, err.Error())
@@ -320,6 +338,9 @@ func (s *Server) validateRoutingRulePayload(
 		ipWhitelist = existing.IPWhitelist
 	}
 	ipWhitelist = cleanStringList(ipWhitelist)
+	if len(ipWhitelist) > 1000 {
+		return nil, http.StatusBadRequest, "ip_whitelist must contain at most 1000 entries"
+	}
 	for _, entry := range ipWhitelist {
 		if err := validateIPOrCIDR(entry); err != nil {
 			return nil, http.StatusBadRequest, fmt.Sprintf("ip_whitelist entry %q is invalid: %s", entry, err.Error())
@@ -361,7 +382,7 @@ func (s *Server) validateRoutingRulePayload(
 func filterRoutingRulesForReseller(admin *models.Admin, rules []models.RoutingRule) []models.RoutingRule {
 	out := make([]models.RoutingRule, 0, len(rules))
 	for _, r := range rules {
-		if resellerCanAccessNode(admin, r.NodeID) {
+		if canAccessInboundID(admin, r.InboundID, r.NodeID) {
 			out = append(out, r)
 		}
 	}

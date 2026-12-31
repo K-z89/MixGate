@@ -303,12 +303,37 @@ func RequirePermission(check func(models.AdminPermissions) bool, next http.Handl
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
+	if sr.wroteHeader {
+		return
+	}
 	sr.status = code
+	sr.wroteHeader = true
 	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Write(data []byte) (int, error) {
+	if !sr.wroteHeader {
+		sr.WriteHeader(http.StatusOK)
+	}
+	return sr.ResponseWriter.Write(data)
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
+func (sr *statusRecorder) Flush() {
+	if !sr.wroteHeader {
+		sr.WriteHeader(http.StatusOK)
+	}
+	if flusher, ok := sr.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }
 
 func AuditMutations(store *database.Store, next http.Handler) http.Handler {
@@ -332,16 +357,20 @@ func AuditMutations(store *database.Store, next http.Handler) http.Handler {
 			adminID = &id
 		}
 
+		if store == nil {
+			return
+		}
+		redactedPath := RedactPath(r.URL)
 		_ = store.InsertAuditLog(
 			r.Context(),
 			adminID,
-			r.Method+" "+r.URL.Path,
+			r.Method+" "+redactedPath,
 			"http_api",
-			r.URL.Path,
+			redactedPath,
 			auth.ClientIP(r),
 			map[string]any{
 				"method": r.Method,
-				"path":   r.URL.Path,
+				"path":   redactedPath,
 				"status": rec.status,
 			},
 		)

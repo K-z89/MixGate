@@ -207,6 +207,7 @@ type Agent struct {
 	probeNowFn               func(context.Context)
 	stopFn                   func()
 	heartbeatFn              func() agenthub.Envelope
+	heartbeatTracker         agenthub.HeartbeatTracker
 	connectFn                func(context.Context) (bool, error)
 
 	liveness               agenthub.ControlLiveness
@@ -444,7 +445,7 @@ func (a *Agent) heartbeatEnvelope() agenthub.Envelope {
 	if a.heartbeatFn != nil {
 		return a.heartbeatFn()
 	}
-	return a.buildHeartbeatEnvelope()
+	return a.heartbeatTracker.Next(a.buildHeartbeatEnvelope)
 }
 
 func sendSyncAck(sendEnvelope func(agenthub.Envelope) error, seq int64, ack agenthub.SyncAckPayload) {
@@ -787,6 +788,11 @@ func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
 			continue
 		}
 		switch env.Type {
+		case agenthub.TypeHeartbeatAck:
+			var ack agenthub.HeartbeatAckPayload
+			if err := json.Unmarshal(env.Payload, &ack); err == nil {
+				a.heartbeatTracker.Ack(ack.HeartbeatID)
+			}
 		case agenthub.TypeSyncTunnels:
 			a.dispatchSyncTunnels(ctx, env, sendEnvelope)
 
@@ -813,7 +819,7 @@ func (a *Agent) serveWS(ctx context.Context, ws *websocket.Conn) error {
 					Type:    agenthub.TypeInstallEngineResult,
 					Payload: respRaw,
 				})
-				_ = sendEnvelope(a.buildHeartbeatEnvelope())
+				_ = sendEnvelope(a.heartbeatEnvelope())
 			}(instReq)
 
 		case agenthub.TypeTestTunnel:
@@ -921,6 +927,7 @@ func (a *Agent) handleSelfUpdate(ctx context.Context, req agenthub.SelfUpdatePay
 		MasterArtifactURL: masterArtifactURL,
 		MasterHTTPClient:  masterClient,
 		OnStatus:          reportStatus,
+		VerifyInstalled:   selfupdate.VerifyVersionOutput(req.TargetVersion),
 	})
 	if err != nil {
 		a.recordError("self-update: " + err.Error())
@@ -967,6 +974,7 @@ func (a *Agent) buildHeartbeatEnvelope() agenthub.Envelope {
 	a.updateMu.Unlock()
 
 	hb := agenthub.HeartbeatPayload{
+		HeartbeatID:       agenthub.NewHeartbeatID(),
 		AgentVersion:      AgentVersion,
 		AgentArch:         runtime.GOARCH,
 		CPUUsage:          snap.CPUUsage,

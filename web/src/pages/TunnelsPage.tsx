@@ -23,7 +23,7 @@ import {
   Warning,
   X,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { cn, formatBytes } from '../lib/utils';
@@ -291,7 +291,7 @@ export function TunnelsPage() {
       setEnrollData(res);
       setEnrollErr('');
     },
-    onError: (err) => setEnrollErr(err instanceof ApiError ? err.message : 'Failed to generate token'),
+    onError: (err) => setEnrollErr(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const saveTunnelMutation = useMutation({
@@ -315,6 +315,49 @@ export function TunnelsPage() {
         }
         seenListenPorts.add(listenPort);
       }
+      if (tunEngine === 'udp2raw') {
+        for (const link of tunLinks) {
+          const found = availableInbounds.find((i) => i.id === link.inbound_id);
+          const stored = editingTunnel
+            ? linkedInboundsOf(editingTunnel).find((l) => l.inbound_id === link.inbound_id)
+            : undefined;
+          const proto = found?.protocol || stored?.inbound_protocol || '';
+          if (proto && !isUdpInboundProtocol(proto)) {
+            throw new Error(t.tunnels.udp2rawTcpInboundError);
+          }
+        }
+      }
+      if (!tunName.trim()) {
+        throw new Error(t.requiredField.replace('{field}', t.nodes.tunnelName));
+      }
+      if (!tunIranId || !tunForeignId) {
+        throw new Error(t.requiredField.replace('{field}', t.node));
+      }
+      if (tunIranId === tunForeignId) {
+        throw new Error(t.invalidValue);
+      }
+      const legacyPorts = tunLinks.length > 0 ? [] : [tunListenPort, tunTargetPort];
+      for (const rawPort of [...legacyPorts, tunTransportPort]) {
+        if (!rawPort.trim() || rawPort.trim() === '0') continue;
+        const parsedPort = Number(rawPort);
+        if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+          throw new Error(t.invalidPort);
+        }
+      }
+      const numericFields: Array<[string, number, number]> = [
+        [tunMtu, 68, 65535],
+        [tunHeartbeat, 1, 3600],
+        [tunMuxConns, 1, 1024],
+        [tunConnPool, 1, 1024],
+        [tunChanSize, 1, 100000],
+      ];
+      for (const [rawValue, minValue, maxValue] of numericFields) {
+        if (!rawValue.trim()) continue;
+        const parsedValue = Number(rawValue);
+        if (!Number.isInteger(parsedValue) || parsedValue < minValue || parsedValue > maxValue) {
+          throw new Error(t.invalidValue);
+        }
+      }
       const limitBytes = Math.max(0, Math.round((Number(tunLimitGB) || 0) * 1024 * 1024 * 1024));
       const payload = {
         name: tunName.trim(),
@@ -329,8 +372,8 @@ export function TunnelsPage() {
         })),
         engine: tunEngine,
         mode: tunMode,
-        carry_tcp: tunCarryTcp,
-        carry_udp: tunCarryUdp,
+        carry_tcp: tunEngine === 'udp2raw' ? false : tunCarryTcp,
+        carry_udp: tunEngine === 'udp2raw' ? true : tunCarryUdp,
         preset: tunPreset,
         listen_port: tunLinks.length > 0 ? Number(tunLinks[0].listen_port) || 0 : Number(tunListenPort) || 0,
         target_port: tunLinks.length > 0 ? Number(tunLinks[0].target_port) || 0 : Number(tunTargetPort) || 0,
@@ -349,7 +392,7 @@ export function TunnelsPage() {
         gaming_dup_factor: tunGamingStability ? Number(tunGamingDupFactor) || 2 : 0,
         send_proxy_protocol: tunEngine === 'udp2raw' ? false : tunSendProxyProto,
         proxy_protocol_version: Number(tunProxyProtoVersion) === 1 ? 1 : 2,
-        sync_inbound_proxy_protocol: tunSendProxyProto && tunSyncInboundProxy,
+        sync_inbound_proxy_protocol: tunEngine !== 'udp2raw' && tunSendProxyProto && tunSyncInboundProxy,
         auto_create_host: tunAutoHost,
       };
       if (editingTunnel) {
@@ -371,7 +414,7 @@ export function TunnelsPage() {
         text: syncPending ? t.tunnels.tunnelSavedSyncPending : t.tunnels.tunnelSavedSynced,
       });
     },
-    onError: (err) => setTunError(err instanceof Error ? err.message : 'Failed to save tunnel'),
+    onError: (err) => setTunError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const toggleTunnelMutation = useMutation({
@@ -406,7 +449,7 @@ export function TunnelsPage() {
       queryClient.invalidateQueries({ queryKey: ['nodes'] });
       setFeedback({ type: 'ok', text: t.tunnels.relayUpdateSent });
     },
-    onError: (err) => setFeedback({ type: 'err', text: err instanceof ApiError ? err.message : 'Update failed' }),
+    onError: (err) => setFeedback({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) }),
   });
 
   const restartRelayMutation = useMutation({
@@ -415,7 +458,7 @@ export function TunnelsPage() {
       setFeedback({ type: 'ok', text: t.tunnels.relayRestartSent });
       queryClient.invalidateQueries({ queryKey: ['nodes'] });
     },
-    onError: (err) => setFeedback({ type: 'err', text: err instanceof ApiError ? err.message : 'Restart failed' }),
+    onError: (err) => setFeedback({ type: 'err', text: localizedErrorMessage(err, t.operationFailed) }),
   });
 
   const openCreateTunnel = () => {
@@ -513,6 +556,19 @@ export function TunnelsPage() {
       setTunCarryUdp(true);
       setTunMtu('1280');
       setTunSendProxyProto(false);
+      setTunLinks((prev) =>
+        prev.filter((link) => {
+          const found = availableInbounds.find((i) => i.id === link.inbound_id);
+          const stored = editingTunnel
+            ? linkedInboundsOf(editingTunnel).find((l) => l.inbound_id === link.inbound_id)
+            : undefined;
+          const proto = found?.protocol || stored?.inbound_protocol || '';
+          return !proto || isUdpInboundProtocol(proto);
+        }),
+      );
+      if (tunLinks.length === 0 && tunTargetPort === '443') {
+        setTunTargetPort('51820');
+      }
     }
     if (nextEng !== 'udp2raw' && !(nextEng === 'native' && nextMode === 'udp')) {
       setTunGamingStability(false);
@@ -536,7 +592,7 @@ export function TunnelsPage() {
           latency_ms: 0,
           jitter_ms: 0,
           packet_loss: 100,
-          error: err instanceof ApiError ? err.message : 'Test failed',
+          error: localizedErrorMessage(err, t.operationFailed),
         },
       }));
     } finally {
@@ -562,7 +618,7 @@ export function TunnelsPage() {
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : `Failed to install ${eng}`,
+        text: localizedErrorMessage(err, `Failed to install ${eng}`),
       });
     } finally {
       setInstallingKey('');
@@ -744,7 +800,7 @@ export function TunnelsPage() {
                 <Network size={22} />
               </div>
               <div className="text-sm font-semibold text-ink">
-                {t.tunnels.noTunnelsTitle}
+                {tunnelsQuery.isLoading ? t.loading : tunnelsQuery.isError ? t.loadFailed : t.tunnels.noTunnelsTitle}
               </div>
               <p className="mx-auto mt-1 max-w-md text-xs text-inkMuted">
                 {t.tunnels.noTunnelsDesc}
@@ -1010,7 +1066,7 @@ export function TunnelsPage() {
                 <Broadcast size={22} />
               </div>
               <div className="text-sm font-semibold text-ink">
-                {t.tunnels.noRelaysTitle}
+                {nodesQuery.isLoading ? t.loading : nodesQuery.isError ? t.loadFailed : t.tunnels.noRelaysTitle}
               </div>
               <p className="mx-auto mt-1 max-w-md text-xs text-inkMuted">
                 {t.tunnels.noRelaysDesc}
@@ -1257,7 +1313,7 @@ export function TunnelsPage() {
                             {engines.native?.version || n.agent_version || 'v0.4.0'}
                           </Badge>
                         </td>
-                        {(['backhaul', 'rathole', 'gost'] as const).map((eng) => {
+                        {(['backhaul', 'rathole', 'gost', 'udp2raw'] as const).map((eng) => {
                           const info = engines[eng];
                           const busy = installingKey === `${n.id}:${eng}`;
                           return (
@@ -1446,11 +1502,14 @@ export function TunnelsPage() {
               )}
               {filteredAvailableInbounds.map((inb) => {
                 const active = tunLinks.some((l) => l.inbound_id === inb.id);
+                const udpOnlyBlocked = tunEngine === 'udp2raw' && !isUdpInboundProtocol(inb.protocol);
                 return (
                   <button
                     key={inb.id}
                     type="button"
                     aria-pressed={active}
+                    disabled={udpOnlyBlocked && !active}
+                    title={udpOnlyBlocked ? t.tunnels.udp2rawUdpOnlyInbound : undefined}
                     onClick={() => toggleInboundLink(inb.id)}
                     className={cn(
                       'flex w-full items-center gap-2 rounded-[4px] border px-2.5 py-1.5 text-start text-xs transition-colors',
@@ -1470,6 +1529,11 @@ export function TunnelsPage() {
                       <Check size={11} />
                     </span>
                     <span className="min-w-0 flex-1 truncate font-medium">{inb.remark || inb.tag}</span>
+                    {udpOnlyBlocked && (
+                      <span className="shrink-0 text-[10px] font-medium text-warn">
+                        {t.tunnels.udp2rawUdpOnlyInbound}
+                      </span>
+                    )}
                     <span dir="ltr" className="shrink-0 font-mono text-[11px] text-inkMuted">
                       {inb.protocol.toUpperCase()} :{inb.listen_port}
                     </span>
@@ -1668,11 +1732,12 @@ export function TunnelsPage() {
 
           <div className="mg-sharp space-y-2.5 bg-inset p-3">
             <Switch
-              checked={tunSendProxyProto}
+              checked={tunEngine === 'udp2raw' ? false : tunSendProxyProto}
               onChange={setTunSendProxyProto}
               label={t.tunnels.forwardRealIp}
+              disabled={tunEngine === 'udp2raw'}
             />
-            {tunSendProxyProto && (
+            {tunEngine !== 'udp2raw' && tunSendProxyProto && (
               <div className="grid gap-3 pt-1 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs text-inkMuted">

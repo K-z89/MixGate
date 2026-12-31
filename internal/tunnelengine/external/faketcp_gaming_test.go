@@ -150,9 +150,9 @@ func buildMultiTarGz(t *testing.T, entries map[string][]byte) []byte {
 
 func TestInstallUDP2RawExtractsPreferredArchBinary(t *testing.T) {
 	payload := buildMultiTarGz(t, map[string][]byte{
-		"udp2raw_amd64_hw_aes": []byte("#!/bin/sh\necho hw-aes\n"),
-		"udp2raw_amd64":        []byte("#!/bin/sh\necho udp2raw plain\n"),
-		"udp2raw_arm":          []byte("#!/bin/sh\necho arm\n"),
+		"udp2raw_amd64_hw_aes": []byte("\x7fELF\necho hw-aes\n"),
+		"udp2raw_amd64":        []byte("\x7fELF\necho udp2raw plain\n"),
+		"udp2raw_arm":          []byte("\x7fELF\necho arm\n"),
 	})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/"+UDP2RawAssetName) {

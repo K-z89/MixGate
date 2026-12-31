@@ -527,7 +527,7 @@ func (m *Manager) CollectStats() ([]agenthub.PeerTrafficStat, []agenthub.Flappin
 	m.mu.Unlock()
 
 	now := time.Now().UTC()
-	aggByClient := make(map[int64]*agenthub.PeerTrafficStat)
+	aggByClient := make(map[[2]int64]*agenthub.PeerTrafficStat)
 	flaps := make([]agenthub.FlappingEvent, 0)
 
 	for ifaceName, spec := range activeCopy {
@@ -561,7 +561,8 @@ func (m *Manager) CollectStats() ([]agenthub.PeerTrafficStat, []agenthub.Flappin
 			m.mu.Unlock()
 
 			online := !obs.LastHandshake.IsZero() && now.Sub(obs.LastHandshake) < 3*time.Minute
-			stat, exists := aggByClient[ps.ClientID]
+			aggKey := [2]int64{ps.ClientID, spec.InboundID}
+			stat, exists := aggByClient[aggKey]
 			if !exists {
 				stat = &agenthub.PeerTrafficStat{
 					ClientID:   ps.ClientID,
@@ -570,7 +571,7 @@ func (m *Manager) CollectStats() ([]agenthub.PeerTrafficStat, []agenthub.Flappin
 					EndpointIP: obs.EndpointIP,
 					IsDelta:    true,
 				}
-				aggByClient[ps.ClientID] = stat
+				aggByClient[aggKey] = stat
 			}
 			stat.RxBytes += deltaRx
 			stat.TxBytes += deltaTx
