@@ -89,8 +89,14 @@ func (s *Server) handleTestEmailNotification(w http.ResponseWriter, r *http.Requ
 	smtpCfg := cfg.SMTP
 	if override.SMTP != nil {
 		prevPass := smtpCfg.Password
+		prevHost := strings.TrimSpace(smtpCfg.Host)
+		prevUser := strings.TrimSpace(smtpCfg.Username)
 		smtpCfg = *override.SMTP
-		if strings.TrimSpace(smtpCfg.Password) == "" {
+		// Only reuse the stored password for the same host+username;
+		// otherwise a test to a new host would leak the saved secret.
+		if strings.TrimSpace(smtpCfg.Password) == "" &&
+			strings.EqualFold(strings.TrimSpace(smtpCfg.Host), prevHost) &&
+			strings.TrimSpace(smtpCfg.Username) == prevUser {
 			smtpCfg.Password = prevPass
 		}
 	}
