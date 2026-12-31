@@ -125,6 +125,9 @@ var sensitiveHeaderNames = map[string]bool{
 	"x-mixgate-signature-256": true,
 	"proxy-authorization":     true,
 	"x-csrf-token":            true,
+	"x-step-up-token":         true,
+	"x-backup-passphrase":     true,
+	"x-mixgate-step-up":       true,
 }
 
 func RedactHeaders(h http.Header) http.Header {
@@ -145,8 +148,9 @@ func RedactPath(u *url.URL) string {
 	if u == nil {
 		return ""
 	}
+	path := redactSensitivePath(u.Path)
 	if u.RawQuery == "" {
-		return u.Path
+		return path
 	}
 	q := u.Query()
 	keys := make([]string, 0, len(q))
@@ -165,7 +169,23 @@ func RedactPath(u *url.URL) string {
 			parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v))
 		}
 	}
-	return u.Path + "?" + strings.Join(parts, "&")
+	return path + "?" + strings.Join(parts, "&")
+}
+
+// redactSensitivePath masks bootstrap/enroll tokens embedded in URL paths.
+func redactSensitivePath(path string) string {
+	parts := strings.Split(path, "/")
+	for i, seg := range parts {
+		if seg == "bootstrap" || seg == "enroll" {
+			for j := i + 1; j < len(parts); j++ {
+				if parts[j] != "" && parts[j] != "node" && parts[j] != "mixel" {
+					parts[j] = "[REDACTED]"
+				}
+			}
+			break
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 func AccessLog(next http.Handler) http.Handler {
