@@ -123,7 +123,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		secret, err := s.store.Encryptor().Decrypt(routeAdmin.TOTPSecretEnc)
-		if err != nil || !auth.VerifyTOTPCode(secret, req.TOTPCode, time.Now().UTC()) {
+		if err != nil || !auth.VerifyTOTPCodeOnce(secret, req.TOTPCode, time.Now().UTC()) {
 			banned, banDur := s.limiter.RecordFailureAll(ipKey, userKey)
 			adminID := routeAdmin.ID
 			_ = s.store.InsertAuditLog(r.Context(), &adminID, "auth.totp_failed", "admin", fmt.Sprintf("%d", routeAdmin.ID), ip, map[string]any{
@@ -327,7 +327,7 @@ func (s *Server) handleTOTPEnable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !auth.VerifyTOTPCode(secret, req.Code, time.Now().UTC()) {
+	if !auth.VerifyTOTPCodeOnce(secret, req.Code, time.Now().UTC()) {
 		writeError(w, http.StatusBadRequest, "invalid verification code")
 		return
 	}
@@ -356,7 +356,7 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 
 	if admin.TOTPEnabled && admin.TOTPSecretEnc != "" {
 		secret, err := s.store.Encryptor().Decrypt(admin.TOTPSecretEnc)
-		if err != nil || !auth.VerifyTOTPCode(secret, req.Code, time.Now().UTC()) {
+		if err != nil || !auth.VerifyTOTPCodeOnce(secret, req.Code, time.Now().UTC()) {
 			writeError(w, http.StatusBadRequest, "invalid verification code")
 			return
 		}
