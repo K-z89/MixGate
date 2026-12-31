@@ -1,6 +1,9 @@
 package auth
 
 import (
+	"sync"
+	"encoding/hex"
+	"crypto/sha256"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -78,4 +81,33 @@ func VerifyTOTPCode(secret string, code string, now time.Time) bool {
 		}
 	}
 	return false
+}
+
+// --- Replay protection -------------------------------------------------
+// A TOTP code is valid for up to ~90s (prev/current/next window). Without
+// tracking, a captured code can be replayed inside that window. The guard
+// remembers hashes of accepted codes briefly and rejects reuse.
+
+var totpReplayMu sync.Mutex
+var totpReplaySeen = map[string]time.Time{}
+
+// VerifyTOTPCodeOnce verifies and consumes the code: second use fails.
+func VerifyTOTPCodeOnce(secret string, code string, now time.Time) bool {
+	if !VerifyTOTPCode(secret, code, now) {
+		return false
+	}
+	sum := sha256.Sum256([]byte(secret + ":" + strings.TrimSpace(code)))
+	key := hex.EncodeToString(sum[:])
+	totpReplayMu.Lock()
+	defer totpReplayMu.Unlock()
+	for k, exp := range totpReplaySeen {
+		if now.After(exp) {
+			delete(totpReplaySeen, k)
+		}
+	}
+	if _, seen := totpReplaySeen[key]; seen {
+		return false
+	}
+	totpReplaySeen[key] = now.Add(2 * time.Minute)
+	return true
 }
