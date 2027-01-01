@@ -13,7 +13,7 @@ import {
   UploadSimple,
   Warning,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { useI18n } from '../i18n/I18nContext';
 import { cn, formatBytes } from '../lib/utils';
 import type {
@@ -88,13 +88,14 @@ export function MigrationPage() {
 
   const handleRunPreview = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setErrorMsg('');
     setBusy(true);
     try {
       let res: MigrationPreviewResponse;
       if (sourceMode === 'file' || !supportsLiveApi) {
         if (!uploadFile) {
-          setErrorMsg('Please select an export or database file.');
+          setErrorMsg(t.requiredField.replace('{field}', t.migration.uploadFile));
           setBusy(false);
           return;
         }
@@ -123,14 +124,14 @@ export function MigrationPage() {
       }
       setStep(2);
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : 'Preview failed');
+      setErrorMsg(localizedErrorMessage(err, t.operationFailed));
     } finally {
       setBusy(false);
     }
   };
 
   const handleExecute = async () => {
-    if (!preview) return;
+    if (!preview || busy) return;
     setErrorMsg('');
     setBusy(true);
     try {
@@ -150,7 +151,7 @@ export function MigrationPage() {
       queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : 'Migration execution failed');
+      setErrorMsg(localizedErrorMessage(err, t.operationFailed));
     } finally {
       setBusy(false);
     }
@@ -606,7 +607,7 @@ export function MigrationPage() {
               </Button>
               <Button type="button" disabled={busy} onClick={handleExecute}>
                 {busy ? <CircleNotch size={15} className="animate-spin" /> : <CheckCircle size={16} />}
-                {busy ? t.migration.executing : t.migration.executeBtn}
+                {busy ? t.migration.executing : t.migration.uploadFile}
               </Button>
             </div>
           </Card>

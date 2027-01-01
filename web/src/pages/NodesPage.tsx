@@ -18,10 +18,10 @@ import {
   Trash,
   Warning,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
-import { formatBytes } from '../lib/utils';
+import { formatBytes, formatTimeOnly } from '../lib/utils';
 import type { EnrollTokenResponse, NodeServer } from '../types';
 import { Badge, Button, Card, Input, Modal } from '../components/ui/Primitives';
 import { useConfirm } from '../components/ui/ConfirmModal';
@@ -49,6 +49,7 @@ export function NodesPage() {
     type: 'ok' | 'err';
     text: string;
   } | null>(null);
+  const [installingKey, setInstallingKey] = useState('');
 
   const nodesQuery = useQuery({
     queryKey: ['nodes'],
@@ -69,7 +70,7 @@ export function NodesPage() {
       setEnrollError('');
     },
     onError: (err) =>
-      setEnrollError(err instanceof ApiError ? err.message : 'Failed to generate token'),
+      setEnrollError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const deleteNodeMutation = useMutation({
@@ -90,7 +91,7 @@ export function NodesPage() {
     onError: (err) =>
       setNodeActionFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Failed to dispatch update',
+        text: localizedErrorMessage(err, t.operationFailed),
       }),
   });
 
@@ -108,7 +109,7 @@ export function NodesPage() {
     onError: (err) =>
       setNodeActionFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Failed to update nodes',
+        text: localizedErrorMessage(err, t.operationFailed),
       }),
   });
 
@@ -121,7 +122,7 @@ export function NodesPage() {
     onError: (err) =>
       setNodeActionFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Failed to restart engine',
+        text: localizedErrorMessage(err, t.operationFailed),
       }),
   });
 
@@ -162,6 +163,10 @@ export function NodesPage() {
     () => allNodes.filter((n) => n.node_role !== 'mixel'),
     [allNodes],
   );
+  const mixelNodes = useMemo(
+    () => allNodes.filter((n) => n.node_role === 'mixel'),
+    [allNodes],
+  );
   const isNodeOutdated = (n: NodeServer) =>
     Boolean(
       masterVersion &&
@@ -173,6 +178,105 @@ export function NodesPage() {
     () => vpnNodes.filter((n) => n.status === 'online' && isNodeOutdated(n)).length,
     [vpnNodes, masterVersion],
   );
+
+  const engineDisplayName = (eng: string): string => {
+    switch (eng) {
+      case 'backhaul':
+        return 'Backhaul';
+      case 'rathole':
+        return 'Rathole';
+      case 'gost':
+        return 'GOST v3';
+      case 'udp2raw':
+        return 'udp2raw FakeTCP';
+      default:
+        return t.nodes.engineNative;
+    }
+  };
+
+  const handleInstallEngine = async (
+    node: NodeServer,
+    eng: 'backhaul' | 'rathole' | 'gost' | 'udp2raw',
+  ) => {
+    const key = `${node.id}:${eng}`;
+    setInstallingKey(key);
+    setNodeActionFeedback(null);
+    try {
+      const res = await api.installNodeEngine(node.id, eng, 'latest');
+      queryClient.invalidateQueries({ queryKey: ['nodes'] });
+      setNodeActionFeedback({
+        type: 'ok',
+        text: t.nodes.engineInstallOk
+          .replace('{engine}', engineDisplayName(eng))
+          .replace('{version}', res.version || '')
+          .replace('{node}', node.name)
+          .replace(/\s+/g, ' ')
+          .trim(),
+      });
+    } catch (err) {
+      setNodeActionFeedback({
+        type: 'err',
+        text: t.nodes.engineInstallFailed
+          .replace('{engine}', engineDisplayName(eng))
+          .replace('{node}', node.name)
+          .replace('{error}', localizedErrorMessage(err, 'install failed')),
+      });
+    } finally {
+      setInstallingKey('');
+    }
+  };
+
+  const renderEnginePanel = (node: NodeServer) => {
+    const engines = node.engine_status?.tunnel_engines ?? {};
+    const isOnline = node.status === 'online';
+    return (
+      <div className="mg-sharp mt-3 space-y-2 bg-inset p-3">
+        <div className="text-xs font-semibold text-ink">{t.nodes.tunnelEngines}</div>
+        <p className="text-[11px] leading-relaxed text-inkMuted">{t.nodes.tunnelEnginesHint}</p>
+        {!isOnline && (
+          <p className="text-[11px] font-medium text-warn">{t.nodes.engineOfflineHint}</p>
+        )}
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-inkSecondary">{t.nodes.engineNative}</span>
+            <Badge tone="emerald">
+              <Check size={12} />
+              {engines.native?.version || node.agent_version || t.nodes.engineInstalled}
+            </Badge>
+          </div>
+          {(['backhaul', 'rathole', 'gost', 'udp2raw'] as const).map((eng) => {
+            const info = engines[eng];
+            const busy = installingKey === `${node.id}:${eng}`;
+            return (
+              <div key={eng} className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-inkSecondary">{engineDisplayName(eng)}</span>
+                <span className="flex items-center gap-1.5">
+                  {info?.installed ? (
+                    <Badge tone="emerald">{info.version || t.nodes.engineInstalled}</Badge>
+                  ) : (
+                    <Badge tone="neutral">{t.nodes.engineNotInstalled}</Badge>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={!isOnline || busy}
+                    onClick={() => handleInstallEngine(node, eng)}
+                  >
+                    {busy ? (
+                      <CircleNotch size={12} className="animate-spin" />
+                    ) : (
+                      <CloudArrowDown size={13} />
+                    )}
+                    {busy ? t.nodes.engineInstalling : info?.installed ? t.update : t.install}
+                  </Button>
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
 
   const openEnrollModal = () => {
     setNodeName('');
@@ -203,7 +307,7 @@ export function NodesPage() {
             <div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-sm font-semibold text-ink">{node.name}</span>
-                <Badge tone="blue">{t.info.roleNodeServer}</Badge>
+                <Badge tone="blue">{node.node_role === 'mixel' ? t.info.roleIranRelay : t.info.roleNodeServer}</Badge>
                 {upStatus === 'downloading' && (
                   <Badge tone="amber">{t.nodes.updatingBadge}</Badge>
                 )}
@@ -275,7 +379,7 @@ export function NodesPage() {
           <span>
             {t.info.lastSeen}:{' '}
             <code dir="ltr" className="font-mono text-inkSecondary">
-              {node.last_seen ? new Date(node.last_seen).toLocaleTimeString() : t.info.never}
+              {node.last_seen ? formatTimeOnly(node.last_seen, t.info.never) : t.info.never}
             </code>
           </span>
         </div>
@@ -306,6 +410,8 @@ export function NodesPage() {
             </Button>
           </div>
         )}
+
+        {renderEnginePanel(node)}
 
         <div className="mt-3 space-y-2">
           <button
@@ -451,12 +557,22 @@ export function NodesPage() {
         ]} />
 
       {tab === 'servers' && (
-        <div className="grid gap-4 md:grid-cols-2">
-          {vpnNodes.map((node) => renderNodeCard(node))}
-          {vpnNodes.length === 0 && (
-            <Card className="col-span-full p-10 text-center text-xs text-inkMuted">
-              {t.info.noNodes}
-            </Card>
+        <div className="space-y-5">
+          <div className="grid gap-4 md:grid-cols-2">
+            {vpnNodes.map((node) => renderNodeCard(node))}
+            {vpnNodes.length === 0 && (
+              <Card className="col-span-full p-10 text-center text-xs text-inkMuted">
+                {nodesQuery.isLoading ? t.loading : nodesQuery.isError ? t.loadFailed : t.info.noNodes}
+              </Card>
+            )}
+          </div>
+          {mixelNodes.length > 0 && (
+            <div className="space-y-3">
+              <h2 className="text-sm font-semibold text-ink">{t.nodes.iranRelaysEngines}</h2>
+              <div className="grid gap-4 md:grid-cols-2">
+                {mixelNodes.map((node) => renderNodeCard(node))}
+              </div>
+            </div>
           )}
         </div>
       )}

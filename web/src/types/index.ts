@@ -93,6 +93,12 @@ export interface NodeEngineStatus {
   wg_error?: string;
   mtproto_running?: boolean;
   mtproto_error?: string;
+  tor_running?: boolean;
+  tor_error?: string;
+  tor_instances?: number;
+  tor_desired?: number;
+  tor_queued?: number;
+  tor_capacity?: number;
   active_inbounds: number;
   uptime_sec: number;
   os_uptime_sec?: number;
@@ -788,6 +794,12 @@ export interface TorBulkCreateResponse {
   created_count: number;
   skipped_count: number;
   error_count: number;
+  sync_coalesced?: boolean;
+  tor_capacity?: {
+    max_running_instances: number;
+    env: string;
+    note: string;
+  };
 }
 
 export type WARPMode = 'all' | 'domains_only';
@@ -1202,6 +1214,37 @@ export interface ReleaseEntry {
   direction: 'upgrade' | 'downgrade' | 'current' | string;
 }
 
+export interface PanelUpdatePreflight {
+  helper_path: string;
+  helper_present: boolean;
+  helper_executable: boolean;
+  helper_root_owned: boolean;
+  helper_writable_by_non_root: boolean;
+  sudo_present: boolean;
+  needs_privileged_helper: boolean;
+  ready: boolean;
+  code?: string;
+  message?: string;
+  remediation?: string;
+  self_healed?: string[];
+}
+
+export interface PanelUpdateStatus {
+  state: string;
+  target_version?: string;
+  current_version: string;
+  direction?: string;
+  message?: string;
+  error?: string;
+  code?: string;
+  remediation?: string;
+  synced_agents?: number[];
+  started_at?: string;
+  updated_at?: string;
+  finished_at?: string;
+  preflight?: PanelUpdatePreflight;
+}
+
 export interface SystemReleasesResponse {
   current_panel_version: string;
   current_xray_version: string;
@@ -1209,6 +1252,8 @@ export interface SystemReleasesResponse {
   xray_releases: ReleaseEntry[];
   panel_error?: string;
   xray_error?: string;
+  update_preflight?: PanelUpdatePreflight;
+  update_status?: PanelUpdateStatus;
   github_repo: string;
   xray_repo: string;
 }
