@@ -31,7 +31,7 @@ import {
   Warning,
   X,
 } from '../components/icons';
-import { api, ApiError } from '../lib/api';
+import { api, localizedErrorMessage } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
 import { useI18n } from '../i18n/I18nContext';
 import { bytesToGB, cn, formatBytes, gbToBytes } from '../lib/utils';
@@ -166,6 +166,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
   const [infoClientId, setInfoClientId] = useState<number | null>(null);
 
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [nodeFilter, setNodeFilter] = useState('');
   const [inboundFilter, setInboundFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
@@ -237,17 +238,22 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
   const groupsQuery = useQuery({ queryKey: ['client-groups'], queryFn: api.listClientGroups });
   const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.getSettings });
   const clientsQuery = useQuery({
-    queryKey: ['clients', nodeFilter, inboundFilter, groupFilter, statusFilter, search],
+    queryKey: ['clients', nodeFilter, inboundFilter, groupFilter, statusFilter, debouncedSearch],
     queryFn: () =>
       api.listClients({
         node_id: nodeFilter ? Number(nodeFilter) : undefined,
         inbound_id: inboundFilter ? Number(inboundFilter) : undefined,
         group_id: groupFilter ? Number(groupFilter) : undefined,
         status: statusFilter || undefined,
-        q: search.trim() || undefined,
+        q: debouncedSearch.trim() || undefined,
       }),
     refetchInterval: 15000,
   });
+
+  useEffect(() => {
+    const id = window.setTimeout(() => setDebouncedSearch(search), 300);
+    return () => window.clearTimeout(id);
+  }, [search]);
 
   const canCreate = currentAdmin.role === 'super_admin' || currentAdmin.permissions.can_create_client;
   const canEdit = currentAdmin.role === 'super_admin' || currentAdmin.permissions.can_edit_client;
@@ -258,7 +264,8 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
     if (prefillInbound && canCreate) {
       setEditing(null);
       setFormError('');
-      setSelectedInboundIds([Number(prefillInbound)]);
+      const parsedInbound = Number(prefillInbound);
+      setSelectedInboundIds(Number.isInteger(parsedInbound) && parsedInbound > 0 ? [parsedInbound] : []);
       setGroupId('');
       setNote('');
       setEmailOrName('');
@@ -283,9 +290,17 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       setQrUrl('');
       return;
     }
+    let active = true;
     QRCode.toDataURL(payload, { width: 220, margin: 1 })
-      .then(setQrUrl)
-      .catch(() => setQrUrl(''));
+      .then((url) => {
+        if (active) setQrUrl(url);
+      })
+      .catch(() => {
+        if (active) setQrUrl('');
+      });
+    return () => {
+      active = false;
+    };
   }, [exportData, exportIndex]);
 
   const createMutation = useMutation({
@@ -296,7 +311,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to create client'),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const updateMutation = useMutation({
@@ -308,7 +323,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       setModalOpen(false);
     },
-    onError: (err) => setFormError(err instanceof ApiError ? err.message : 'Failed to update client'),
+    onError: (err) => setFormError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const toggleMutation = useMutation({
@@ -323,7 +338,9 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
 
   const deleteMutation = useMutation({
     mutationFn: api.deleteClient,
-    onSuccess: () => {
+    onSuccess: (_res, deletedId) => {
+      setSelectedIds((prev) => prev.filter((id) => id !== deletedId));
+      setInfoClientId((prev) => (prev === deletedId ? null : prev));
       queryClient.invalidateQueries({ queryKey: ['clients'] });
       queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard-info'] });
@@ -340,7 +357,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       setBcCopiedAll(false);
       setBcResult(res);
     },
-    onError: (err) => setBcError(err instanceof ApiError ? err.message : 'Bulk create failed'),
+    onError: (err) => setBcError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const bulkMutation = useMutation({
@@ -360,7 +377,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
     onError: (err) =>
       setBulkFeedback({
         type: 'err',
-        text: err instanceof ApiError ? err.message : 'Bulk action failed',
+        text: localizedErrorMessage(err, t.operationFailed),
       }),
   });
 
@@ -387,14 +404,23 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
       queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       queryClient.invalidateQueries({ queryKey: ['clients'] });
     },
-    onError: (err) => setGrpError(err instanceof ApiError ? err.message : 'Failed to save group'),
+    onError: (err) => setGrpError(localizedErrorMessage(err, t.operationFailed)),
   });
 
   const deleteGroupMutation = useMutation({
     mutationFn: api.deleteClientGroup,
-    onSuccess: () => {
-      if (groupFilter && !groups.some((g) => String(g.id) === groupFilter)) {
+    onSuccess: (_res, deletedGroupId) => {
+      if (groupFilter === String(deletedGroupId)) {
         setGroupFilter('');
+      }
+      if (groupId === String(deletedGroupId)) {
+        setGroupId('');
+      }
+      if (bulkTargetGroup === String(deletedGroupId)) {
+        setBulkTargetGroup('');
+      }
+      if (bcGroupId === String(deletedGroupId)) {
+        setBcGroupId('');
       }
       queryClient.invalidateQueries({ queryKey: ['client-groups'] });
       queryClient.invalidateQueries({ queryKey: ['clients'] });
@@ -484,10 +510,15 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
     e.preventDefault();
     setFormError('');
     if (selectedInboundIds.length === 0) {
-      setFormError('Select at least one inbound');
+      setFormError(t.clients.selectInboundRequired);
       return;
     }
-    const trafficBytes = gbToBytes(Number(trafficLimitGB) || 0);
+    const trafficGb = Number(trafficLimitGB);
+    if (trafficLimitGB.trim() !== '' && (!Number.isFinite(trafficGb) || trafficGb < 0)) {
+      setFormError(t.invalidValue);
+      return;
+    }
+    const trafficBytes = gbToBytes(trafficGb || 0);
     const holdSec = onHold ? Math.max(1, Number(onHoldDays) || 30) * 86400 : 0;
     const expiryIso = !onHold && expiryDate ? `${expiryDate}T23:59:59Z` : '';
     const devLimit = Math.min(10, Math.max(1, Number(maxDevices) || 1));
@@ -1080,7 +1111,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
               {clients.length === 0 && (
                 <tr>
                   <td colSpan={7} className="px-4 py-10 text-center text-xs text-inkMuted">
-                    {t.clients.noClients}
+                    {clientsQuery.isLoading ? t.loading : clientsQuery.isError ? t.loadFailed : t.clients.noClients}
                   </td>
                 </tr>
               )}
@@ -1336,7 +1367,7 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
         })}
         {clients.length === 0 && (
           <Card className="col-span-full p-8 text-center text-xs text-inkMuted">
-            {t.clients.noClients}
+            {clientsQuery.isLoading ? t.loading : clientsQuery.isError ? t.loadFailed : t.clients.noClients}
           </Card>
         )}
       </div>
@@ -1792,6 +1823,11 @@ export function ClientsPage({ currentAdmin }: ClientsPageProps) {
             }
             if (bcInboundIds.length === 0) {
               setBcError(t.clients.selectInboundRequired);
+              return;
+            }
+            const bcTrafficGb = Number(bcTrafficGB);
+            if (!bcUnlimited && bcTrafficGB.trim() !== '' && (!Number.isFinite(bcTrafficGb) || bcTrafficGb < 0)) {
+              setBcError(t.invalidValue);
               return;
             }
             bulkCreateMutation.mutate({

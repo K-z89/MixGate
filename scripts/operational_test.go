@@ -158,3 +158,38 @@ func TestMixChangeControlPortOption(t *testing.T) {
 		requireContains(t, "mix.sh", mix, kept)
 	}
 }
+
+func TestMixResetDatabaseOption(t *testing.T) {
+	mix := readScript(t, "mix.sh")
+	requireContains(t, "mix.sh", mix,
+		"option_reset_database() {",
+		"24) Reset Panel Database to Fresh Install (Danger Zone)",
+		"24) option_reset_database ;;",
+		"Select an option [0-24]: ",
+		`run_master_cli reset-db --confirm "RESET DATABASE"`,
+		"wallet.db",
+		"nodes must be re-enrolled",
+	)
+	start := strings.Index(mix, "option_reset_database() {")
+	end := strings.Index(mix, "option_toggle_service() {")
+	if start < 0 || end <= start {
+		t.Fatalf("option_reset_database bounds not found")
+	}
+	body := mix[start:end]
+	confirmIdx := strings.Index(body, `read -r -p "Type RESET DATABASE to confirm: " confirm`)
+	stopIdx := strings.Index(body, `systemctl stop "${SERVICE_NAME}"`)
+	resetIdx := strings.Index(body, `run_master_cli reset-db --confirm "RESET DATABASE"`)
+	startIdx := strings.LastIndex(body, `systemctl start "${SERVICE_NAME}"`)
+	if confirmIdx < 0 || stopIdx < 0 || resetIdx < 0 || startIdx < 0 {
+		t.Fatalf("option_reset_database missing confirm/stop/reset/start steps")
+	}
+	if !(confirmIdx < stopIdx && stopIdx < resetIdx && resetIdx < startIdx) {
+		t.Errorf("option_reset_database order must be confirm -> stop -> reset-db -> start")
+	}
+	requireContains(t, "mix.sh option_reset_database", body,
+		`if [[ "${confirm}" != "RESET DATABASE" ]]`,
+		"Database reset cancelled.",
+		"Restarted ${SERVICE_NAME} with the previous database state.",
+		"Save the new initial super-admin credentials shown above.",
+	)
+}

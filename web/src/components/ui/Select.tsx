@@ -184,6 +184,7 @@ export function Select({
           <div
             ref={menuRef}
             role="listbox"
+            data-mg-popover="true"
             style={{
               position: 'fixed',
               top: pos.top,
@@ -382,6 +383,7 @@ export function Combobox({
         createPortal(
           <div
             ref={menuRef}
+            data-mg-popover="true"
             style={{
               position: 'fixed',
               top: pos.top,

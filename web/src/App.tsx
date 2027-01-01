@@ -1,10 +1,11 @@
 import React from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { api } from './lib/api';
+import { api, ApiError, localizedErrorMessage } from './lib/api';
 import { getBasePath } from './lib/basePath';
+import { emitErrorToast } from './lib/clipboard';
 import { useI18n } from './i18n/I18nContext';
-import { canAccessSection, getFirstPermittedPath, type SectionKey } from './lib/permissions';
+import { ALL_SECTIONS, canAccessSection, getFirstPermittedPath, type SectionKey } from './lib/permissions';
 import type { Admin } from './types';
 import { Layout } from './components/Layout';
 import { ConfirmProvider } from './components/ui/ConfirmModal';
@@ -46,15 +47,20 @@ export function App() {
     queryKey: ['me'],
     queryFn: api.me,
     retry: false,
+    meta: { silentError: true },
   });
 
   const handleLogout = async () => {
     try {
       await api.logout();
-    } finally {
-      queryClient.clear();
-      queryClient.invalidateQueries({ queryKey: ['me'] });
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 401)) {
+        emitErrorToast(localizedErrorMessage(err, t.operationFailed));
+        return;
+      }
     }
+    queryClient.clear();
+    await queryClient.invalidateQueries({ queryKey: ['me'] });
   };
 
   if (meQuery.isLoading) {
@@ -66,16 +72,48 @@ export function App() {
   }
 
   const currentAdmin = meQuery.data?.admin ?? null;
+  const meLoadFailed =
+    meQuery.isError && !(meQuery.error instanceof ApiError && meQuery.error.status === 401);
+  const hasAnySection = currentAdmin
+    ? ALL_SECTIONS.some((section) => canAccessSection(currentAdmin, section.key))
+    : false;
 
   return (
     <ConfirmProvider>
       <BrowserRouter basename={getBasePath() || '/'}>
-      {!currentAdmin ? (
+      {meLoadFailed && !currentAdmin ? (
+        <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-canvas px-4 text-center">
+          <p className="text-sm font-medium text-ink">{t.loadFailed}</p>
+          <p className="max-w-md text-xs text-inkMuted">
+            {localizedErrorMessage(meQuery.error, t.operationFailed)}
+          </p>
+          <button
+            type="button"
+            onClick={() => void meQuery.refetch()}
+            disabled={meQuery.isFetching}
+            className="mg-sharp h-9 rounded-[4px] bg-accent px-4 text-sm font-medium text-accentFg disabled:opacity-50"
+          >
+            {t.refresh}
+          </button>
+        </div>
+      ) : !currentAdmin ? (
         <LoginPage
           onSuccess={() => {
             queryClient.invalidateQueries({ queryKey: ['me'] });
           }}
         />
+      ) : !hasAnySection ? (
+        <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-canvas px-4 text-center">
+          <p className="text-base font-semibold text-ink">{t.noAccessTitle}</p>
+          <p className="max-w-md text-sm text-inkMuted">{t.noAccessHint}</p>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="mg-sharp h-9 rounded-[4px] bg-accent px-4 text-sm font-medium text-accentFg"
+          >
+            {t.signOut}
+          </button>
+        </div>
       ) : (
         <Layout admin={currentAdmin} onLogout={handleLogout}>
           <Routes>

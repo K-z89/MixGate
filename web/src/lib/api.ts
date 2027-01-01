@@ -50,6 +50,7 @@ import type {
   SSLMode,
   SSLSettings,
   SubTemplateState,
+  PanelUpdateStatus,
   SystemReleasesResponse,
   TelegramSettings,
   TelemetryWindow,
@@ -87,7 +88,12 @@ function readCookie(name: string): string {
   for (const part of parts) {
     const [k, ...rest] = part.trim().split('=');
     if (k === name) {
-      return decodeURIComponent(rest.join('='));
+      const raw = rest.join('=');
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
     }
   }
   return '';
@@ -97,22 +103,100 @@ function getCsrfToken(): string {
   return readCookie('mg_csrf') || cachedCsrfToken;
 }
 
+function errorMessageFrom(data: unknown, fallback: string): string {
+  if (data && typeof data === 'object' && 'error' in data) {
+    const err = (data as { error?: unknown }).error;
+    if (typeof err === 'string' && err.trim()) return err;
+  }
+  return fallback;
+}
+
+function errorFlagFrom(data: unknown, key: string): boolean {
+  if (data && typeof data === 'object' && key in data) {
+    return Boolean((data as Record<string, unknown>)[key]);
+  }
+  return false;
+}
+
 export class ApiError extends Error {
   status: number;
   totpRequired: boolean;
   stepUpRequired: boolean;
+  code: string;
+  remediation: string;
 
-  constructor(message: string, status: number, totpRequired = false, stepUpRequired = false) {
+  constructor(message: string, status: number, totpRequired = false, stepUpRequired = false, code = '', remediation = '') {
     super(message);
     this.status = status;
     this.totpRequired = totpRequired;
     this.stepUpRequired = stepUpRequired;
+    this.code = code;
+    this.remediation = remediation;
   }
+}
+
+const FA_ERROR_PATTERNS: [RegExp, string][] = [
+  [/invalid (username|credentials)|incorrect password|wrong password/i, 'نام کاربری یا رمز عبور نادرست است.'],
+  [/totp|two-factor|2fa|verification code/i, 'کد تأیید دومرحله‌ای نادرست یا منقضی شده است.'],
+  [/step.?up|re-?auth/i, 'برای ادامه، تأیید دوباره هویت لازم است.'],
+  [/unauthorized|not authenticated|session expired|login required/i, 'نشست شما منقضی شده است. دوباره وارد شوید.'],
+  [/forbidden|permission denied|not allowed|insufficient/i, 'اجازه انجام این عملیات را ندارید.'],
+  [/rate limit|too many requests/i, 'تعداد درخواست‌ها بیش از حد مجاز است. کمی صبر کنید و دوباره تلاش کنید.'],
+  [/already exists|duplicate|conflict/i, 'این مورد از قبل وجود دارد یا با داده موجود تداخل دارد.'],
+  [/not found/i, 'مورد درخواستی پیدا نشد.'],
+  [/port.*(invalid|between|range)|invalid port/i, 'پورت باید بین ۱ تا ۶۵۵۳۵ باشد.'],
+  [/password.*(short|weak|length|required)/i, 'رمز عبور معتبر نیست یا بیش از حد کوتاه است.'],
+  [/(is )?required|must not be empty|missing/i, 'همه فیلدهای لازم را کامل کنید.'],
+  [/invalid|malformed|must be|out of range/i, 'مقدار واردشده معتبر نیست.'],
+  [/timeout|timed out|deadline/i, 'پاسخ سرور بیش از حد طول کشید. دوباره تلاش کنید.'],
+  [/unreachable|connection refused|network/i, 'ارتباط با سرور یا نود برقرار نشد.'],
+  [/internal server error|request failed/i, 'خطای داخلی سرور رخ داد. دوباره تلاش کنید.'],
+];
+
+export function localizedErrorMessage(err: unknown, fallback: string): string {
+  if (!(err instanceof ApiError) || !err.message.trim()) {
+    return fallback;
+  }
+  let lang = 'en';
+  try {
+    lang = window.localStorage.getItem('mixgate_lang') || 'en';
+  } catch {
+    lang = 'en';
+  }
+  if (lang !== 'fa') {
+    return err.message;
+  }
+  for (const [pattern, message] of FA_ERROR_PATTERNS) {
+    if (pattern.test(err.message)) {
+      return message;
+    }
+  }
+  if (err.status === 401) return 'نشست شما منقضی شده است. دوباره وارد شوید.';
+  if (err.status === 403) return 'اجازه انجام این عملیات را ندارید.';
+  if (err.status === 404) return 'مورد درخواستی پیدا نشد.';
+  if (err.status === 409) return 'این مورد از قبل وجود دارد یا با داده موجود تداخل دارد.';
+  if (err.status === 429) return 'تعداد درخواست‌ها بیش از حد مجاز است. کمی صبر کنید و دوباره تلاش کنید.';
+  if (err.status >= 500) return 'خطای داخلی سرور رخ داد. دوباره تلاش کنید.';
+  return fallback;
 }
 
 export interface StepUpCreds {
   password: string;
   totpCode?: string;
+}
+
+export interface DatabaseResetResponse {
+  status: string;
+  engine: string;
+  backup_filename: string;
+  backup_sha256: string;
+  backup_bytes: number;
+  restart_required: boolean;
+  initial_admin: {
+    username: string;
+    password: string;
+    custom_path: string;
+  };
 }
 
 export function stepUpHeaders(creds: StepUpCreds): Record<string, string> {
@@ -143,16 +227,19 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     credentials: 'include',
   });
 
-  const data = await res.json().catch(() => ({}));
+  const data: unknown = await res.json().catch(() => ({}));
   if (!res.ok) {
+    const errData = data as { code?: unknown; remediation?: unknown } | null;
     throw new ApiError(
-      typeof data.error === 'string' ? data.error : `Request failed (${res.status})`,
+      errorMessageFrom(data, `Request failed (${res.status})`),
       res.status,
-      Boolean(data.totp_required),
-      Boolean(data.step_up_required),
+      errorFlagFrom(data, 'totp_required'),
+      errorFlagFrom(data, 'step_up_required'),
+      typeof errData?.code === 'string' ? errData.code : '',
+      typeof errData?.remediation === 'string' ? errData.remediation : '',
     );
   }
-  return data as T;
+  return (data ?? {}) as T;
 }
 
 export const api = {
@@ -342,7 +429,7 @@ export const api = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new ApiError(
-        typeof data.error === 'string' ? data.error : `Template upload failed (${res.status})`,
+        errorMessageFrom(data, `Template upload failed (${res.status})`),
         res.status,
       );
     }
@@ -363,7 +450,7 @@ export const api = {
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new ApiError(
-        typeof data.error === 'string' ? data.error : `Starter download failed (${res.status})`,
+        errorMessageFrom(data, `Starter download failed (${res.status})`),
         res.status,
       );
     }
@@ -389,7 +476,7 @@ export const api = {
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new ApiError(
-        typeof data.error === 'string' ? data.error : `Preview render failed (${res.status})`,
+        errorMessageFrom(data, `Preview render failed (${res.status})`),
         res.status,
       );
     }
@@ -449,7 +536,7 @@ export const api = {
       body: JSON.stringify({ engine }),
     }),
 
-  installNodeEngine: (id: number, engine: 'backhaul' | 'rathole' | 'gost' | 'udp2raw', version = 'latest') =>
+  installNodeEngine: (id: number, engine: 'native' | 'backhaul' | 'rathole' | 'gost' | 'udp2raw', version = 'latest') =>
     request<{ engine: string; installed: boolean; version?: string; path?: string; error?: string }>(
       `/api/nodes/${id}/engines/install`,
       {
@@ -1469,13 +1556,19 @@ export const api = {
     request<SystemReleasesResponse>(`/api/system/releases${refresh ? '?refresh=true' : ''}`),
 
   changePanelVersion: (version: string) =>
-    request<{ status: string; direction: string; target_version: string; synced_agents?: number[] }>(
-      '/api/system/panel-version',
-      {
-        method: 'POST',
-        body: JSON.stringify({ version }),
-      },
-    ),
+    request<PanelUpdateStatus>('/api/system/panel-version', {
+      method: 'POST',
+      body: JSON.stringify({ version }),
+    }),
+
+  getPanelUpdateStatus: () => request<PanelUpdateStatus>('/api/system/panel-version/status'),
+
+  getPanelVersion: async (): Promise<string> => {
+    const res = await fetch(`${getBasePath()}/api/version`, { credentials: 'include' });
+    if (!res.ok) throw new Error(`version check failed (${res.status})`);
+    const data = (await res.json()) as { version?: string };
+    return data.version ?? '';
+  },
 
   setNodeXrayVersion: (id: number, version: string) =>
     request<{ status: string; node_id: number; target_version: string }>(`/api/nodes/${id}/xray-version`, {
@@ -1550,7 +1643,7 @@ export const api = {
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
       throw new ApiError(
-        typeof errData.error === 'string' ? errData.error : `Backup download failed (${res.status})`,
+        errorMessageFrom(errData, `Backup download failed (${res.status})`),
         res.status,
       );
     }
@@ -1586,12 +1679,19 @@ export const api = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new ApiError(
-        typeof data.error === 'string' ? data.error : `Restore failed (${res.status})`,
+        errorMessageFrom(data, `Restore failed (${res.status})`),
         res.status,
       );
     }
     return data as { status: string };
   },
+
+  resetDatabase: (confirmation: string, creds: StepUpCreds) =>
+    request<DatabaseResetResponse>('/api/settings/database/reset', {
+      method: 'POST',
+      headers: stepUpHeaders(creds),
+      body: JSON.stringify({ confirmation }),
+    }),
 
   migrationPreviewFile: async (
     sourcePanel: MigrationSourcePanel,
@@ -1614,7 +1714,7 @@ export const api = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new ApiError(
-        typeof data.error === 'string' ? data.error : `Preview failed (${res.status})`,
+        errorMessageFrom(data, `Preview failed (${res.status})`),
         res.status,
       );
     }

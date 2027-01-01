@@ -517,6 +517,9 @@ func (r *rawUDPReverseRunner) startIran() error {
 					if existingSID, exists := r.addrToID[key]; exists && r.idToClient[existingSID] != nil {
 						sid = existingSID
 						entry = r.idToClient[existingSID]
+					} else if len(r.idToClient) >= maxUDPSessions {
+						r.sessMu.Unlock()
+						continue
 					} else {
 						newSID, idErr := randomUDPSessionID(r.idToClient)
 						if idErr != nil {
@@ -706,6 +709,12 @@ func (r *rawUDPReverseRunner) startForeign() error {
 					continue
 				}
 				if !ok {
+					fMu.RLock()
+					sessionCount := len(foreignSessions)
+					fMu.RUnlock()
+					if sessionCount >= maxUDPSessions {
+						continue
+					}
 					lc, dErr := net.DialUDP("udp", nil, targetAddr)
 					if dErr != nil {
 						r.stats.setError("dial local udp " + targetLabel + ": " + dErr.Error())
