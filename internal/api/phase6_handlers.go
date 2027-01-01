@@ -44,7 +44,33 @@ type updateAPIKeyRequest struct {
 	Enabled      *bool    `json:"enabled"`
 }
 
+func validateNamedSecretInput(name string, secret string, secretRequired bool) error {
+	if len([]rune(name)) == 0 || len([]rune(name)) > 128 {
+		return errors.New("name must be between 1 and 128 characters")
+	}
+	for _, r := range name {
+		if r < 32 || r == 127 {
+			return errors.New("name must not contain control characters")
+		}
+	}
+	if secretRequired && len(secret) < 16 {
+		return errors.New("secret must be at least 16 characters")
+	}
+	if len(secret) > 1024 {
+		return errors.New("secret must be at most 1024 characters")
+	}
+	for _, r := range secret {
+		if r < 32 || r == 127 {
+			return errors.New("secret must not contain control characters")
+		}
+	}
+	return nil
+}
+
 func validateScopes(scopes []string) ([]string, error) {
+	if len(scopes) > 64 {
+		return nil, errors.New("too many scopes")
+	}
 	if len(scopes) == 0 {
 		return nil, errors.New("at least one scope is required")
 	}
@@ -90,8 +116,8 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" {
-		writeError(w, http.StatusBadRequest, "name is required")
+	if err := validateNamedSecretInput(req.Name, "", false); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	scopes, err := validateScopes(req.Scopes)
@@ -118,11 +144,12 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rpm := req.RateLimitRPM
-	if rpm <= 0 {
+	if rpm == 0 {
 		rpm = 120
 	}
-	if rpm > 60000 {
-		rpm = 60000
+	if rpm < 1 || rpm > 60000 {
+		writeError(w, http.StatusBadRequest, "rate_limit_rpm must be between 1 and 60000")
+		return
 	}
 	var expiresAt *time.Time
 	if strings.TrimSpace(req.ExpiresAt) != "" {
@@ -137,6 +164,10 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	enabled := true
 	if req.Enabled != nil {
 		enabled = *req.Enabled
+	}
+	if enabled && expiresAt != nil && !expiresAt.After(time.Now().UTC()) {
+		writeError(w, http.StatusBadRequest, "expires_at must be in the future for an enabled API key")
+		return
 	}
 
 	rawHex, err := crypto.RandomTokenHex(24)
@@ -195,8 +226,13 @@ func (s *Server) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid update payload")
 		return
 	}
-	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-		existing.Name = strings.TrimSpace(*req.Name)
+	if req.Name != nil {
+		name := strings.TrimSpace(*req.Name)
+		if err := validateNamedSecretInput(name, "", false); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		existing.Name = name
 	}
 	if req.Scopes != nil {
 		scopes, vErr := validateScopes(req.Scopes)
@@ -205,7 +241,11 @@ func (s *Server) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		owner, oErr := s.store.GetAdminByID(r.Context(), existing.AdminID)
-		if oErr == nil && owner.Role != models.RoleSuperAdmin {
+		if oErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load API key owner")
+			return
+		}
+		if owner.Role != models.RoleSuperAdmin {
 			for _, sc := range scopes {
 				if sc == publicapi.ScopeAdminsWrite {
 					writeError(w, http.StatusBadRequest, "admins:write scope can only be granted to super-admin keys")
@@ -238,6 +278,10 @@ func (s *Server) handleUpdateAPIKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled
+	}
+	if existing.Enabled && existing.ExpiresAt != nil && !existing.ExpiresAt.After(time.Now().UTC()) {
+		writeError(w, http.StatusBadRequest, "expires_at must be in the future for an enabled API key")
+		return
 	}
 	if err := s.store.UpdateAPIKey(r.Context(), existing); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update API key")
@@ -292,6 +336,9 @@ func validateWebhookURLAndEvents(rawURL string, evs []string, opts netsec.Option
 	if len(evs) == 0 {
 		return "", nil, errors.New("at least one event is required")
 	}
+	if len(evs) > 64 {
+		return "", nil, errors.New("too many webhook events")
+	}
 	seen := make(map[string]bool, len(evs))
 	out := make([]string, 0, len(evs))
 	for _, raw := range evs {
@@ -326,8 +373,8 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" {
-		writeError(w, http.StatusBadRequest, "name is required")
+	if err := validateNamedSecretInput(req.Name, strings.TrimSpace(req.Secret), false); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	cleanURL, cleanEvents, err := validateWebhookURLAndEvents(req.URL, req.Events, s.netsecOptions())
@@ -394,8 +441,13 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid update payload")
 		return
 	}
-	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-		existing.Name = strings.TrimSpace(*req.Name)
+	if req.Name != nil {
+		name := strings.TrimSpace(*req.Name)
+		if err := validateNamedSecretInput(name, "", false); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		existing.Name = name
 	}
 	nextURL := existing.URL
 	if req.URL != nil {
@@ -413,11 +465,12 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 	existing.URL = cleanURL
 	existing.Events = cleanEvents
 	if req.Secret != nil && strings.TrimSpace(*req.Secret) != "" {
-		if len(strings.TrimSpace(*req.Secret)) < 16 {
-			writeError(w, http.StatusBadRequest, "webhook secret must be at least 16 characters")
+		secret := strings.TrimSpace(*req.Secret)
+		if err := validateNamedSecretInput(existing.Name, secret, true); err != nil {
+			writeError(w, http.StatusBadRequest, "webhook secret must be between 16 and 1024 characters without control characters")
 			return
 		}
-		existing.Secret = strings.TrimSpace(*req.Secret)
+		existing.Secret = secret
 	}
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled
@@ -479,7 +532,7 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 	status, sendErr := disp.SendTest(r.Context(), *hook)
 	if sendErr != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
-			"error":       sendErr.Error(),
+			"error":       "webhook delivery failed",
 			"status_code": status,
 		})
 		return
@@ -702,8 +755,8 @@ func (s *Server) handleUpdateBackupPassphrase(w http.ResponseWriter, r *http.Req
 		return
 	}
 	pass := strings.TrimSpace(req.Passphrase)
-	if pass != "" && len(pass) < 8 {
-		writeError(w, http.StatusBadRequest, "backup passphrase must be empty or at least 8 characters")
+	if pass != "" && (len(pass) < 8 || len(pass) > 1024) {
+		writeError(w, http.StatusBadRequest, "backup passphrase must be empty or between 8 and 1024 characters")
 		return
 	}
 	if err := s.store.SetSetting(r.Context(), telegrambot.KeyBackupPassphrase, pass, true); err != nil {
@@ -738,7 +791,7 @@ func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := backup.Create(ctx, s.store, passphrase)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to create backup: "+err.Error())
+		writeError(w, http.StatusInternalServerError, "failed to create backup")
 		return
 	}
 	if caller, ok := middleware.AuthAdminFromContext(ctx); ok {
@@ -838,7 +891,11 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := backup.Restore(ctx, s.store, passphrase, data); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		if errors.Is(err, backup.ErrInvalidFormat) || errors.Is(err, backup.ErrDecryptFailed) {
+			writeError(w, http.StatusBadRequest, "invalid backup file or passphrase")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to restore backup")
 		return
 	}
 	if caller, ok := middleware.AuthAdminFromContext(ctx); ok {

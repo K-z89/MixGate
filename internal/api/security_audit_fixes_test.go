@@ -183,33 +183,38 @@ func TestTOTPDisableFailuresAreRateLimited(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get super: %v", err)
 	}
-	secret, err := auth.GenerateTOTPSecret()
-	if err != nil {
-		t.Fatalf("generate TOTP secret: %v", err)
-	}
-	secretEnc, err := store.Encryptor().Encrypt(secret)
-	if err != nil {
-		t.Fatalf("encrypt TOTP secret: %v", err)
-	}
-	if err := store.UpdateAdminTOTP(ctx, super.ID, secretEnc, true); err != nil {
-		t.Fatalf("enable TOTP: %v", err)
-	}
-	validCode, err := auth.GenerateTOTPCode(secret, time.Now().UTC())
-	if err != nil {
-		t.Fatalf("generate TOTP code: %v", err)
-	}
-	wrongCode := "000000"
-	if wrongCode == validCode {
-		wrongCode = "111111"
-	}
 	var last *httptest.ResponseRecorder
 	for i := 0; i < 5; i++ {
-		validCode, err = auth.GenerateTOTPCode(secret, time.Now().UTC())
+		// Rotate the secret each attempt: step-up codes are single-use
+		// (anti-replay), so reusing one valid code would fail step-up on
+		// the second attempt instead of exercising the disable limiter.
+		// A fresh secret stands in for waiting for the next code window.
+		secret, err := auth.GenerateTOTPSecret()
 		if err != nil {
-			t.Fatalf("regenerate TOTP code: %v", err)
+			t.Fatalf("generate TOTP secret: %v", err)
 		}
-		if wrongCode == validCode {
-			wrongCode = "222222"
+		secretEnc, err := store.Encryptor().Encrypt(secret)
+		if err != nil {
+			t.Fatalf("encrypt TOTP secret: %v", err)
+		}
+		if err := store.UpdateAdminTOTP(ctx, super.ID, secretEnc, true); err != nil {
+			t.Fatalf("enable TOTP: %v", err)
+		}
+		now := time.Now().UTC()
+		validCode, err := auth.GenerateTOTPCode(secret, now)
+		if err != nil {
+			t.Fatalf("generate TOTP code: %v", err)
+		}
+		wrongCode := ""
+		for _, candidate := range []string{"000000", "111111", "222222", "333333"} {
+			if auth.VerifyTOTPCode(secret, candidate, now) {
+				continue
+			}
+			wrongCode = candidate
+			break
+		}
+		if wrongCode == "" {
+			t.Fatal("could not pick a wrong TOTP code")
 		}
 		last = doStepUpRequest(
 			handler,

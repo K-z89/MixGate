@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -45,6 +44,58 @@ func permissionRank(level string) int {
 
 func isValidPermissionLevel(level string) bool {
 	return permissionRank(level) > 0
+}
+
+func validateFederationKeyFields(name string, allowedNodeIDs []int64) ([]int64, error) {
+	if name == "" || len(name) > 128 {
+		return nil, errors.New("name must be 1 to 128 characters")
+	}
+	for _, r := range name {
+		if r < 32 || r == 127 {
+			return nil, errors.New("name contains invalid characters")
+		}
+	}
+	if len(allowedNodeIDs) > 1000 {
+		return nil, errors.New("allowed_node_ids must contain at most 1000 nodes")
+	}
+	seen := make(map[int64]bool, len(allowedNodeIDs))
+	out := make([]int64, 0, len(allowedNodeIDs))
+	for _, id := range allowedNodeIDs {
+		if id <= 0 {
+			return nil, errors.New("allowed_node_ids must contain positive node ids")
+		}
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+func redactFederationClient(client *models.Client) {
+	if client == nil {
+		return
+	}
+	client.ConfigJSON = ""
+	client.ConfigEnc = ""
+	client.SubToken = ""
+	client.OnlineIPs = nil
+	client.OnlineIPNodes = nil
+	for i := range client.AttachedInbounds {
+		client.AttachedInbounds[i].ConfigJSON = ""
+	}
+}
+
+func (s *Server) pushFederationClientSync(ctx context.Context, clientID int64, fallbackNodeID int64) {
+	if s.hub == nil {
+		return
+	}
+	nodes := map[int64]bool{}
+	s.collectClientNodes(ctx, clientID, nodes)
+	if len(nodes) == 0 && fallbackNodeID > 0 {
+		nodes[fallbackNodeID] = true
+	}
+	s.syncNodeSet(ctx, nodes)
 }
 
 func fedKeyAllowsNode(k *models.FederationKey, nodeID int64) bool {
@@ -89,11 +140,11 @@ func (s *Server) fedKeyAllowsClient(ctx context.Context, k *models.FederationKey
 func (s *Server) requireFederationKey(minPerm string, next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-		if !strings.HasPrefix(authHeader, "Bearer ") {
+		if len(authHeader) < 7 || !strings.EqualFold(authHeader[:7], "Bearer ") {
 			writeError(w, http.StatusUnauthorized, "missing federation bearer token")
 			return
 		}
-		rawKey := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+		rawKey := strings.TrimSpace(authHeader[7:])
 		if rawKey == "" || !strings.HasPrefix(rawKey, "mgfed_") {
 			writeError(w, http.StatusUnauthorized, "invalid federation key format")
 			return
@@ -160,10 +211,12 @@ func (s *Server) handleCreateFederationKey(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" {
-		writeError(w, http.StatusBadRequest, "name is required")
+	allowedNodeIDs, validationErr := validateFederationKeyFields(req.Name, req.AllowedNodeIDs)
+	if validationErr != nil {
+		writeError(w, http.StatusBadRequest, validationErr.Error())
 		return
 	}
+	req.AllowedNodeIDs = allowedNodeIDs
 	if req.PermissionLevel == "" {
 		req.PermissionLevel = models.PermReadOnly
 	}
@@ -246,15 +299,22 @@ func (s *Server) handleUpdateFederationKey(w http.ResponseWriter, r *http.Reques
 	if strings.TrimSpace(req.Name) != "" {
 		existing.Name = strings.TrimSpace(req.Name)
 	}
+	allowedNodeIDs := existing.AllowedNodeIDs
+	if req.AllowedNodeIDs != nil {
+		allowedNodeIDs = req.AllowedNodeIDs
+	}
+	validatedNodeIDs, validationErr := validateFederationKeyFields(existing.Name, allowedNodeIDs)
+	if validationErr != nil {
+		writeError(w, http.StatusBadRequest, validationErr.Error())
+		return
+	}
+	existing.AllowedNodeIDs = validatedNodeIDs
 	if strings.TrimSpace(req.PermissionLevel) != "" {
 		if !isValidPermissionLevel(req.PermissionLevel) {
 			writeError(w, http.StatusBadRequest, "invalid permission_level")
 			return
 		}
 		existing.PermissionLevel = req.PermissionLevel
-	}
-	if req.AllowedNodeIDs != nil {
-		existing.AllowedNodeIDs = req.AllowedNodeIDs
 	}
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled
@@ -469,6 +529,19 @@ func (s *Server) handleFedCreateInbound(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "iran tunnel relay servers cannot host VPN inbounds")
 		return
 	}
+	if err := validateInboundPayloadValues(req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	conflict, err := s.store.CheckPortConflict(r.Context(), req.NodeID, req.ListenPort, 0)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to check port conflict")
+		return
+	}
+	if conflict {
+		writeError(w, http.StatusConflict, "listen_port is already in use on this node")
+		return
+	}
 
 	engine, err := database.EngineForProtocol(req.Protocol)
 	if err != nil {
@@ -488,6 +561,26 @@ func (s *Server) handleFedCreateInbound(w http.ResponseWriter, r *http.Request) 
 	if req.Remark != nil {
 		remark = stripControlChars(*req.Remark)
 	}
+	totalBytes := int64(0)
+	if req.TotalBytes != nil {
+		totalBytes = *req.TotalBytes
+	}
+	expiryTime := int64(0)
+	if req.ExpiryTime != nil {
+		expiryTime = *req.ExpiryTime
+	}
+	trafficReset := "never"
+	if req.TrafficReset != nil {
+		trafficReset = database.NormalizeInboundTrafficReset(*req.TrafficReset)
+	}
+	subOrder := 0
+	if req.SubOrder != nil {
+		subOrder = *req.SubOrder
+	}
+	acceptProxy := false
+	if req.AcceptProxyProtocol != nil {
+		acceptProxy = *req.AcceptProxyProtocol
+	}
 	if req.TrafficCoefficient != nil && !database.ValidTrafficCoefficient(*req.TrafficCoefficient) {
 		writeError(w, http.StatusBadRequest, "traffic_coefficient must be greater than 0 and at most 10")
 		return
@@ -497,15 +590,20 @@ func (s *Server) handleFedCreateInbound(w http.ResponseWriter, r *http.Request) 
 		trafficCoefficient = *req.TrafficCoefficient
 	}
 	inb := &models.Inbound{
-		NodeID:             req.NodeID,
-		Tag:                req.Tag,
-		Remark:             remark,
-		Protocol:           req.Protocol,
-		Engine:             engine,
-		ListenPort:         req.ListenPort,
-		SettingsJSON:       settingsJSON,
-		TrafficCoefficient: trafficCoefficient,
-		Enabled:            enabled,
+		NodeID:              req.NodeID,
+		Tag:                 req.Tag,
+		Remark:              remark,
+		Protocol:            req.Protocol,
+		Engine:              engine,
+		ListenPort:          req.ListenPort,
+		SubOrder:            subOrder,
+		SettingsJSON:        settingsJSON,
+		AcceptProxyProtocol: acceptProxy,
+		TotalBytes:          totalBytes,
+		ExpiryTime:          expiryTime,
+		TrafficReset:        trafficReset,
+		TrafficCoefficient:  trafficCoefficient,
+		Enabled:             enabled,
 	}
 	id, err := s.store.CreateInbound(r.Context(), inb)
 	if err != nil {
@@ -554,6 +652,11 @@ func (s *Server) handleFedUpdateInbound(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid inbound payload")
 		return
 	}
+	if req.ListenPort < 0 || req.ListenPort > 65535 {
+		writeError(w, http.StatusBadRequest, "listen_port must be between 1 and 65535")
+		return
+	}
+	oldSnapshot := *existing
 	if strings.TrimSpace(req.Tag) != "" {
 		existing.Tag = strings.TrimSpace(req.Tag)
 	}
@@ -570,8 +673,32 @@ func (s *Server) handleFedUpdateInbound(w http.ResponseWriter, r *http.Request) 
 		existing.Protocol = proto
 		existing.Engine = engine
 	}
-	if req.ListenPort >= 1 && req.ListenPort <= 65535 {
+	if req.ListenPort >= 1 {
+		conflict, conflictErr := s.store.CheckPortConflict(r.Context(), existing.NodeID, req.ListenPort, existing.ID)
+		if conflictErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to check port conflict")
+			return
+		}
+		if conflict {
+			writeError(w, http.StatusConflict, "listen_port is already in use on this node")
+			return
+		}
 		existing.ListenPort = req.ListenPort
+	}
+	if req.SubOrder != nil {
+		existing.SubOrder = *req.SubOrder
+	}
+	if req.AcceptProxyProtocol != nil {
+		existing.AcceptProxyProtocol = *req.AcceptProxyProtocol
+	}
+	if req.TotalBytes != nil {
+		existing.TotalBytes = *req.TotalBytes
+	}
+	if req.ExpiryTime != nil {
+		existing.ExpiryTime = *req.ExpiryTime
+	}
+	if req.TrafficReset != nil {
+		existing.TrafficReset = database.NormalizeInboundTrafficReset(*req.TrafficReset)
 	}
 	if len(req.SettingsJSON) > 0 {
 		merged := preserveExistingInboundSecrets(existing.SettingsJSON, req.SettingsJSON)
@@ -592,7 +719,16 @@ func (s *Server) handleFedUpdateInbound(w http.ResponseWriter, r *http.Request) 
 		}
 		existing.TrafficCoefficient = *req.TrafficCoefficient
 	}
+	validationReq := inboundPayload{Tag: existing.Tag, Remark: &existing.Remark, Protocol: existing.Protocol, ListenPort: existing.ListenPort, SubOrder: &existing.SubOrder, TotalBytes: &existing.TotalBytes, ExpiryTime: &existing.ExpiryTime}
+	if err := validateInboundPayloadValues(validationReq); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err := s.store.UpdateInbound(r.Context(), existing); err != nil {
+		if errors.Is(err, database.ErrL2TPNodeConflict) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to update inbound")
 		return
 	}
@@ -601,8 +737,12 @@ func (s *Server) handleFedUpdateInbound(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "failed to reload inbound")
 		return
 	}
+	affectedTunnelNodes := s.cascadeInboundUpdate(r.Context(), &oldSnapshot, updated)
 	if s.hub != nil {
 		_ = s.hub.PushSyncState(r.Context(), updated.NodeID)
+		if len(affectedTunnelNodes) > 0 {
+			s.pushTunnelSync(r.Context(), affectedTunnelNodes...)
+		}
 	}
 	_ = s.store.PopulateInboundCoefficient(r.Context(), updated)
 	redactInboundSecrets(updated)
@@ -635,6 +775,10 @@ func (s *Server) handleFedToggleInbound(w http.ResponseWriter, r *http.Request) 
 	}
 	existing.Enabled = !existing.Enabled
 	if err := s.store.UpdateInbound(r.Context(), existing); err != nil {
+		if errors.Is(err, database.ErrL2TPNodeConflict) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to toggle inbound")
 		return
 	}
@@ -698,6 +842,7 @@ func (s *Server) handleFedListClients(w http.ResponseWriter, r *http.Request) {
 	filtered := make([]models.Client, 0, len(clients))
 	for i := range clients {
 		if s.fedKeyAllowsClient(r.Context(), fedKey, &clients[i]) {
+			redactFederationClient(&clients[i])
 			filtered = append(filtered, clients[i])
 		}
 	}
@@ -731,9 +876,17 @@ func (s *Server) handleFedCreateClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid client payload")
 		return
 	}
-	req.EmailOrName = strings.TrimSpace(req.EmailOrName)
+	req.EmailOrName = stripControlChars(req.EmailOrName)
 	if req.InboundID <= 0 || req.EmailOrName == "" {
 		writeError(w, http.StatusBadRequest, "inbound_id and email_or_name are required")
+		return
+	}
+	if len(req.EmailOrName) > 128 || len(req.Note) > 1024 || len(req.InboundIDs) > 100 || req.TrafficLimitBytes < 0 || req.OnHoldDurationSec < 0 || req.OnHoldDurationSec > 3153600000 || req.MaxDevices < 0 || req.MaxDevices > 10 {
+		writeError(w, http.StatusBadRequest, "client fields are out of range")
+		return
+	}
+	if req.GroupID != nil && *req.GroupID <= 0 {
+		writeError(w, http.StatusBadRequest, "group_id must be positive")
 		return
 	}
 	inb, err := s.store.GetInboundByID(r.Context(), req.InboundID)
@@ -749,6 +902,7 @@ func (s *Server) handleFedCreateClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "federation key is not authorized for target node")
 		return
 	}
+	extraInbounds := make([]*models.Inbound, 0, len(req.InboundIDs))
 	for _, extraID := range req.InboundIDs {
 		if extraID == req.InboundID {
 			continue
@@ -762,6 +916,13 @@ func (s *Server) handleFedCreateClient(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "federation key is not authorized for target node")
 			return
 		}
+		extraInbounds = append(extraInbounds, extraInb)
+	}
+	if req.GroupID != nil {
+		if _, groupErr := s.store.GetClientGroupByID(r.Context(), *req.GroupID); groupErr != nil {
+			writeError(w, http.StatusBadRequest, "client group not found")
+			return
+		}
 	}
 
 	ownerID, err := s.findDefaultOwnerAdminID(r.Context())
@@ -771,18 +932,33 @@ func (s *Server) handleFedCreateClient(w http.ResponseWriter, r *http.Request) {
 	}
 
 	maxDevices := req.MaxDevices
-	if maxDevices <= 0 {
+	if maxDevices == 0 {
 		maxDevices = 1
 	}
-	if maxDevices > 10 {
-		maxDevices = 10
-	}
 
-	existingClients, _ := s.store.ListClients(r.Context(), database.ClientFilter{InboundID: inb.ID})
+	existingClients, err := s.store.ListClients(r.Context(), database.ClientFilter{InboundID: inb.ID})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load existing clients")
+		return
+	}
 	cfgJSON, err := generateClientConfigJSON(inb, req.EmailOrName, maxDevices, existingClients)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to generate client credentials: "+err.Error())
+		writeError(w, http.StatusInternalServerError, "failed to generate client credentials")
 		return
+	}
+	extraConfigs := make([]string, 0, len(extraInbounds))
+	for _, extraInb := range extraInbounds {
+		extraExisting, listErr := s.store.ListClients(r.Context(), database.ClientFilter{InboundID: extraInb.ID})
+		if listErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load existing clients")
+			return
+		}
+		extraCfg, genErr := generateClientConfigJSON(extraInb, req.EmailOrName, maxDevices, extraExisting)
+		if genErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to generate client credentials")
+			return
+		}
+		extraConfigs = append(extraConfigs, extraCfg)
 	}
 	subToken, err := crypto.RandomTokenHex(16)
 	if err != nil {
@@ -807,6 +983,8 @@ func (s *Server) handleFedCreateClient(w http.ResponseWriter, r *http.Request) {
 	client := &models.Client{
 		AdminID:           ownerID,
 		InboundID:         inb.ID,
+		GroupID:           req.GroupID,
+		Note:              strings.TrimSpace(req.Note),
 		EmailOrName:       req.EmailOrName,
 		SubToken:          subToken,
 		ConfigJSON:        cfgJSON,
@@ -819,17 +997,24 @@ func (s *Server) handleFedCreateClient(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := s.store.CreateClient(r.Context(), client)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to create client: "+err.Error())
+		writeError(w, http.StatusInternalServerError, "failed to create client")
 		return
+	}
+	for idx, extraInb := range extraInbounds {
+		if _, attachErr := s.store.UpsertClientInbound(r.Context(), &models.ClientInbound{ClientID: id, InboundID: extraInb.ID, ConfigJSON: extraConfigs[idx], Enabled: enabled}); attachErr != nil {
+			_ = s.store.SoftDeleteClient(r.Context(), id)
+			s.pushFederationClientSync(r.Context(), id, inb.NodeID)
+			writeError(w, http.StatusInternalServerError, "failed to attach all requested inbounds")
+			return
+		}
 	}
 	created, err := s.store.GetClientByID(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load created client")
 		return
 	}
-	if s.hub != nil {
-		_ = s.hub.PushSyncState(r.Context(), inb.NodeID)
-	}
+	s.pushFederationClientSync(r.Context(), id, inb.NodeID)
+	redactFederationClient(created)
 	writeJSON(w, http.StatusCreated, map[string]any{"client": created})
 }
 
@@ -863,6 +1048,7 @@ func (s *Server) handleFedUpdateClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid update payload")
 		return
 	}
+	targetInbounds := make([]*models.Inbound, 0, len(req.InboundIDs))
 	for _, targetID := range req.InboundIDs {
 		targetInb, targetErr := s.store.GetInboundByID(r.Context(), targetID)
 		if targetErr != nil {
@@ -873,17 +1059,54 @@ func (s *Server) handleFedUpdateClient(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "federation key is not authorized for target node")
 			return
 		}
+		targetInbounds = append(targetInbounds, targetInb)
+	}
+	if len(req.InboundIDs) > 100 {
+		writeError(w, http.StatusBadRequest, "inbound_ids must contain at most 100 inbounds")
+		return
 	}
 	if strings.TrimSpace(req.EmailOrName) != "" {
-		existing.EmailOrName = strings.TrimSpace(req.EmailOrName)
+		name := stripControlChars(req.EmailOrName)
+		if name == "" || len(name) > 128 {
+			writeError(w, http.StatusBadRequest, "email_or_name must be 1 to 128 characters")
+			return
+		}
+		existing.EmailOrName = name
+	}
+	if req.GroupID != nil {
+		if *req.GroupID <= 0 {
+			existing.GroupID = nil
+		} else {
+			if _, groupErr := s.store.GetClientGroupByID(r.Context(), *req.GroupID); groupErr != nil {
+				writeError(w, http.StatusBadRequest, "client group not found")
+				return
+			}
+			groupID := *req.GroupID
+			existing.GroupID = &groupID
+		}
+	}
+	if req.Note != nil {
+		if len(*req.Note) > 1024 {
+			writeError(w, http.StatusBadRequest, "note must be 1024 characters or fewer")
+			return
+		}
+		existing.Note = strings.TrimSpace(*req.Note)
 	}
 	if req.TrafficLimitBytes != nil {
+		if *req.TrafficLimitBytes < 0 {
+			writeError(w, http.StatusBadRequest, "traffic_limit_bytes must be 0 or positive")
+			return
+		}
 		existing.TrafficLimitBytes = *req.TrafficLimitBytes
 	}
 	if req.OnHold != nil {
 		existing.OnHold = *req.OnHold
 	}
 	if req.OnHoldDurationSec != nil {
+		if *req.OnHoldDurationSec < 0 || *req.OnHoldDurationSec > 3153600000 {
+			writeError(w, http.StatusBadRequest, "on_hold_duration_sec is out of range")
+			return
+		}
 		existing.OnHoldDurationSec = *req.OnHoldDurationSec
 	}
 	if req.ExpiryTime != nil {
@@ -900,25 +1123,71 @@ func (s *Server) handleFedUpdateClient(w http.ResponseWriter, r *http.Request) {
 			existing.ExpiryTime = &utc
 		}
 	}
-	if req.MaxDevices != nil && *req.MaxDevices > 0 {
+	if req.MaxDevices != nil {
+		if *req.MaxDevices < 1 || *req.MaxDevices > 10 {
+			writeError(w, http.StatusBadRequest, "max_devices must be between 1 and 10")
+			return
+		}
 		existing.MaxDevices = *req.MaxDevices
 	}
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled
 	}
 
+	attachedBefore, attachErr := s.store.ListClientInboundsByClient(r.Context(), id)
+	if attachErr != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load client inbounds")
+		return
+	}
+	attachedSet := make(map[int64]bool, len(attachedBefore))
+	for _, attached := range attachedBefore {
+		attachedSet[attached.InboundID] = true
+	}
+	type pendingAttachment struct {
+		inbound *models.Inbound
+		config  string
+	}
+	pending := make([]pendingAttachment, 0)
+	for _, targetInb := range targetInbounds {
+		if attachedSet[targetInb.ID] {
+			continue
+		}
+		cfgJSON, genErr := s.generateConfigForInbound(r.Context(), targetInb, existing.EmailOrName, existing.MaxDevices)
+		if genErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to generate client credentials")
+			return
+		}
+		pending = append(pending, pendingAttachment{inbound: targetInb, config: cfgJSON})
+	}
+	originalClient, originalErr := s.store.GetClientByID(r.Context(), id)
+	if originalErr != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load client before update")
+		return
+	}
 	if err := s.store.UpdateClient(r.Context(), existing); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update client")
 		return
+	}
+	attachedNow := make([]int64, 0, len(pending))
+	for _, item := range pending {
+		if _, attachErr := s.store.UpsertClientInbound(r.Context(), &models.ClientInbound{ClientID: id, InboundID: item.inbound.ID, ConfigJSON: item.config, Enabled: existing.Enabled}); attachErr != nil {
+			for _, attachedID := range attachedNow {
+				_ = s.store.DeleteClientInbound(r.Context(), id, attachedID)
+			}
+			_ = s.store.UpdateClient(r.Context(), originalClient)
+			s.pushFederationClientSync(r.Context(), id, originalClient.NodeID)
+			writeError(w, http.StatusInternalServerError, "failed to attach all requested inbounds")
+			return
+		}
+		attachedNow = append(attachedNow, item.inbound.ID)
 	}
 	updated, err := s.store.GetClientByID(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to reload client")
 		return
 	}
-	if s.hub != nil {
-		_ = s.hub.PushSyncState(r.Context(), updated.NodeID)
-	}
+	s.pushFederationClientSync(r.Context(), id, updated.NodeID)
+	redactFederationClient(updated)
 	writeJSON(w, http.StatusOK, map[string]any{"client": updated})
 }
 
@@ -951,9 +1220,7 @@ func (s *Server) handleFedToggleClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to toggle client")
 		return
 	}
-	if s.hub != nil {
-		_ = s.hub.PushSyncState(r.Context(), existing.NodeID)
-	}
+	s.pushFederationClientSync(r.Context(), id, existing.NodeID)
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": nextEnabled})
 }
 
@@ -985,9 +1252,7 @@ func (s *Server) handleFedResetClientTraffic(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "failed to reset traffic")
 		return
 	}
-	if s.hub != nil {
-		_ = s.hub.PushSyncState(r.Context(), existing.NodeID)
-	}
+	s.pushFederationClientSync(r.Context(), id, existing.NodeID)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "reset"})
 }
 
@@ -1019,9 +1284,7 @@ func (s *Server) handleFedDeleteClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to delete client")
 		return
 	}
-	if s.hub != nil {
-		_ = s.hub.PushSyncState(r.Context(), existing.NodeID)
-	}
+	s.pushFederationClientSync(r.Context(), id, existing.NodeID)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
 }
 
@@ -1054,16 +1317,12 @@ func (s *Server) handleFedExportClient(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load inbound")
 		return
 	}
-	host := inb.NodeHost
-	if host == "" {
-		host = "127.0.0.1"
+	full, exportErr := s.buildFullClientExport(r.Context(), client)
+	if exportErr != nil || full == nil {
+		writeError(w, http.StatusInternalServerError, "failed to export client")
+		return
 	}
-	if h, _, splitErr := net.SplitHostPort(host); splitErr == nil {
-		host = h
-	}
-	globalDNS := s.store.GetSettingOrDefault(r.Context(), "global_dns", "1.1.1.1, 8.8.8.8")
-	hosts, _ := s.store.ListEnabledInboundHosts(r.Context(), inb.ID)
-	items, primaryURI, qrPayload := buildClientExportsWithHosts(client, inb, host, globalDNS, hosts)
+	items, primaryURI, qrPayload := full.Items, full.PrimaryURI, full.QRPayload
 	subURL := subserver.SubLink(r.Context(), s.store, s.cfg, client.SubToken)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"protocol":    inb.Protocol,
@@ -1133,9 +1392,14 @@ func (s *Server) handleFedCreateHost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "address is required")
 		return
 	}
-	sec := strings.TrimSpace(req.Security)
+	if req.Port < 0 || req.Port > 65535 {
+		writeError(w, http.StatusBadRequest, "port must be between 0 and 65535")
+		return
+	}
+	sec := normalizeHostSecurity(req.Security)
 	if sec == "" {
-		sec = "same"
+		writeError(w, http.StatusBadRequest, "security must be same, tls, or none")
+		return
 	}
 	enabled := true
 	if req.Enabled != nil {
@@ -1153,6 +1417,10 @@ func (s *Server) handleFedCreateHost(w http.ResponseWriter, r *http.Request) {
 		Path:      strings.TrimSpace(req.Path),
 		ALPN:      req.ALPN,
 		Enabled:   enabled,
+	}
+	if err := validateInboundHostValues(host); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	created, err := s.store.CreateInboundHost(r.Context(), host)
 	if err != nil {
@@ -1204,10 +1472,19 @@ func (s *Server) handleFedUpdateHost(w http.ResponseWriter, r *http.Request) {
 		existing.Address = strings.TrimSpace(req.Address)
 	}
 	if req.Port != nil {
+		if *req.Port < 0 || *req.Port > 65535 {
+			writeError(w, http.StatusBadRequest, "port must be between 0 and 65535")
+			return
+		}
 		existing.Port = *req.Port
 	}
 	if req.Security != "" {
-		existing.Security = strings.TrimSpace(req.Security)
+		sec := normalizeHostSecurity(req.Security)
+		if sec == "" {
+			writeError(w, http.StatusBadRequest, "security must be same, tls, or none")
+			return
+		}
+		existing.Security = sec
 	}
 	if req.SNI != "" {
 		existing.SNI = strings.TrimSpace(req.SNI)
@@ -1223,6 +1500,10 @@ func (s *Server) handleFedUpdateHost(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Enabled != nil {
 		existing.Enabled = *req.Enabled
+	}
+	if err := validateInboundHostValues(existing); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	if err := s.store.UpdateInboundHost(r.Context(), existing); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update host")

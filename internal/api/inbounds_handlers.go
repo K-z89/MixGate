@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -84,6 +85,75 @@ func (f *flexInt64) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func validateInboundPayloadValues(req inboundPayload) error {
+	if req.Tag == "" || len(req.Tag) > 128 {
+		return errors.New("tag must be 1 to 128 characters")
+	}
+	for _, r := range req.Tag {
+		if r < 33 || r == 127 {
+			return errors.New("tag must not contain whitespace or control characters")
+		}
+	}
+	if req.Remark != nil && len(*req.Remark) > 256 {
+		return errors.New("remark must be 256 characters or fewer")
+	}
+	if req.SubOrder != nil && (*req.SubOrder < -1000000 || *req.SubOrder > 1000000) {
+		return errors.New("sub_order is out of range")
+	}
+	if req.TotalBytes != nil && *req.TotalBytes < 0 {
+		return errors.New("total_bytes must be 0 or positive")
+	}
+	if req.ExpiryTime != nil && *req.ExpiryTime < 0 {
+		return errors.New("expiry_time must be 0 or positive")
+	}
+	if len(req.SettingsJSON) > 262144 {
+		return errors.New("settings is too large")
+	}
+	return nil
+}
+
+func validateWireGuardInboundSettings(settings *wg.InboundSettings) error {
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(settings.AddressCIDR))
+	if err != nil || !prefix.Addr().Is4() || prefix.Bits() < 8 || prefix.Bits() > 30 {
+		return errors.New("wireguard address_cidr must be a usable IPv4 CIDR between /8 and /30")
+	}
+	settings.AddressCIDR = prefix.String()
+	if settings.InterfaceName != "" {
+		if len(settings.InterfaceName) > 15 {
+			return errors.New("wireguard interface_name must be 15 characters or fewer")
+		}
+		for _, r := range settings.InterfaceName {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
+				return errors.New("wireguard interface_name contains invalid characters")
+			}
+		}
+	}
+	if settings.MTU < 0 || settings.MTU > 9000 || (settings.MTU > 0 && settings.MTU < 576) {
+		return errors.New("wireguard mtu must be 0 or between 576 and 9000")
+	}
+	if len(settings.DNS) > 512 {
+		return errors.New("wireguard dns is too long")
+	}
+	for _, server := range strings.FieldsFunc(settings.DNS, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+		if _, err := netip.ParseAddr(server); err != nil {
+			return errors.New("wireguard dns must contain IP addresses")
+		}
+	}
+	return nil
+}
+
+func wireGuardPublicKeyFromPrivate(privateKey string) (string, error) {
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(privateKey))
+	if err != nil || len(decoded) != 32 {
+		return "", errors.New("wireguard private_key must be a base64 32-byte key")
+	}
+	var priv [32]byte
+	copy(priv[:], decoded)
+	var pub [32]byte
+	curve25519.ScalarBaseMult(&pub, &priv)
+	return base64.StdEncoding.EncodeToString(pub[:]), nil
+}
+
 type probeRealityRequest struct {
 	NodeID    flexInt64 `json:"node_id"`
 	Targets   []string  `json:"targets"`
@@ -122,7 +192,11 @@ func (s *Server) handleListInbounds(w http.ResponseWriter, r *http.Request) {
 	for i := range list {
 		redactInboundSecrets(&list[i])
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"inbounds": list})
+	page, ok := paginateList(w, r, list)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"inbounds": page})
 }
 
 func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
@@ -153,6 +227,10 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ListenPort < 1 || req.ListenPort > 65535 {
 		writeError(w, http.StatusBadRequest, "listen_port must be between 1 and 65535")
+		return
+	}
+	if err := validateInboundPayloadValues(req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if req.TrafficCoefficient != nil && !database.ValidTrafficCoefficient(*req.TrafficCoefficient) {
@@ -209,11 +287,11 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		remark = stripControlChars(*req.Remark)
 	}
 	var totalBytes int64
-	if req.TotalBytes != nil && *req.TotalBytes > 0 {
+	if req.TotalBytes != nil {
 		totalBytes = *req.TotalBytes
 	}
 	var expiryTime int64
-	if req.ExpiryTime != nil && *req.ExpiryTime > 0 {
+	if req.ExpiryTime != nil {
 		expiryTime = *req.ExpiryTime
 	}
 	trafficReset := "never"
@@ -313,11 +391,15 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 		existing.Protocol = proto
 		existing.Engine = engine
 	}
+	if req.NodeID > 0 && req.NodeID != existing.NodeID {
+		writeError(w, http.StatusBadRequest, "node_id cannot be changed")
+		return
+	}
+	if req.ListenPort < 0 || req.ListenPort > 65535 {
+		writeError(w, http.StatusBadRequest, "invalid listen_port")
+		return
+	}
 	if req.ListenPort > 0 {
-		if req.ListenPort > 65535 {
-			writeError(w, http.StatusBadRequest, "invalid listen_port")
-			return
-		}
 		conflict, cErr := s.store.CheckPortConflict(r.Context(), existing.NodeID, req.ListenPort, existing.ID)
 		if cErr != nil {
 			writeError(w, http.StatusInternalServerError, "failed to check port conflict")
@@ -346,17 +428,17 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.TotalBytes != nil {
 		if *req.TotalBytes < 0 {
-			existing.TotalBytes = 0
-		} else {
-			existing.TotalBytes = *req.TotalBytes
+			writeError(w, http.StatusBadRequest, "total_bytes must be 0 or positive")
+			return
 		}
+		existing.TotalBytes = *req.TotalBytes
 	}
 	if req.ExpiryTime != nil {
 		if *req.ExpiryTime < 0 {
-			existing.ExpiryTime = 0
-		} else {
-			existing.ExpiryTime = *req.ExpiryTime
+			writeError(w, http.StatusBadRequest, "expiry_time must be 0 or positive")
+			return
 		}
+		existing.ExpiryTime = *req.ExpiryTime
 	}
 	if req.TrafficReset != nil {
 		existing.TrafficReset = database.NormalizeInboundTrafficReset(*req.TrafficReset)
@@ -375,7 +457,16 @@ func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {
 		existing.TrafficCoefficient = *req.TrafficCoefficient
 	}
 
+	validationReq := inboundPayload{Tag: existing.Tag, Remark: &existing.Remark, Protocol: existing.Protocol, ListenPort: existing.ListenPort, SubOrder: &existing.SubOrder, TotalBytes: &existing.TotalBytes, ExpiryTime: &existing.ExpiryTime}
+	if err := validateInboundPayloadValues(validationReq); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err := s.store.UpdateInbound(r.Context(), existing); err != nil {
+		if errors.Is(err, database.ErrL2TPNodeConflict) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "failed to update inbound")
 		return
 	}
@@ -841,13 +932,19 @@ func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
 	usedTags := make(map[string]bool, len(siblings))
 	usedPorts := make(map[int]bool, len(siblings))
 	usedWGIfaces := make(map[string]bool)
+	usedWGSubnets := make(map[string]bool)
 	for _, sib := range siblings {
 		usedTags[strings.ToLower(sib.Tag)] = true
 		usedPorts[sib.ListenPort] = true
 		if sib.Protocol == "wireguard" || sib.Protocol == "amneziawg" {
 			var wgs wg.InboundSettings
-			if json.Unmarshal([]byte(sib.SettingsJSON), &wgs) == nil && wgs.InterfaceName != "" {
-				usedWGIfaces[strings.ToLower(wgs.InterfaceName)] = true
+			if json.Unmarshal([]byte(sib.SettingsJSON), &wgs) == nil {
+				if wgs.InterfaceName != "" {
+					usedWGIfaces[strings.ToLower(wgs.InterfaceName)] = true
+				}
+				if _, subnet, err := net.ParseCIDR(strings.TrimSpace(wgs.AddressCIDR)); err == nil && subnet != nil {
+					usedWGSubnets[subnet.String()] = true
+				}
 			}
 		}
 	}
@@ -888,30 +985,72 @@ func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
 	clonedSettings := src.SettingsJSON
 	if src.Protocol == "wireguard" || src.Protocol == "amneziawg" {
 		var wgs wg.InboundSettings
-		if json.Unmarshal([]byte(src.SettingsJSON), &wgs) == nil {
-			for idx := 1; idx < 100; idx++ {
-				candIface := fmt.Sprintf("wg%d", idx)
-				if !usedWGIfaces[candIface] {
+		if err := json.Unmarshal([]byte(src.SettingsJSON), &wgs); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to parse source WireGuard settings")
+			return
+		}
+		assigned := false
+		for idx := 1; idx < 100 && !assigned; idx++ {
+			candIface := fmt.Sprintf("wg%d", idx)
+			if usedWGIfaces[candIface] {
+				continue
+			}
+			for subnetIdx := 1; subnetIdx <= 250; subnetIdx++ {
+				candidate := fmt.Sprintf("10.66.%d.1/24", subnetIdx)
+				_, subnet, err := net.ParseCIDR(candidate)
+				if err == nil && subnet != nil && !usedWGSubnets[subnet.String()] {
 					wgs.InterfaceName = candIface
-					wgs.AddressCIDR = fmt.Sprintf("10.66.%d.1/24", (66+idx)%250+1)
+					wgs.AddressCIDR = candidate
+					assigned = true
 					break
 				}
 			}
-			if priv, pub, _, gErr := generateWireGuardKeypair(); gErr == nil {
-				wgs.PrivateKey = priv
-				wgs.PublicKey = pub
-			}
-			if raw, mErr := json.Marshal(wgs); mErr == nil {
-				clonedSettings = string(raw)
-			}
 		}
-	} else if normalized, nErr := normalizeAndValidateInboundSettings(src.Protocol, json.RawMessage(src.SettingsJSON)); nErr == nil {
+		if !assigned {
+			writeError(w, http.StatusConflict, "no free WireGuard interface or subnet available on target node")
+			return
+		}
+		priv, pub, _, gErr := generateWireGuardKeypair()
+		if gErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to generate cloned WireGuard keys")
+			return
+		}
+		wgs.PrivateKey = priv
+		wgs.PublicKey = pub
+		raw, mErr := json.Marshal(wgs)
+		if mErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to encode cloned WireGuard settings")
+			return
+		}
+		normalized, nErr := normalizeAndValidateInboundSettings(src.Protocol, raw)
+		if nErr != nil {
+			writeError(w, http.StatusBadRequest, "cloned WireGuard settings are invalid")
+			return
+		}
 		clonedSettings = normalized
+	} else {
+		normalized, nErr := normalizeAndValidateInboundSettings(src.Protocol, json.RawMessage(src.SettingsJSON))
+		if nErr != nil {
+			writeError(w, http.StatusBadRequest, "source inbound settings are invalid")
+			return
+		}
+		clonedSettings = normalized
+	}
+	if err := validateInboundPayloadValues(inboundPayload{Tag: newTag}); err != nil {
+		writeError(w, http.StatusConflict, "cloned inbound tag is too long")
+		return
 	}
 
 	clonedRemark := src.Remark
 	if strings.TrimSpace(clonedRemark) != "" {
 		clonedRemark = strings.TrimSpace(clonedRemark) + " (Clone)"
+		if len([]rune(clonedRemark)) > 256 {
+			clonedRemark = string([]rune(clonedRemark)[:256])
+		}
+	}
+	cloneSubOrder := src.SubOrder + 1
+	if cloneSubOrder < 0 || cloneSubOrder > 1000000 {
+		cloneSubOrder = 1000000
 	}
 
 	cloneObj := &models.Inbound{
@@ -921,7 +1060,7 @@ func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
 		Protocol:            src.Protocol,
 		Engine:              src.Engine,
 		ListenPort:          newPort,
-		SubOrder:            src.SubOrder + 1,
+		SubOrder:            cloneSubOrder,
 		SettingsJSON:        clonedSettings,
 		AcceptProxyProtocol: src.AcceptProxyProtocol,
 		TotalBytes:          src.TotalBytes,
@@ -932,7 +1071,15 @@ func (s *Server) handleCloneInbound(w http.ResponseWriter, r *http.Request) {
 	}
 	newID, err := s.store.CreateInbound(r.Context(), cloneObj)
 	if err != nil {
-		writeError(w, http.StatusConflict, "failed to clone inbound: "+err.Error())
+		if errors.Is(err, database.ErrL2TPNodeConflict) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "conflict") {
+			writeError(w, http.StatusConflict, "cloned inbound conflicts with an existing inbound")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to clone inbound")
 		return
 	}
 	created, err := s.store.GetInboundByID(r.Context(), newID)
@@ -968,7 +1115,22 @@ func (s *Server) handleBulkInboundAction(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	targetIDs := req.InboundIDs
+	if len(req.InboundIDs) > 1000 {
+		writeError(w, http.StatusBadRequest, "inbound_ids must contain at most 1000 inbounds")
+		return
+	}
+	targetIDs := make([]int64, 0, len(req.InboundIDs))
+	seenTargetIDs := make(map[int64]bool, len(req.InboundIDs))
+	for _, inbID := range req.InboundIDs {
+		if inbID <= 0 {
+			writeError(w, http.StatusBadRequest, "inbound_ids must contain positive ids")
+			return
+		}
+		if !seenTargetIDs[inbID] {
+			seenTargetIDs[inbID] = true
+			targetIDs = append(targetIDs, inbID)
+		}
+	}
 	if len(targetIDs) == 0 {
 		all, err := s.store.ListInbounds(r.Context(), 0)
 		if err != nil {
@@ -982,14 +1144,26 @@ func (s *Server) handleBulkInboundAction(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	if len(targetIDs) > 1000 {
+		writeError(w, http.StatusBadRequest, "bulk inbound action is limited to 1000 inbounds")
+		return
+	}
 	affected := 0
+	skipped := 0
+	failed := 0
 	affectedNodes := make(map[int64]bool)
 	for _, inbID := range targetIDs {
-		if inbID <= 0 {
+		existing, err := s.store.GetInboundByID(r.Context(), inbID)
+		if err != nil {
+			if errors.Is(err, database.ErrNotFound) {
+				skipped++
+			} else {
+				failed++
+			}
 			continue
 		}
-		existing, err := s.store.GetInboundByID(r.Context(), inbID)
-		if err != nil || !canAccessInbound(admin, existing) {
+		if !canAccessInbound(admin, existing) {
+			skipped++
 			continue
 		}
 		switch action {
@@ -999,6 +1173,8 @@ func (s *Server) handleBulkInboundAction(w http.ResponseWriter, r *http.Request)
 				if s.store.UpdateInbound(r.Context(), existing) == nil {
 					affected++
 					affectedNodes[existing.NodeID] = true
+				} else {
+					failed++
 				}
 			}
 		case "disable":
@@ -1007,12 +1183,16 @@ func (s *Server) handleBulkInboundAction(w http.ResponseWriter, r *http.Request)
 				if s.store.UpdateInbound(r.Context(), existing) == nil {
 					affected++
 					affectedNodes[existing.NodeID] = true
+				} else {
+					failed++
 				}
 			}
 		case "reset_traffic":
 			if s.store.ResetInboundTraffic(r.Context(), existing.ID) == nil {
 				affected++
 				affectedNodes[existing.NodeID] = true
+			} else {
+				failed++
 			}
 		}
 	}
@@ -1025,6 +1205,8 @@ func (s *Server) handleBulkInboundAction(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"action":   action,
 		"affected": affected,
+		"skipped":  skipped,
+		"failed":   failed,
 	})
 }
 
@@ -1038,13 +1220,26 @@ func (s *Server) handleExportInboundLinks(w http.ResponseWriter, r *http.Request
 	wantedInbounds := make(map[int64]bool)
 	var nodeFilter int64
 	if rawNode := strings.TrimSpace(r.URL.Query().Get("node_id")); rawNode != "" {
-		nodeFilter, _ = strconv.ParseInt(rawNode, 10, 64)
+		parsed, err := strconv.ParseInt(rawNode, 10, 64)
+		if err != nil || parsed <= 0 {
+			writeError(w, http.StatusBadRequest, "node_id must be a positive integer")
+			return
+		}
+		nodeFilter = parsed
 	}
 	if rawIDs := strings.TrimSpace(r.URL.Query().Get("inbound_ids")); rawIDs != "" {
-		for _, part := range strings.Split(rawIDs, ",") {
-			if parsed, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil && parsed > 0 {
-				wantedInbounds[parsed] = true
+		parts := strings.Split(rawIDs, ",")
+		if len(parts) > 1000 {
+			writeError(w, http.StatusBadRequest, "inbound_ids must contain at most 1000 inbounds")
+			return
+		}
+		for _, part := range parts {
+			parsed, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64)
+			if err != nil || parsed <= 0 {
+				writeError(w, http.StatusBadRequest, "inbound_ids must contain positive ids")
+				return
 			}
+			wantedInbounds[parsed] = true
 		}
 	}
 	if r.Method == http.MethodPost && r.Body != nil {
@@ -1052,15 +1247,23 @@ func (s *Server) handleExportInboundLinks(w http.ResponseWriter, r *http.Request
 			NodeID     int64   `json:"node_id"`
 			InboundIDs []int64 `json:"inbound_ids"`
 		}
-		if decodeJSON(r, &body) == nil {
-			if body.NodeID > 0 {
-				nodeFilter = body.NodeID
+		if err := decodeJSON(r, &body); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid export payload")
+			return
+		}
+		if body.NodeID < 0 || len(body.InboundIDs) > 1000 {
+			writeError(w, http.StatusBadRequest, "export filters are out of range")
+			return
+		}
+		if body.NodeID > 0 {
+			nodeFilter = body.NodeID
+		}
+		for _, id := range body.InboundIDs {
+			if id <= 0 {
+				writeError(w, http.StatusBadRequest, "inbound_ids must contain positive ids")
+				return
 			}
-			for _, id := range body.InboundIDs {
-				if id > 0 {
-					wantedInbounds[id] = true
-				}
-			}
+			wantedInbounds[id] = true
 		}
 	}
 
@@ -1163,7 +1366,10 @@ func (s *Server) handleKeygen(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sid2 := make([]byte, 4)
-		_, _ = rand.Read(sid2)
+		if _, err := rand.Read(sid2); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to generate reality short id")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"private_key": priv,
 			"public_key":  pub,
@@ -1172,13 +1378,19 @@ func (s *Server) handleKeygen(w http.ResponseWriter, r *http.Request) {
 		})
 	case "ss2022_16":
 		buf := make([]byte, 16)
-		_, _ = rand.Read(buf)
+		if _, err := rand.Read(buf); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to generate shadowsocks password")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"password": base64.StdEncoding.EncodeToString(buf),
 		})
 	case "ss2022_32":
 		buf := make([]byte, 32)
-		_, _ = rand.Read(buf)
+		if _, err := rand.Read(buf); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to generate shadowsocks password")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"password": base64.StdEncoding.EncodeToString(buf),
 		})
@@ -1371,12 +1583,29 @@ func normalizeAndValidateInboundSettings(protocol string, raw json.RawMessage) (
 				return "", err
 			}
 		}
-		if settings.PublicKey == "" {
+		if err := validateWireGuardInboundSettings(&settings); err != nil {
+			return "", err
+		}
+		settings.PrivateKey = strings.TrimSpace(settings.PrivateKey)
+		settings.PublicKey = strings.TrimSpace(settings.PublicKey)
+		if settings.PrivateKey == "" && settings.PublicKey == "" {
 			priv, pub, _, genErr := generateWireGuardKeypair()
-			if genErr == nil {
-				settings.PrivateKey = priv
-				settings.PublicKey = pub
+			if genErr != nil {
+				return "", genErr
 			}
+			settings.PrivateKey = priv
+			settings.PublicKey = pub
+		} else if settings.PrivateKey == "" {
+			return "", errors.New("wireguard private_key is required when public_key is supplied")
+		} else {
+			derivedPublicKey, err := wireGuardPublicKeyFromPrivate(settings.PrivateKey)
+			if err != nil {
+				return "", err
+			}
+			if settings.PublicKey != "" && settings.PublicKey != derivedPublicKey {
+				return "", errors.New("wireguard public_key does not match private_key")
+			}
+			settings.PublicKey = derivedPublicKey
 		}
 		out, err := json.Marshal(settings)
 		return string(out), err
@@ -1429,8 +1658,20 @@ func normalizeAndValidateInboundSettings(protocol string, raw json.RawMessage) (
 		}
 		out, err := json.Marshal(settings)
 		return string(out), err
-	default:
+	case "l2tp_ipsec", "ikev2", "openvpn":
+		if !json.Valid(raw) {
+			return "", errors.New("invalid classic vpn settings json")
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return "", errors.New("classic vpn settings must be a JSON object")
+		}
+		if err := classicvpn.ValidateSettings(protocol, raw); err != nil {
+			return "", err
+		}
 		return string(raw), nil
+	default:
+		return "", fmt.Errorf("unsupported protocol: %s", protocol)
 	}
 }
 

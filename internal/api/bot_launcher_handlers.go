@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"mixgate/internal/botlauncher"
 	"mixgate/internal/crypto"
@@ -62,18 +63,43 @@ func (s *Server) resolveLocalMixGateEndpoint(ctx context.Context) (baseURL strin
 	)
 }
 
-func (s *Server) provisionBotAPIKey(ctx context.Context, adminID int64, rotate bool) (string, error) {
-	if rotate {
-		if oldIDRaw := strings.TrimSpace(s.store.GetSettingOrDefault(ctx, settingSalesBotAPIKeyID, "")); oldIDRaw != "" {
-			if oldID, err := strconv.ParseInt(oldIDRaw, 10, 64); err == nil && oldID > 0 {
-				_ = s.store.DeleteAPIKey(ctx, oldID)
-			}
+type botAPIKeyProvision struct {
+	rawKey string
+	id     int64
+	oldID  int64
+}
+
+func (s *Server) rollbackBotAPIKey(ctx context.Context, provision *botAPIKeyProvision) {
+	if provision == nil || provision.id <= 0 {
+		return
+	}
+	_ = s.store.DeleteAPIKey(ctx, provision.id)
+	oldValue := ""
+	if provision.oldID > 0 {
+		oldValue = strconv.FormatInt(provision.oldID, 10)
+	}
+	_ = s.store.SetSetting(ctx, settingSalesBotAPIKeyID, oldValue, false)
+}
+
+func (s *Server) finalizeBotAPIKey(ctx context.Context, provision *botAPIKeyProvision) {
+	if provision == nil || provision.oldID <= 0 || provision.oldID == provision.id {
+		return
+	}
+	_ = s.store.DeleteAPIKey(ctx, provision.oldID)
+}
+
+func (s *Server) provisionBotAPIKey(ctx context.Context, adminID int64, rotate bool) (*botAPIKeyProvision, error) {
+	var oldID int64
+	if oldIDRaw := strings.TrimSpace(s.store.GetSettingOrDefault(ctx, settingSalesBotAPIKeyID, "")); oldIDRaw != "" {
+		if parsed, err := strconv.ParseInt(oldIDRaw, 10, 64); err == nil && parsed > 0 {
+			oldID = parsed
 		}
 	}
+	_ = rotate
 
 	rawHex, err := crypto.RandomTokenHex(24)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	rawKey := publicapi.KeyPrefix + rawHex
 	prefix := rawKey
@@ -99,10 +125,13 @@ func (s *Server) provisionBotAPIKey(ctx context.Context, adminID int64, rotate b
 		Enabled:      true,
 	})
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	_ = s.store.SetSetting(ctx, settingSalesBotAPIKeyID, strconv.FormatInt(id, 10), false)
-	return rawKey, nil
+	if err := s.store.SetSetting(ctx, settingSalesBotAPIKeyID, strconv.FormatInt(id, 10), false); err != nil {
+		_ = s.store.DeleteAPIKey(ctx, id)
+		return nil, err
+	}
+	return &botAPIKeyProvision{rawKey: rawKey, id: id, oldID: oldID}, nil
 }
 
 func (s *Server) handleBotStatus(w http.ResponseWriter, r *http.Request) {
@@ -128,13 +157,21 @@ func (s *Server) handleBotInstall(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	existingEnv := s.botMgr.ReadEnvMap()
 	apiKey := strings.TrimSpace(existingEnv["MIXGATE_API_KEY"])
+	var provision *botAPIKeyProvision
+	if apiKey != "" {
+		existingKey, keyErr := s.store.GetAPIKeyByHash(ctx, crypto.SHA256Hex(apiKey))
+		if keyErr != nil || existingKey == nil || !existingKey.Enabled || (existingKey.ExpiresAt != nil && !existingKey.ExpiresAt.After(time.Now().UTC())) {
+			apiKey = ""
+		}
+	}
 	if apiKey == "" {
 		provisioned, err := s.provisionBotAPIKey(ctx, caller.ID, false)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to provision scoped bot API key")
 			return
 		}
-		apiKey = provisioned
+		provision = provisioned
+		apiKey = provisioned.rawKey
 	}
 
 	baseURL, caCert, fingerprint := s.resolveLocalMixGateEndpoint(ctx)
@@ -151,6 +188,7 @@ func (s *Server) handleBotInstall(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.botMgr.StartInstall(cfg); err != nil {
+		s.rollbackBotAPIKey(ctx, provision)
 		if errors.Is(err, botlauncher.ErrJobInProgress) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
@@ -159,9 +197,10 @@ func (s *Server) handleBotInstall(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "failed to start bot installation")
 		return
 	}
+	s.finalizeBotAPIKey(ctx, provision)
 
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"status": "installing",
@@ -187,13 +226,15 @@ func (s *Server) handleBotUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	baseURL, caCert, fingerprint := s.resolveLocalMixGateEndpoint(ctx)
 	nextAPIKey := ""
+	var provision *botAPIKeyProvision
 	if req.RotateAPIKey {
 		provisioned, err := s.provisionBotAPIKey(ctx, caller.ID, true)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to rotate bot API key")
 			return
 		}
-		nextAPIKey = provisioned
+		provision = provisioned
+		nextAPIKey = provisioned.rawKey
 	}
 
 	err := s.botMgr.UpdateConfig(ctx, botlauncher.InstallConfig{
@@ -208,13 +249,15 @@ func (s *Server) handleBotUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		BotLang:                req.BotLang,
 	})
 	if err != nil {
+		s.rollbackBotAPIKey(ctx, provision)
 		if errors.Is(err, botlauncher.ErrInvalidConfig) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "failed to update bot configuration")
 		return
 	}
+	s.finalizeBotAPIKey(ctx, provision)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "updated",
@@ -239,7 +282,7 @@ func (s *Server) handleBotAction(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, "bot operation failed")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -263,7 +306,7 @@ func (s *Server) handleBotAction(w http.ResponseWriter, r *http.Request) {
 
 	case "uninstall":
 		if err := s.botMgr.Uninstall(ctx, req.KeepData); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, "bot operation failed")
 			return
 		}
 		if oldIDRaw := strings.TrimSpace(s.store.GetSettingOrDefault(ctx, settingSalesBotAPIKeyID, "")); oldIDRaw != "" {
@@ -286,15 +329,12 @@ func (s *Server) handleBotAction(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBotLogs(w http.ResponseWriter, r *http.Request) {
 	lines := 100
 	if raw := strings.TrimSpace(r.URL.Query().Get("lines")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil {
-			lines = n
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 500 {
+			writeError(w, http.StatusBadRequest, "lines must be between 1 and 500")
+			return
 		}
-	}
-	if lines < 20 {
-		lines = 20
-	}
-	if lines > 500 {
-		lines = 500
+		lines = n
 	}
 	entries, err := s.botMgr.ReadLogs(r.Context(), lines)
 	if err != nil {
@@ -306,7 +346,7 @@ func (s *Server) handleBotLogs(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "bot operation failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

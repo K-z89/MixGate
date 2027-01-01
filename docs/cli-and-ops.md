@@ -45,6 +45,9 @@ mixgate-master migrate-db \
   --to-type postgres \
   --to-dsn "postgres://mixgate:secret@127.0.0.1:5432/mixgate?sslmode=disable"
 
+# Reset the panel database to a fresh install (stop the panel service first)
+mixgate-master reset-db --confirm "RESET DATABASE"
+
 # Enroll the local host as a node_mix exit server
 mixgate-master enroll-local-node \
   --name "Local Server" \
@@ -87,6 +90,23 @@ Run `mixel` with no arguments on a relay server:
 3. Enable **Auto Backup**, choose a daily time (for example `03:00`), and select a timezone (for example `Asia/Tehran` or `UTC`).
 4. Set a **backup passphrase** in **Settings -> Backups**. Telegram backups are fail-closed: master-key backups are never sent to Telegram, and scheduled backups are skipped (with a notification log entry) until a passphrase is set.
 5. Click **Send Backup Now** (`POST /api/settings/telegram/backup-now`) to verify delivery.
+
+## Database Reset (Fresh Install)
+
+Resetting returns the panel database to fresh-install state: every MixGate table is dropped, all migrations rerun, and a new initial super-admin (`admin`, random password, new secret panel path) is created and shown once. It works on both SQLite and PostgreSQL.
+
+Entry points, all requiring the typed confirmation `RESET DATABASE`:
+
+- **Panel:** Settings -> Backups -> Danger Zone (super admin only, plus fresh step-up re-authentication with password and TOTP when enabled).
+- **Terminal menu:** `mix` option 24 (root only; stops the panel service, resets, and restarts it).
+- **Direct CLI:** `mixgate-master reset-db --confirm "RESET DATABASE"` with the panel service stopped.
+
+Safety and scope:
+
+- A mandatory encrypted `.mgbak` pre-reset backup is written to `<data-dir>/backups/pre-reset-*.mgbak` (mode `0600`) and verified before anything is deleted. If the backup fails, the reset aborts and the database is untouched. The backup uses the stored backup passphrase when one is set, otherwise the master key.
+- Deleted: admins, resellers, clients, nodes, inbounds, tunnels, outbounds, settings, API keys, webhooks, Telegram panel settings, audit history, and the node CA. All panel sessions are invalidated and every node must be re-enrolled after the reset.
+- Kept untouched: server config files (`config.env`, `master.env`, `db_config.json`), the master key, TLS certificate files on disk, and the Telegram bot installation including its data directory and `wallet.db`. Database-stored bot/panel settings are deleted, so reconfigure them after the reset. Non-MixGate tables in a shared PostgreSQL schema are not dropped. Panel/sub ports, domains, and SSL settings stored only in the database revert to config-file values after the restart.
+- The panel restarts automatically after a panel-initiated reset. A `database.reset` audit entry (actor, backup filename and SHA-256, new admin username/path) is recorded in the fresh database.
 
 ## Reverse Proxies
 

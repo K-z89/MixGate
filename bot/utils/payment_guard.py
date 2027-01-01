@@ -23,13 +23,6 @@ class UserPaymentGuard:
 
     async def _get_lock(self, user_id: int) -> asyncio.Lock:
         async with self._master_lock:
-            if len(self._user_locks) > 500:
-                stale = [
-                    uid for uid, lk in self._user_locks.items()
-                    if uid != user_id and uid not in self._active_users and not lk.locked()
-                ]
-                for uid in stale:
-                    self._user_locks.pop(uid, None)
             if user_id not in self._user_locks:
                 self._user_locks[user_id] = asyncio.Lock()
             return self._user_locks[user_id]
@@ -48,7 +41,12 @@ class UserPaymentGuard:
                 raise PaymentInProgressError(f"Payment already in progress for user {uid}")
             self._active_users.add(uid)
 
-        await lock.acquire()
+        try:
+            await lock.acquire()
+        except BaseException:
+            async with self._master_lock:
+                self._active_users.discard(uid)
+            raise
         try:
             yield
         finally:
@@ -77,13 +75,6 @@ class OrderApprovalGuard:
 
     async def _get_lock(self, order_id: int) -> asyncio.Lock:
         async with self._master_lock:
-            if len(self._order_locks) > 500:
-                stale = [
-                    oid for oid, lk in self._order_locks.items()
-                    if oid != order_id and oid not in self._active_orders and not lk.locked()
-                ]
-                for oid in stale:
-                    self._order_locks.pop(oid, None)
             if order_id not in self._order_locks:
                 self._order_locks[order_id] = asyncio.Lock()
             return self._order_locks[order_id]
@@ -102,7 +93,12 @@ class OrderApprovalGuard:
                 raise PaymentInProgressError(f"Approval already in progress for order {oid}")
             self._active_orders.add(oid)
 
-        await lock.acquire()
+        try:
+            await lock.acquire()
+        except BaseException:
+            async with self._master_lock:
+                self._active_orders.discard(oid)
+            raise
         try:
             yield
         finally:

@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -59,7 +60,11 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 	if admin.Role != models.RoleSuperAdmin {
 		hosts = filterHostsForReseller(admin, hosts)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"hosts": hosts})
+	page, ok := paginateList(w, r, hosts)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"hosts": page})
 }
 
 func (s *Server) handleCreateHost(w http.ResponseWriter, r *http.Request) {
@@ -150,6 +155,10 @@ func (s *Server) handleCreateHost(w http.ResponseWriter, r *http.Request) {
 		SortOrder:        sortOrder,
 	}
 
+	if err := validateInboundHostValues(host); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	created, err := s.store.CreateInboundHost(r.Context(), host)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create host: "+err.Error())
@@ -251,6 +260,10 @@ func (s *Server) handleUpdateHost(w http.ResponseWriter, r *http.Request) {
 		existing.SortOrder = *req.SortOrder
 	}
 
+	if err := validateInboundHostValues(existing); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err := s.store.UpdateInboundHost(r.Context(), existing); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to update host")
 		return
@@ -326,6 +339,63 @@ func (s *Server) handleDeleteHost(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted"})
 }
 
+func validateInboundHostValues(host *models.InboundHost) error {
+	if host == nil {
+		return fmt.Errorf("host is required")
+	}
+	if len(host.Remark) > 256 {
+		return fmt.Errorf("remark must be 256 characters or fewer")
+	}
+	if host.Address == "" || len(host.Address) > 253 || strings.ContainsAny(host.Address, " \t\r\n/@#?\\") {
+		return fmt.Errorf("address must be a hostname or IP without scheme, path, or whitespace")
+	}
+	for _, r := range host.Address {
+		if r < 33 || r == 127 {
+			return fmt.Errorf("address contains invalid characters")
+		}
+	}
+	for _, field := range []struct {
+		name  string
+		value string
+		max   int
+	}{
+		{"sni", host.SNI, 253},
+		{"http_host", host.HTTPHost, 253},
+		{"path", host.Path, 2048},
+		{"fingerprint", host.Fingerprint, 64},
+		{"pinned_cert_sha256", host.PinnedCertSHA256, 128},
+		{"ech_config_list", host.ECHConfigList, 8192},
+		{"xhttp_extra_json", host.XHTTPExtraJSON, 65536},
+	} {
+		if len(field.value) > field.max {
+			return fmt.Errorf("%s is too long", field.name)
+		}
+		for _, r := range field.value {
+			if r < 32 || r == 127 {
+				return fmt.Errorf("%s contains invalid characters", field.name)
+			}
+		}
+	}
+	if strings.ContainsAny(host.SNI, " /@#?\\") || strings.ContainsAny(host.HTTPHost, " /@#?\\") {
+		return fmt.Errorf("sni and http_host must be hostnames without scheme or path")
+	}
+	if strings.Contains(host.Path, "#") || strings.Contains(host.Path, " ") {
+		return fmt.Errorf("path must not contain spaces or fragments")
+	}
+	if len(host.ALPN) > 16 {
+		return fmt.Errorf("alpn must contain at most 16 values")
+	}
+	for _, value := range host.ALPN {
+		if value == "" || len(value) > 32 || strings.ContainsAny(value, " \t\r\n,") {
+			return fmt.Errorf("alpn values must be 1 to 32 characters without spaces or commas")
+		}
+	}
+	if host.SortOrder < -1000000 || host.SortOrder > 1000000 {
+		return fmt.Errorf("sort_order is out of range")
+	}
+	return nil
+}
+
 func (s *Server) handleReorderHosts(w http.ResponseWriter, r *http.Request) {
 	admin, ok := middleware.AuthAdminFromContext(r.Context())
 	if !ok {
@@ -337,19 +407,61 @@ func (s *Server) handleReorderHosts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ids list is required")
 		return
 	}
+	if len(req.IDs) > 1000 {
+		writeError(w, http.StatusBadRequest, "ids list must contain at most 1000 hosts")
+		return
+	}
 	inboundID := int64(req.InboundID)
-	if inboundID > 0 && admin.Role != models.RoleSuperAdmin {
-		inb, err := s.store.GetInboundByID(r.Context(), inboundID)
-		if err != nil {
+	if inboundID <= 0 {
+		writeError(w, http.StatusBadRequest, "inbound_id is required")
+		return
+	}
+	inb, err := s.store.GetInboundByID(r.Context(), inboundID)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "inbound not found")
 			return
 		}
-		if !resellerCanAccessInbound(admin, inb.NodeID, inb.ID) {
+		writeError(w, http.StatusInternalServerError, "failed to load inbound")
+		return
+	}
+	if admin.Role != models.RoleSuperAdmin && !resellerCanAccessInbound(admin, inb.NodeID, inb.ID) {
+		writeError(w, http.StatusForbidden, "permission denied")
+		return
+	}
+	ids := make([]string, 0, len(req.IDs))
+	seen := make(map[string]bool, len(req.IDs))
+	for _, rawID := range req.IDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" || len(id) > 128 {
+			writeError(w, http.StatusBadRequest, "ids must contain valid host ids")
+			return
+		}
+		if seen[id] {
+			writeError(w, http.StatusBadRequest, "ids must not contain duplicates")
+			return
+		}
+		seen[id] = true
+		host, err := s.store.GetInboundHostByID(r.Context(), id)
+		if err != nil {
+			if errors.Is(err, database.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "host not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "failed to load host")
+			return
+		}
+		if host.InboundID != inboundID {
+			writeError(w, http.StatusBadRequest, "all hosts must belong to inbound_id")
+			return
+		}
+		if admin.Role != models.RoleSuperAdmin && !resellerCanAccessInbound(admin, host.NodeID, host.InboundID) {
 			writeError(w, http.StatusForbidden, "permission denied")
 			return
 		}
+		ids = append(ids, id)
 	}
-	if err := s.store.ReorderInboundHosts(r.Context(), inboundID, req.IDs); err != nil {
+	if err := s.store.ReorderInboundHosts(r.Context(), inboundID, ids); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to reorder hosts")
 		return
 	}
