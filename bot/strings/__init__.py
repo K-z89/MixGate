@@ -1,6 +1,7 @@
 """Bilingual text lookup helpers."""
 
 import logging
+import re
 from typing import Callable, Optional, Tuple, Dict, Any
 
 from .en import STRINGS as EN_STRINGS
@@ -43,6 +44,8 @@ def t(
             value = value.format(*args, **kwargs)
     except Exception as exc:
         logger.warning("Failed formatting i18n key %r (lang=%r): %s", key, lang, exc)
+        value = re.sub(r"\{\d+\}", "", value)
+        value = re.sub(r"[ \t]{2,}", " ", value)
     if transform is not None:
         value = transform(value)
     return value

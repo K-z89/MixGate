@@ -7,6 +7,7 @@ from logging_setup import (
     DEBUG_LOG_FILE,
     LOGS_DIR,
     configure_logging,
+    redact_sensitive_text,
     register_sensitive_values,
 )
 
@@ -1399,14 +1400,28 @@ async def errors_handler(event: types.ErrorEvent):
 ⚠️ <b>خطا در ربات</b>
 
 📅 زمان: {now_tehran().strftime('%Y-%m-%d %H:%M:%S')}
-❌ خطا: {str(exception)[:300]}
-🔍 نوع خطا: {type(exception).__name__}
+❌ خطا: {html.escape(redact_sensitive_text(str(exception))[:300])}
+🔍 نوع خطا: {html.escape(type(exception).__name__)}
 
 📝 شناسه آپدیت: {update_id} ({event_type})
 """
     logger.error(f"Error: {exception}", exc_info=True)
     try:
         await bot.send_message(ADMIN_ID_INT, error_text, parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+    try:
+        callback_query = getattr(update, 'callback_query', None)
+        message = getattr(update, 'message', None)
+        if callback_query is not None:
+            await callback_query.answer(
+                "⚠️ خطایی رخ داد. لطفاً دوباره تلاش کنید. / Something went wrong. Please try again.",
+                show_alert=True,
+            )
+        elif message is not None:
+            await message.answer(
+                "⚠️ خطایی رخ داد. لطفاً دوباره تلاش کنید. / Something went wrong. Please try again."
+            )
     except Exception:
         pass
     

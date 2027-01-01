@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import math
 import ipaddress
 import os
 import time
@@ -50,6 +51,8 @@ def verify_hmac_signature(
     try:
         ts_value = float(raw_ts)
     except ValueError:
+        return False, "invalid_timestamp"
+    if not math.isfinite(ts_value):
         return False, "invalid_timestamp"
     if ts_value >= 1e12:
         ts_value /= 1000.0
