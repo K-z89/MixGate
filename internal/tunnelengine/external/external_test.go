@@ -234,9 +234,9 @@ func TestInstallerTrustedURLAndArchiveExtraction(t *testing.T) {
 		t.Fatalf("expected official github url to be accepted: %v", err)
 	}
 
-	tarPayload := buildMockTarGz(t, "backhaul", []byte("#!/bin/sh\necho backhaul v0.6.5\n"))
-	zipPayload := buildMockZip(t, "rathole", []byte("#!/bin/sh\necho rathole 0.5.0\n"))
-	gostPayload := buildMockTarGz(t, "gost", []byte("#!/bin/sh\necho gost 3.2.6\n"))
+	tarPayload := buildMockTarGz(t, "backhaul", []byte("\x7fELF\necho backhaul v0.6.5\n"))
+	zipPayload := buildMockZip(t, "rathole", []byte("\x7fELF\necho rathole 0.5.0\n"))
+	gostPayload := buildMockTarGz(t, "gost", []byte("\x7fELF\necho gost 3.2.6\n"))
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -288,7 +288,7 @@ func TestInstallerTrustedURLAndArchiveExtraction(t *testing.T) {
 }
 
 func TestInstallEnginePrefersMasterRelayAndFallsBackToDirect(t *testing.T) {
-	tarPayload := buildMockTarGz(t, "backhaul", []byte("#!/bin/sh\necho backhaul v0.6.5\n"))
+	tarPayload := buildMockTarGz(t, "backhaul", []byte("\x7fELF\necho backhaul v0.6.5\n"))
 	sum := sha256.Sum256(tarPayload)
 	sumHex := hex.EncodeToString(sum[:])
 

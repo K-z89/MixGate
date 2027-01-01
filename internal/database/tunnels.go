@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -100,12 +101,12 @@ func applyFirstLinkToTunnel(tun *models.Tunnel, links []models.TunnelInboundLink
 	}
 }
 
-func (s *Store) replaceTunnelLinks(ctx context.Context, tunnelID int64, links []models.TunnelInboundLink) error {
-	if _, err := s.exec(ctx, "DELETE FROM tunnel_inbounds WHERE tunnel_id = ?", tunnelID); err != nil {
+func (s *Store) replaceTunnelLinksTx(ctx context.Context, tx *sql.Tx, tunnelID int64, links []models.TunnelInboundLink) error {
+	if _, err := s.txExec(ctx, tx, "DELETE FROM tunnel_inbounds WHERE tunnel_id = ?", tunnelID); err != nil {
 		return fmt.Errorf("clear tunnel inbound links: %w", err)
 	}
 	for i, link := range links {
-		if _, err := s.exec(ctx, `
+		if _, err := s.txExec(ctx, tx, `
 			INSERT INTO tunnel_inbounds (tunnel_id, inbound_id, domain, listen_port, target_port, sort_order)
 			VALUES (?, ?, ?, ?, ?, ?)
 		`, tunnelID, link.InboundID, link.Domain, link.ListenPort, link.TargetPort, i); err != nil {
@@ -247,7 +248,12 @@ func (s *Store) CreateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	id, err := s.insertID(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin create tunnel tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	id, err := s.txInsertID(ctx, tx, `
 		INSERT INTO tunnels (
 			name, iran_node_id, foreign_node_id, inbound_id,
 			engine, mode, protocol, listen_port, target_port, transport_port,
@@ -265,9 +271,11 @@ func (s *Store) CreateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 	if err != nil {
 		return nil, fmt.Errorf("insert tunnel: %w", err)
 	}
-	if err := s.replaceTunnelLinks(ctx, id, links); err != nil {
-		_, _ = s.exec(ctx, "DELETE FROM tunnels WHERE id = ?", id)
+	if err := s.replaceTunnelLinksTx(ctx, tx, id, links); err != nil {
 		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit create tunnel: %w", err)
 	}
 	s.InvalidateCoefficientCache()
 	return s.GetTunnelByID(ctx, id)
@@ -378,7 +386,12 @@ func (s *Store) UpdateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := s.exec(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin update tunnel tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := s.txExec(ctx, tx, `
 		UPDATE tunnels
 		SET name = ?, iran_node_id = ?, foreign_node_id = ?, inbound_id = ?,
 			engine = ?, mode = ?, protocol = ?, listen_port = ?, target_port = ?, transport_port = ?,
@@ -403,8 +416,11 @@ func (s *Store) UpdateTunnel(ctx context.Context, tun *models.Tunnel) (*models.T
 	if affected == 0 {
 		return nil, ErrNotFound
 	}
-	if err := s.replaceTunnelLinks(ctx, tun.ID, links); err != nil {
+	if err := s.replaceTunnelLinksTx(ctx, tx, tun.ID, links); err != nil {
 		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit update tunnel: %w", err)
 	}
 	s.InvalidateCoefficientCache()
 	return s.GetTunnelByID(ctx, tun.ID)
@@ -447,6 +463,20 @@ func (s *Store) UpdateTunnelRoleTelemetry(
 ) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	cleanErr := strings.TrimSpace(lastErr)
+	if math.IsNaN(latencyMs) || math.IsInf(latencyMs, 0) || latencyMs < 0 {
+		latencyMs = 0
+	}
+	if math.IsNaN(packetLoss) || math.IsInf(packetLoss, 0) || packetLoss < 0 {
+		packetLoss = 0
+	}
+	if packetLoss > 100 {
+		packetLoss = 100
+	}
+	rxBytes = clampCounter(rxBytes)
+	txBytes = clampCounter(txBytes)
+	if activeConns < 0 {
+		activeConns = 0
+	}
 
 	if strings.EqualFold(strings.TrimSpace(role), "foreign") {
 		_, err := s.exec(ctx, `
@@ -578,8 +608,11 @@ func (s *Store) UsedPortsOnNode(ctx context.Context, nodeID int64) (map[int]bool
 	}
 	_ = rows.Close()
 
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	rows2, err := s.query(ctx, `
-		SELECT listen_port, transport_port FROM tunnels
+		SELECT listen_port, transport_port, iran_node_id FROM tunnels
 		WHERE iran_node_id = ? OR foreign_node_id = ?
 	`, nodeID, nodeID)
 	if err != nil {
@@ -587,8 +620,9 @@ func (s *Store) UsedPortsOnNode(ctx context.Context, nodeID int64) (map[int]bool
 	}
 	for rows2.Next() {
 		var lp, tp int
-		if err := rows2.Scan(&lp, &tp); err == nil {
-			if lp > 0 {
+		var iranID int64
+		if err := rows2.Scan(&lp, &tp, &iranID); err == nil {
+			if lp > 0 && iranID == nodeID {
 				used[lp] = true
 			}
 			if tp > 0 {
@@ -597,6 +631,9 @@ func (s *Store) UsedPortsOnNode(ctx context.Context, nodeID int64) (map[int]bool
 		}
 	}
 	_ = rows2.Close()
+	if err := rows2.Err(); err != nil {
+		return nil, err
+	}
 
 	rows3, err := s.query(ctx, `
 		SELECT ti.listen_port FROM tunnel_inbounds ti
@@ -613,7 +650,34 @@ func (s *Store) UsedPortsOnNode(ctx context.Context, nodeID int64) (map[int]bool
 		}
 	}
 	_ = rows3.Close()
+	if err := rows3.Err(); err != nil {
+		return nil, err
+	}
 	return used, nil
+}
+
+func (s *Store) UpdateTunnelConfig(ctx context.Context, tunnelID int64, cfg models.TunnelConfig) error {
+	cfgBytes, err := marshalStoredTunnelConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("marshal tunnel config: %w", err)
+	}
+	cfgEnc, err := s.enc.Encrypt(string(cfgBytes))
+	if err != nil {
+		return fmt.Errorf("encrypt tunnel config: %w", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.exec(ctx, "UPDATE tunnels SET config_enc = ?, updated_at = ? WHERE id = ?", cfgEnc, now, tunnelID)
+	if err != nil {
+		return fmt.Errorf("update tunnel config: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) scanTunnel(scanner rowScanner) (*models.Tunnel, error) {

@@ -50,7 +50,7 @@ func TestRatholeV050URLsAndSHA256Table(t *testing.T) {
 }
 
 func TestRatholeRelay502FallbackAndSHA256Verify(t *testing.T) {
-	zipPayload := buildMockZip(t, "rathole", []byte("#!/bin/sh\necho rathole 0.5.0\n"))
+	zipPayload := buildMockZip(t, "rathole", []byte("\x7fELF\necho rathole 0.5.0\n"))
 	sum := sha256.Sum256(zipPayload)
 	validSHA := hex.EncodeToString(sum[:])
 

@@ -107,7 +107,11 @@ func (s *Server) handleListTunnels(w http.ResponseWriter, r *http.Request) {
 	for i := range tunnels {
 		normalizeLoadedTunnelConfig(&tunnels[i])
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tunnels": tunnels})
+	page, ok := paginateList(w, r, tunnels)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tunnels": page})
 }
 
 func canAccessTunnelLinks(admin *models.Admin, tun *models.Tunnel) bool {

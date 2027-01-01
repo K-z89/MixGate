@@ -180,8 +180,14 @@ func (d *WebhookDispatcher) SetRetryPolicy(maxRetries int, baseDelay time.Durati
 	if maxRetries < 1 {
 		maxRetries = 1
 	}
+	if maxRetries > 10 {
+		maxRetries = 10
+	}
 	if baseDelay < 0 {
 		baseDelay = 0
+	}
+	if baseDelay > time.Minute {
+		baseDelay = time.Minute
 	}
 	d.maxRetries.Store(int64(maxRetries))
 	d.baseDelayNs.Store(int64(baseDelay))
@@ -320,6 +326,9 @@ func VerifyWebhookSignatureWithStore(
 }
 
 func (d *WebhookDispatcher) EnqueueEvent(e events.Event) {
+	if d == nil || d.store == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	hooks, err := d.store.ListWebhooksForEvent(ctx, e.Type)
 	cancel()
@@ -459,10 +468,12 @@ func (d *WebhookDispatcher) deliver(job webhookJob) {
 
 func (d *WebhookDispatcher) deliverWithContext(ctx context.Context, job webhookJob) (int, error) {
 	if _, err := netsec.ValidateURL(job.hook.URL, d.netOpts); err != nil {
-		recCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = d.store.RecordWebhookDelivery(recCtx, job.hook.ID, 0, err.Error())
-		_ = d.store.InsertNotificationLog(recCtx, models.NotifyChannelWebhook, job.event, models.NotifyStatusFailed, job.summary, err.Error())
+		if d.store != nil {
+			recCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = d.store.RecordWebhookDelivery(recCtx, job.hook.ID, 0, err.Error())
+			_ = d.store.InsertNotificationLog(recCtx, models.NotifyChannelWebhook, job.event, models.NotifyStatusFailed, job.summary, err.Error())
+		}
 		return 0, err
 	}
 	if job.eventID == "" {
@@ -475,19 +486,36 @@ func (d *WebhookDispatcher) deliverWithContext(ctx context.Context, job webhookJ
 	if attempts < 1 {
 		attempts = 1
 	}
+	if attempts > 10 {
+		attempts = 10
+	}
 	baseDelay := time.Duration(d.baseDelayNs.Load())
+	if baseDelay < 0 {
+		baseDelay = 0
+	}
+	if baseDelay > time.Minute {
+		baseDelay = time.Minute
+	}
 
+retryLoop:
 	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 && baseDelay > 0 {
 			delay := baseDelay * time.Duration(1<<(attempt-1))
+			if delay > 5*time.Minute {
+				delay = 5 * time.Minute
+			}
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				lastErr = ctx.Err()
-				break
+				break retryLoop
 			case <-timer.C:
 			}
+		}
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
 		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, job.hook.URL, bytes.NewReader(job.body))
@@ -532,9 +560,13 @@ func (d *WebhookDispatcher) deliverWithContext(ctx context.Context, job webhookJ
 		errStr = lastErr.Error()
 		notifyStatus = models.NotifyStatusFailed
 	}
-	d.delivered.Add(1)
-	_ = d.store.RecordWebhookDelivery(recCtx, job.hook.ID, lastStatus, errStr)
-	_ = d.store.InsertNotificationLog(recCtx, models.NotifyChannelWebhook, job.event, notifyStatus, job.summary, errStr)
+	if lastErr == nil {
+		d.delivered.Add(1)
+	}
+	if d.store != nil {
+		_ = d.store.RecordWebhookDelivery(recCtx, job.hook.ID, lastStatus, errStr)
+		_ = d.store.InsertNotificationLog(recCtx, models.NotifyChannelWebhook, job.event, notifyStatus, job.summary, errStr)
+	}
 	return lastStatus, lastErr
 }
 

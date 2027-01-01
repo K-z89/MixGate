@@ -1313,6 +1313,11 @@ func (m *Manager) Counters() (rxTotal, txTotal int64) {
 	return rxTotal, txTotal
 }
 
+func secretIdentifier(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return "mtproto-" + hex.EncodeToString(sum[:4])
+}
+
 func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1331,7 +1336,7 @@ func (m *Manager) CollectStats() []agenthub.PeerTrafficStat {
 			stats = append(stats, agenthub.PeerTrafficStat{
 				ClientID:   ep.clientIDs[0],
 				InboundID:  inst.inboundID,
-				Identifier: ep.secret,
+				Identifier: secretIdentifier(ep.secret),
 				RxBytes:    dRx,
 				TxBytes:    dTx,
 				IsDelta:    true,

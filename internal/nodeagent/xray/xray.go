@@ -156,6 +156,19 @@ func BuildFullConfig(
 	return BuildFullConfigWithPolicy(inbounds, outbounds, rules, apiPort, nil)
 }
 
+func statsIdentity(email string, clientID, inboundID int64) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == '>' || r < 0x20 || r == 0x7f {
+			return '_'
+		}
+		return r
+	}, strings.TrimSpace(email))
+	if clean == "" {
+		clean = "client"
+	}
+	return fmt.Sprintf("%s#%d-%d", clean, clientID, inboundID)
+}
+
 func BuildFullConfigWithPolicy(
 	inbounds []agenthub.SyncInbound,
 	outbounds []agenthub.SyncOutbound,
@@ -230,14 +243,14 @@ func BuildFullConfigWithPolicy(
 				flow := EffectiveFlowWithSecurity("vless", network, security, rawFlow)
 				cObj := map[string]any{
 					"id":    cc.UUID,
-					"email": cl.EmailOrName,
+					"email": statsIdentity(cl.EmailOrName, cl.ClientID, inb.InboundID),
 					"level": 0,
 				}
 				if flow != "" {
 					cObj["flow"] = flow
 				}
 				clients = append(clients, cObj)
-				index[cl.EmailOrName] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
+				index[statsIdentity(cl.EmailOrName, cl.ClientID, inb.InboundID)] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
 			}
 			protoSettings := map[string]any{
 				"clients":    clients,
@@ -266,10 +279,10 @@ func BuildFullConfigWithPolicy(
 				clients = append(clients, map[string]any{
 					"id":      cc.UUID,
 					"alterId": 0,
-					"email":   cl.EmailOrName,
+					"email":   statsIdentity(cl.EmailOrName, cl.ClientID, inb.InboundID),
 					"level":   0,
 				})
-				index[cl.EmailOrName] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
+				index[statsIdentity(cl.EmailOrName, cl.ClientID, inb.InboundID)] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
 			}
 			entry["settings"] = map[string]any{"clients": clients}
 			entry["streamSettings"] = buildStreamSettingsWithProxy(settings.Stream, inb.AcceptProxyProtocol)
@@ -290,10 +303,10 @@ func BuildFullConfigWithPolicy(
 				}
 				clients = append(clients, map[string]any{
 					"password": cc.Password,
-					"email":    cl.EmailOrName,
+					"email":    statsIdentity(cl.EmailOrName, cl.ClientID, inb.InboundID),
 					"level":    0,
 				})
-				index[cl.EmailOrName] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
+				index[statsIdentity(cl.EmailOrName, cl.ClientID, inb.InboundID)] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
 			}
 			protoSettings := map[string]any{"clients": clients}
 			if len(settings.Fallbacks) > 0 {
@@ -326,11 +339,11 @@ func BuildFullConfigWithPolicy(
 				}
 				clients = append(clients, map[string]any{
 					"password": cc.Password,
-					"email":    cl.EmailOrName,
+					"email":    statsIdentity(cl.EmailOrName, cl.ClientID, inb.InboundID),
 					"method":   method,
 					"level":    0,
 				})
-				index[cl.EmailOrName] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
+				index[statsIdentity(cl.EmailOrName, cl.ClientID, inb.InboundID)] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
 			}
 			protoSettings := map[string]any{
 				"method":   method,
@@ -357,10 +370,10 @@ func BuildFullConfigWithPolicy(
 				}
 				clients = append(clients, map[string]any{
 					"password": cc.Password,
-					"email":    cl.EmailOrName,
+					"email":    statsIdentity(cl.EmailOrName, cl.ClientID, inb.InboundID),
 					"level":    0,
 				})
-				index[cl.EmailOrName] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
+				index[statsIdentity(cl.EmailOrName, cl.ClientID, inb.InboundID)] = clientMeta{ClientID: cl.ClientID, InboundID: inb.InboundID}
 			}
 			protoSettings := map[string]any{
 				"clients":               clients,
@@ -482,10 +495,7 @@ func BuildFullConfigWithPolicy(
 				if secErr != nil {
 					continue
 				}
-				email := cl.EmailOrName
-				if email == "" {
-					email = fmt.Sprintf("mtproto-%d-%d", inb.InboundID, cl.ClientID)
-				}
+				email := statsIdentity(cl.EmailOrName, cl.ClientID, inb.InboundID)
 				users = append(users, map[string]any{
 					"email":  email,
 					"level":  0,

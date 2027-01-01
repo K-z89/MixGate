@@ -458,7 +458,7 @@ type certMaterial struct {
 	key  string
 }
 
-func (m *Manager) resolveCerts(inboundID int64, caPEM, certPEM, keyPEM, caPath, certPath, keyPath, serverName string, requireCA bool) (certMaterial, error) {
+func (m *Manager) resolveCerts(inboundID int64, caPEM, certPEM, keyPEM, caPath, certPath, keyPath, serverName string, requireCA bool, validateIdentity bool) (certMaterial, error) {
 	caPEM = strings.TrimSpace(caPEM)
 	certPEM = strings.TrimSpace(certPEM)
 	keyPEM = strings.TrimSpace(keyPEM)
@@ -466,7 +466,11 @@ func (m *Manager) resolveCerts(inboundID int64, caPEM, certPEM, keyPEM, caPath, 
 		if certPEM == "" || keyPEM == "" || (requireCA && caPEM == "") {
 			return certMaterial{}, fmt.Errorf("classicvpn inbound %d has incomplete provisioned certificate material", inboundID)
 		}
-		return certMaterial{ca: caPEM, cert: certPEM, key: keyPEM}, nil
+		material := certMaterial{ca: caPEM, cert: certPEM, key: keyPEM}
+		if err := validateCertMaterial(material, serverName, requireCA, validateIdentity); err != nil {
+			return certMaterial{}, fmt.Errorf("classicvpn inbound %d provisioned certificate material: %w", inboundID, err)
+		}
+		return material, nil
 	}
 	existing := certMaterial{}
 	if reader, ok := m.driver.(readDriver); ok {
@@ -484,9 +488,10 @@ func (m *Manager) resolveCerts(inboundID int64, caPEM, certPEM, keyPEM, caPath, 
 		}
 	}
 	if existing.cert != "" && existing.key != "" && (!requireCA || existing.ca != "") {
-		return existing, nil
-	}
-	if existing.ca != "" || existing.cert != "" || existing.key != "" {
+		if err := validateCertMaterial(existing, serverName, requireCA, validateIdentity); err == nil {
+			return existing, nil
+		}
+	} else if existing.ca != "" || existing.cert != "" || existing.key != "" {
 		return certMaterial{}, fmt.Errorf("classicvpn inbound %d has incomplete existing certificate material on disk; refusing to rotate it silently", inboundID)
 	}
 	ca, cert, key, err := generateServerCerts(serverName)
@@ -580,7 +585,7 @@ func (m *Manager) buildIKEv2Files(inb agenthub.SyncInbound, settings IKEv2Settin
 	caPath := m.etcPath("swanctl", "x509ca", caName)
 	certPath := m.etcPath("swanctl", "x509", certName)
 	keyPath := m.etcPath("swanctl", "private", keyName)
-	certs, err := m.resolveCerts(inb.InboundID, settings.CAPEM, settings.CertPEM, settings.KeyPEM, caPath, certPath, keyPath, serverID, false)
+	certs, err := m.resolveCerts(inb.InboundID, settings.CAPEM, settings.CertPEM, settings.KeyPEM, caPath, certPath, keyPath, serverID, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -639,7 +644,8 @@ func (m *Manager) buildOpenVPNFiles(inb agenthub.SyncInbound, settings OpenVPNSe
 	if err != nil {
 		return nil, fmt.Errorf("classicvpn openvpn inbound %d: %w", inb.InboundID, err)
 	}
-	if _, err := validateMTU(settings.MTU); err != nil {
+	mtu, err := validateMTU(settings.MTU)
+	if err != nil {
 		return nil, fmt.Errorf("classicvpn openvpn inbound %d: %w", inb.InboundID, err)
 	}
 	if err := validateTLSCryptKey(settings.TLSCryptKey); err != nil {
@@ -652,13 +658,13 @@ func (m *Manager) buildOpenVPNFiles(inb agenthub.SyncInbound, settings OpenVPNSe
 	taPath := m.etcPath("openvpn", "server", base+"-ta.key")
 	usersPath := m.etcPath("openvpn", "server", base+".users")
 	authPath := m.etcPath("openvpn", "server", base+"-auth.sh")
-	certs, err := m.resolveCerts(inb.InboundID, settings.CAPEM, settings.ServerCertPEM, settings.ServerKeyPEM, caPath, certPath, keyPath, base+".mixgate.local", true)
+	certs, err := m.resolveCerts(inb.InboundID, settings.CAPEM, settings.ServerCertPEM, settings.ServerKeyPEM, caPath, certPath, keyPath, base+".mixgate.local", true, false)
 	if err != nil {
 		return nil, err
 	}
 
 	var conf strings.Builder
-	conf.WriteString(fmt.Sprintf("port %d\nproto %s\ndev tun\ntopology subnet\nserver %s %s\ndata-ciphers %s\nauth %s\n", inb.ListenPort, proto, netIP, mask, cipher, digest))
+	conf.WriteString(fmt.Sprintf("port %d\nproto %s\ndev tun\ntun-mtu %d\ntopology subnet\nserver %s %s\ndata-ciphers %s\nauth %s\n", inb.ListenPort, proto, mtu, netIP, mask, cipher, digest))
 	conf.WriteString(fmt.Sprintf("ca %s\ncert %s\nkey %s\ndh none\necdh-curve prime256v1\ntls-version-min 1.2\n", caPath, certPath, keyPath))
 	if strings.TrimSpace(settings.TLSCryptKey) != "" {
 		conf.WriteString(fmt.Sprintf("tls-crypt %s\n", taPath))
@@ -744,6 +750,9 @@ func BuildOpenVPNClientProfile(host string, port int, settings OpenVPNSettings, 
 	b.WriteString("persist-tun\n")
 	b.WriteString(fmt.Sprintf("data-ciphers %s\n", cipher))
 	b.WriteString(fmt.Sprintf("auth %s\n", digest))
+	if mtu, err := validateMTU(settings.MTU); err == nil {
+		b.WriteString(fmt.Sprintf("tun-mtu %d\n", mtu))
+	}
 	b.WriteString("remote-cert-tls server\n")
 	b.WriteString("auth-nocache\n")
 	if username != "" && password != "" {
@@ -821,6 +830,9 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 	nextActive := make(map[int64]string)
 	seenInbound := make(map[int64]bool)
 	chapCredentials := make(map[string]string)
+	openVPNBindings := make(map[string]int64)
+	hasL2TP := false
+	hasIKEv2 := false
 
 	for _, inb := range inbounds {
 		if inb.Engine != "classic_vpn" || !inb.Enabled {
@@ -854,6 +866,10 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 		}
 		switch inb.Protocol {
 		case "l2tp_ipsec":
+			if hasL2TP {
+				return fmt.Errorf("classicvpn supports only one enabled l2tp_ipsec inbound per node because xl2tpd and IPsec transport use fixed UDP ports")
+			}
+			hasL2TP = true
 			var st L2TPSettings
 			if err := json.Unmarshal(inb.Settings, &st); err != nil {
 				return fmt.Errorf("classicvpn l2tp inbound %d settings: %w", inb.InboundID, err)
@@ -868,6 +884,7 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			services["strongswan"] = true
 			services["xl2tpd"] = true
 		case "ikev2":
+			hasIKEv2 = true
 			var st IKEv2Settings
 			if err := json.Unmarshal(inb.Settings, &st); err != nil {
 				return fmt.Errorf("classicvpn ikev2 inbound %d settings: %w", inb.InboundID, err)
@@ -884,6 +901,15 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			if err := json.Unmarshal(inb.Settings, &st); err != nil {
 				return fmt.Errorf("classicvpn openvpn inbound %d settings: %w", inb.InboundID, err)
 			}
+			transport, err := validateTransport(st.Transport)
+			if err != nil {
+				return fmt.Errorf("classicvpn openvpn inbound %d: %w", inb.InboundID, err)
+			}
+			binding := fmt.Sprintf("%s/%d", transport, inb.ListenPort)
+			if otherID, ok := openVPNBindings[binding]; ok {
+				return fmt.Errorf("classicvpn openvpn inbounds %d and %d both bind %s", otherID, inb.InboundID, binding)
+			}
+			openVPNBindings[binding] = inb.InboundID
 			built, err := m.buildOpenVPNFiles(inb, st, clients)
 			if err != nil {
 				return err
@@ -894,6 +920,13 @@ func (m *Manager) Reconcile(inbounds []agenthub.SyncInbound) error {
 			return fmt.Errorf("classicvpn inbound %d has unsupported protocol %q", inb.InboundID, inb.Protocol)
 		}
 		nextActive[inb.InboundID] = inb.Protocol
+	}
+	if hasL2TP || hasIKEv2 {
+		for binding, inboundID := range openVPNBindings {
+			if binding == "udp/500" || binding == "udp/4500" || (hasL2TP && binding == "udp/1701") {
+				return fmt.Errorf("classicvpn openvpn inbound %d binding %s conflicts with IPsec/L2TP on this node", inboundID, binding)
+			}
+		}
 	}
 	if len(l2tpItems) > 0 {
 		built, err := m.buildL2TPFiles(l2tpItems)
@@ -1083,4 +1116,86 @@ func inboundIDFromService(service string) (int64, bool) {
 	}
 	id, err := strconv.ParseInt(strings.TrimPrefix(service, prefix), 10, 64)
 	return id, err == nil && id > 0
+}
+
+func ValidateSettings(protocol string, raw []byte) error {
+	switch protocol {
+	case "l2tp_ipsec":
+		var settings L2TPSettings
+		if err := json.Unmarshal(raw, &settings); err != nil {
+			return fmt.Errorf("invalid l2tp_ipsec settings: %w", err)
+		}
+		if err := ValidatePreSharedKey(settings.PSK); err != nil {
+			return err
+		}
+		if _, err := parseSubnet(settings.SubnetCIDR, "10.77.0.0/24"); err != nil {
+			return err
+		}
+		if _, err := parseDNS(settings.DNS, "1.1.1.1, 8.8.8.8"); err != nil {
+			return err
+		}
+		_, err := validateMTU(settings.MTU)
+		return err
+	case "ikev2":
+		var settings IKEv2Settings
+		if err := json.Unmarshal(raw, &settings); err != nil {
+			return fmt.Errorf("invalid ikev2 settings: %w", err)
+		}
+		serverID, err := validateServerID(settings.ServerID)
+		if err != nil {
+			return err
+		}
+		if _, err := parseSubnet(settings.SubnetCIDR, "10.78.0.0/24"); err != nil {
+			return err
+		}
+		if _, err := parseDNS(settings.DNS, "1.1.1.1"); err != nil {
+			return err
+		}
+		if _, err := validateMTU(settings.MTU); err != nil {
+			return err
+		}
+		return validateProvisionedCerts(settings.CAPEM, settings.CertPEM, settings.KeyPEM, serverID, false, true)
+	case "openvpn":
+		var settings OpenVPNSettings
+		if err := json.Unmarshal(raw, &settings); err != nil {
+			return fmt.Errorf("invalid openvpn settings: %w", err)
+		}
+		if _, err := validateTransport(settings.Transport); err != nil {
+			return err
+		}
+		if _, err := validateOpenVPNCipher(settings.Cipher); err != nil {
+			return err
+		}
+		if _, err := validateOpenVPNDigest(settings.AuthDigest); err != nil {
+			return err
+		}
+		if _, err := parseSubnet(settings.SubnetCIDR, "10.79.0.0/24"); err != nil {
+			return err
+		}
+		if _, err := parseDNS(settings.DNS, "1.1.1.1"); err != nil {
+			return err
+		}
+		if _, err := validateMTU(settings.MTU); err != nil {
+			return err
+		}
+		if err := validateTLSCryptKey(settings.TLSCryptKey); err != nil {
+			return err
+		}
+		return validateProvisionedCerts(settings.CAPEM, settings.ServerCertPEM, settings.ServerKeyPEM, "", true, false)
+	default:
+		return fmt.Errorf("unsupported classic vpn protocol: %s", protocol)
+	}
+}
+
+func validateProvisionedCerts(caPEM, certPEM, keyPEM, serverName string, requireCA, validateIdentity bool) error {
+	caPEM = strings.TrimSpace(caPEM)
+	certPEM = strings.TrimSpace(certPEM)
+	keyPEM = strings.TrimSpace(keyPEM)
+	if caPEM == "" && certPEM == "" && keyPEM == "" {
+		return nil
+	}
+	if certPEM == "" || keyPEM == "" || (requireCA && caPEM == "") {
+		return fmt.Errorf("incomplete provisioned certificate material")
+	}
+	return validateCertMaterial(certMaterial{ca: caPEM, cert: certPEM, key: keyPEM}, serverName, requireCA, validateIdentity)
 }
